@@ -146,8 +146,22 @@ class ForeignCurrencyTest(unittest.TestCase):
 
 class QuoteLayoutTest(unittest.TestCase):
     def test_removed_title_line_leaves_no_blank_line(self):
-        self.assertEqual(composed("🚨 FIRSAT 🚨\nXiaomi Robot Süpürge E10\n5.499 TL\n" + LINK)["body"],
-                         "🚨 FIRSAT 🚨\n5.499 TL\n" + LINK)
+        # Kullanıcı kuralı (bu beklenti DEĞİŞTİRİLDİ): ad ve link ikisi de
+        # güvenle tespit edildi — ad üst satırda, adres ``👉 Ürün Linki 👈``
+        # ekine gömülü — öyleyse yalnız adres taşıyan satır da alıntıdan çıkar.
+        # Eski beklenti satırı alıntıda bırakıyordu (``…\n5.499 TL\nhttps://amzn.to/x``).
+        out = composed("🚨 FIRSAT 🚨\nXiaomi Robot Süpürge E10\n5.499 TL\n" + LINK)
+        self.assertEqual(out["body"], "🚨 FIRSAT 🚨\n5.499 TL")
+        self.assertIn("👉 Ürün Linki 👈", out["appendix"], "adres ekte taşınır")
+
+    def test_url_line_stays_when_it_is_the_only_carrier(self):
+        # Adres hiçbir ekte/klavyede taşınmıyorsa satır (ve adres) yerinde kalır.
+        event = SimpleNamespace(message="🚨 FIRSAT 🚨\nXiaomi Robot Süpürge E10\n5.499 TL\n" + LINK,
+                                raw_text="🚨 FIRSAT 🚨\nXiaomi Robot Süpürge E10\n5.499 TL\n" + LINK,
+                                entities=[], media=None)
+        out = composer.compose_message(event, link_kinds=(), source_name="Kaynak")
+        self.assertIn(LINK, out["body"])
+        self.assertEqual(out["appendix"], "")
 
     def test_existing_blank_lines_are_kept(self):
         body = composed("Fiyat düştü!\n\nRoborock Q Revo\n\nSepette 17.999 TL\n" + LINK)["body"]

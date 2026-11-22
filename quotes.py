@@ -212,6 +212,51 @@ def _dead_line(line: str) -> bool:
     return bool(stripped) and bool(_QUOTE_SYMBOL_LINE_RE.fullmatch(stripped))
 
 
+# "👉 Amazon'da incele", "🛒 Ürüne git": CTA fiili + SATICI/mağaza adı. Ürün adı
+# değildir (kullanıcı isteği: tespit edilen link/CTA satırı alıntıda kalmasın).
+# Dar tutulur: satırın TÜM sözleri ya CTA sözü ya mağaza/ürün sözüdür; böylece
+# "Tapo C200 Ürün Kılıfı" gibi adlar korunur.
+_QUOTE_BROWSE_VERB_RE = re.compile(
+    r"(?<![\w])(?:incele|g[öo]r|git|a[çc]|ziyaret\s+et)(?![\w])", re.IGNORECASE)
+_QUOTE_STORE_WORD_RE = re.compile(
+    r"(?<![\w])(?:amazon|hepsiburada|trendyol|n11|magaza|mağaza|satıcı|satici|"
+    r"urun|ürün|link|site|sayfa)\w*(?:['’]\w+)?", re.IGNORECASE)
+# "ürüne git" gibi çekimli CTA sözleri (``_QUOTE_CTA_WORDS`` yalın hâlleri
+# taşır: ürün/urun). Yalnız ekler düşürülür, yeni söz eklenmez.
+_QUOTE_CTA_STEM_RE = re.compile(
+    r"^(?:ürün|urun|fırsat|firsat|link)(?:e|a|i|ı|u|ü|üne|una)?$", re.IGNORECASE)
+# Yalnız görünür adres taşıyan satır (``🔗 https://onu.al/fizd``). Adres zaten
+# ekteki ürün satırına gömülüyorsa alıntıda ikinci kez yazılması gereksizdir;
+# tek taşıyıcıysa satır korunur (bkz. ``_link_is_carried``).
+_QUOTE_URL_LINE_RE = re.compile(
+    r"^\s*(?:[^\w\s]+\s*)*(?:https?://|www\.)\S+\s*$", re.IGNORECASE,
+)
+
+
+def _quote_cta_word(word: str) -> bool:
+    """``word`` bir CTA sözü mü (yalın ya da çekimli)?"""
+    return word in _QUOTE_CTA_WORDS or bool(_QUOTE_CTA_STEM_RE.match(word))
+
+
+def _browse_cta_line(line: str) -> bool:
+    """Satır "mağazada incele/git/gör" CTA'sı mı? (``👉 Amazon'da incele``)"""
+    stripped = price_filter._strip_quote_prefix(line)
+    if not stripped or price_filter.PRICE_RE.search(line):
+        return False
+    words = [normalize(word) for word in _QUOTE_TOKEN_RE.findall(stripped)]
+    if not words or len(words) > 6:
+        return False
+    if not (_QUOTE_BROWSE_VERB_RE.search(stripped) and _QUOTE_STORE_WORD_RE.search(stripped)):
+        return False
+    return all(_quote_cta_word(word) or bool(_QUOTE_STORE_WORD_RE.fullmatch(word))
+               for word in words)
+
+
+def _url_line(line: str) -> bool:
+    """Satır yalnız bir adres mi? (``🔗 https://onu.al/fizd``)"""
+    return bool(_QUOTE_URL_LINE_RE.match(line or ""))
+
+
 def _title_words(text: str) -> list[str]:
     return [normalize(word) for word in _QUOTE_TOKEN_RE.findall(text or "")]
 
@@ -239,7 +284,10 @@ def quoted_detected_line_spans(
     """
     if not (text or "").strip() or not (product_title or "").strip():
         return []
-    picked = price_filter.title_source_line(
+    # Üst satırdaki adı taşıyan TÜM güvenilir satırlar: kaynak şablonu adı hem
+    # üst satıra hem alıntıya yazabiliyor (``⚽ DeFacto …`` + ``📦 DeFacto …``).
+    # Eski tek-satır kuralı bu durumu belirsiz sayıp hiçbirini silmiyordu.
+    picked_list = price_filter.title_source_lines(
         text, hints, title=product_title, source_name=source_name,
     )
     # Kupon kodu satırı başlıktan BAĞIMSIZ doğrulanır (``_coupon_codes``):
@@ -249,8 +297,7 @@ def quoted_detected_line_spans(
     # silmek ise ad kaynağının kesin olmasını gerektirir.
     codes = quoted_code_lines(text)
     wanted: set[str] = set(codes)
-    if picked:
-        wanted.add(picked[1])
+    wanted.update(picked[1] for picked in picked_list)
     title = price_filter._strip_trailing_ellipsis(product_title)
     title_words = _title_words(title)
     spans: list[tuple[int, int]] = []
@@ -267,6 +314,10 @@ def quoted_detected_line_spans(
             reason = "" if set(_title_words(line)) & set(title_words) else "meta"
         elif _dead_line(line):
             reason = "dead"
+        elif _browse_cta_line(line):
+            reason = "cta"
+        elif _url_line(line):
+            reason = "url"
         else:
             continue
         if not reason:
@@ -280,9 +331,17 @@ def quoted_detected_line_spans(
         if line in codes and _line_has_link(text, start, end, entities):
             continue   # linkli kod satırı: kodun kendisi tek taşıyıcıdır
         if reason == "cta":
-            # Yalnız CTA/placeholder satırı ("👉 Ürün Linki 👈") link taşısa da
-            # silinebilir: adres ekin ürün satırında ya da bot klavyesinde
-            # duruyorsa bilgi kaybı yoktur. Bu satır ürün adı taşımaz.
+            # Yalnız CTA/placeholder satırı ("👉 Ürün Linki 👈", "👉 Amazon'da
+            # incele") link taşısa da silinebilir: adres ekin ürün satırında ya
+            # da bot klavyesinde duruyorsa bilgi kaybı yoktur. Bu satır ürün
+            # adı taşımaz.
+            if not _link_is_carried(text, start, end, entities, carried_urls):
+                continue
+        elif reason == "url":
+            # Yalnız adres taşıyan satır (``🔗 https://onu.al/fizd``). Kullanıcı
+            # isteği: tespit edilen link satırı alıntıda kalmasın (hem yer kaplıyor
+            # hem ürün adı kısaltmasını artırıyor). Adres ekte/klavyede taşınıyorsa
+            # silinir; tek taşıyıcıysa satır ve adres yerinde kalır.
             if not _link_is_carried(text, start, end, entities, carried_urls):
                 continue
         elif reason == "meta":
@@ -291,8 +350,14 @@ def quoted_detected_line_spans(
             # parçasıdır; kanal adı bildirimin alt satırında zaten yazıyor.
             if _line_urls(text, start, end, entities):
                 continue
-        elif _line_has_link(text, start, end, entities):
-            continue   # linkli ürün adı satırı alıntının taşıyıcısıdır, silinmez
+        elif _line_has_link(text, start, end, entities) \
+                and not _link_is_carried(text, start, end, entities, carried_urls):
+            # Linkli ürün adı satırı normalde alıntının tek taşıyıcısıdır,
+            # silinmez. Kullanıcı kuralı: ad VE link ikisi de güvenle tespit
+            # edildiyse (ad kaynağı ``title_source_lines`` ile kesin, üst
+            # satırdaki ad zaten yazılı; adres de ekte/klavyede taşınıyor)
+            # satır alıntıdan çıkarılır. Adres taşınmıyorsa satır kalır.
+            continue
         spans.append((start, end))
     # Satır sonu da gitsin: ardında boş satır kalmasın (alıntıda zaten boş
     # satır varsa o kendi biçimiyle durur).

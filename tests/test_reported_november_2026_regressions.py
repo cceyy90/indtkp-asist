@@ -242,14 +242,40 @@ class QuotedDetectedLineCleanupTest(unittest.TestCase):
         self.assertEqual(composed["header"],
                          "₺1.562 — Calvin Klein LOW PRO CUPS WT SUEDE MG Spor AyakkabıKadın 37")
 
-    def test_linked_title_line_stays(self):
+    def test_linked_title_line_is_removed_when_name_and_link_are_certain(self):
+        """Kullanıcı kuralı (bu testin eski hâli DEĞİŞTİRİLDİ): ad ve link
+        ikisi de güvenle tespit edildiyse satır alıntıdan çıkar.
+
+        Eski test "linkli ürün adı satırı alıntının tek taşıyıcısıdır, silinmez"
+        diyordu. Yeni kural bunu dar biçimde gevşetir: ad üst satırda yazılı
+        (``title_source_line`` kesin) ve adres ekte/klavyede taşınıyorsa
+        (``carried_urls``) satır silinir. Adres TAŞINMIYORSA eski garanti sürer
+        (bkz. ``test_linked_title_line_stays_when_it_is_the_only_carrier``).
+        """
         title = "Dyson V8 Origin Kablosuz Süpürge"
         entity = _text_link(0, sanitize.utf16_length(title), "https://www.hepsiburada.com/p")
         composed = _compose(DYSON, clean=False)
         self.assertIn(title, composed["body"])
         linked = _compose(DYSON, clean=True, entities=[entity])
-        self.assertEqual(linked["body"], composed["body"],
-                         "linkli ürün adı satırı alıntının tek taşıyıcısıdır, silinmez")
+        self.assertNotIn(title, linked["body"],
+                         "ad üst satırda + adres taşınıyor → mükerrer satır çıkar")
+        self.assertEqual(linked["header"], composed["header"])
+        self.assertEqual(linked["price"], composed["price"])
+        self.assertIn(constants.PRODUCT_LINK_TEXT, linked["appendix"],
+                      "adres yeni evinde: 👉 Ürün Linki 👈 satırı")
+
+    def test_linked_title_line_stays_when_it_is_the_only_carrier(self):
+        """Adres başka yerde taşınmıyorsa linkli ad satırı silinmez (eski garanti)."""
+        title = "Dyson V8 Origin Kablosuz Süpürge"
+        entity = _text_link(0, sanitize.utf16_length(title), "https://www.hepsiburada.com/p")
+        with mock.patch.object(appstate, "SMART_HEADER", True), \
+             mock.patch.object(appstate, "CLEAN_QUOTE_DUPLICATES", True):
+            composed = composer.compose_message(
+                _message(DYSON, [entity]), link_kinds=(), source_name="Kaynak",
+            )
+        self.assertIn(title, composed["body"],
+                      "adresin tek taşıyıcısı olan satır alıntıda kalır")
+        self.assertEqual(composed["appendix"], "")
 
     def test_linked_code_line_stays(self):
         start = sanitize.utf16_length(KOZMODA[:KOZMODA.index("KOZMODA150")])
