@@ -88,11 +88,18 @@ def quoted_detected_line_spans(
     wanted.update(quoted_code_lines(text))
     if not wanted:
         return []
-    spans = [
-        (match.start(), match.end())
-        for match in re.finditer(r"[^\n]+", text)
-        if match.group(0) in wanted and not _line_has_link(text, match.start(), match.end(), entities)
-    ]
+    spans = []
+    for match in re.finditer(r"[^\n]+", text):
+        if match.group(0) not in wanted or _line_has_link(text, match.start(), match.end(), entities):
+            continue
+        start, end = match.start(), match.end()
+        # Satırın kendisiyle birlikte satır sonu da gider: ardında boş satır kalmasın
+        # (alıntıda zaten boş satır varsa o kendi biçimiyle durur).
+        if text[end:end + 1] == "\n":
+            end += 1
+        elif start > 0 and text[start - 1] == "\n":
+            start -= 1
+        spans.append((start, end))
     if not spans or not any(char.isalnum() for char in _remove_spans(text, spans)):
         return []  # alıntı boşalacaksa hiçbir satır silinmez
     return spans

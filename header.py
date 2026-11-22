@@ -43,6 +43,9 @@ _HEADER_PRICE_RE = re.compile(
 )
 
 
+_HEADER_FOREIGN_RE = re.compile(r"[$€£]\d[\d.,]*")
+
+
 def is_header_price(text: str) -> bool:
     """Metin üst satırın fiyat kısmı mı? ``56₺``, ``12.299,90 TL``, ``₺1.299``, ``❓``.
 
@@ -55,7 +58,7 @@ def is_header_price(text: str) -> bool:
         return False
     if value == PRICE_MISSING_MARK:
         return True
-    return bool(_HEADER_PRICE_RE.fullmatch(value))
+    return bool(_HEADER_PRICE_RE.fullmatch(value) or _HEADER_FOREIGN_RE.fullmatch(value))
 
 
 def header_price_text(value: float | None) -> str:
@@ -72,6 +75,13 @@ def header_price_text(value: float | None) -> str:
     whole = math.trunc(value)  # kuruşu at; asla yuvarlama
     text = f"{whole:,}".replace(",", ".")
     return f"{PRICE_CURRENCY_MARK}{text}"
+
+
+def header_foreign_price_text(value: float, symbol: str) -> str:
+    """Yabancı para üst satır yazısı: ``$12,99``, ``€79,99``, ``$1.299`` (Türkçe ayraçlar; kuruş varsa korunur)."""
+    cents = round((value - math.trunc(value)) * 100)
+    whole = f"{math.trunc(value):,}".replace(",", ".")
+    return f"{symbol}{whole}" + (f",{cents:02d}" if cents else "")
 
 
 def build_header_line(price_text: str, title: str) -> str:

@@ -22,6 +22,7 @@ Dahili/harici kelime ve takip edilen grup listelerini Telegram'dan yönetebilirs
 | Bildirim düzeni, hızlı tarama, güvenilirlik | [docs/bildirimler.md](docs/bildirimler.md) |
 | İletim zinciri, gizli bağlantılar, fiyat arama düğmeleri | [docs/iletim-ve-linkler.md](docs/iletim-ve-linkler.md) |
 | Tekrar birleştirme | [docs/tekrar-birlestirme.md](docs/tekrar-birlestirme.md) |
+| Fiyat/ürün adı tespiti ve mesaj kurma sırası | [docs/tespit-ve-mesaj-kurma.md](docs/tespit-ve-mesaj-kurma.md) |
 | Akakçe ürün takibi | [docs/urun-takibi.md](docs/urun-takibi.md) |
 | ID doğrulama, sorun giderme, güvenlik | [docs/sorun-giderme-ve-guvenlik.md](docs/sorun-giderme-ve-guvenlik.md) |
 | Yeni sürümü devreye alma, `GH_PAT`, doğrulama listesi | [docs/bakim.md](docs/bakim.md) |

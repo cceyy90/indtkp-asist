@@ -28,7 +28,7 @@ from constants import (
     MESSAGE_LINK_LABEL,
     PRODUCT_LINK_TEXT,
 )
-from header import build_header_line, header_price_text, PRICE_MISSING_MARK
+from header import build_header_line, header_foreign_price_text, header_price_text, PRICE_MISSING_MARK
 from producttitle import _is_coupon_announcement, _search_query, is_product_link
 from quotes import strip_quoted_detected_lines
 from sanitize import (
@@ -152,7 +152,9 @@ def _compose_resolve_header(
             # yalnız gerçekten fiyatsız duyurular gelir.
             price_text = ""
         else:
-            price_text = PRICE_MISSING_MARK
+            # Yalnızca TL tutarı HİÇ yoksa: TL fiyatı belirsiz bir iletide dolar tutarı gösterip yanıltmayız.
+            foreign = None if price_filter.PRICE_RE.search(source_body) else price_filter.extract_foreign_price(source_body)
+            price_text = header_foreign_price_text(*foreign) if foreign else PRICE_MISSING_MARK
         quote_body = bool(source_body.strip())
     if price_text == PRICE_MISSING_MARK and not product_title:
         price_text = ""
