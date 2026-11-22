@@ -201,6 +201,15 @@ _COND_BEFORE_RE = re.compile(
     r"(?:\d+\s*adet(?:\s*al[ıi]m\w*)?|al[ıi]mda|al[ıi]mlarda|\d+\.\s*ürün\w*|ikinci\s+ürün\w*|"
     r"\d+\s*al\s*\d+\s*öde)\s*$"
 )                                                           # "2 adet alımda 48 TL", "2. ürün 1 TL"
+# "N Al M Öde" kampanyası tutarın HEMEN önünde: "3 Al 2 Öde İle: 78.79 TL",
+# "2 al 1 öde ile 94 TL", "3 al 2 öde ile toplam 94 TL". Tutarın önündeki
+# iki nokta/em dash gibi ayraçlar (`İle:` / `ile —`) anlamı değiştirmez;
+# eski kalıp bunları görmediği için kampanya tutarı ürün fiyatı sanılıyor ve
+# güçlü `💰 Fiyat:` satırıyla birlikte "iki farklı tutar" (belirsiz → ❓)
+# sayılıyordu. Yalnız satır SONU aranır; "3 al 2 öde" bir cümle içinde
+# geçiyorsa (ör. "3 al 2 öde fırsatı") tutar etkilenmez.
+_BUY_PAY_BEFORE_RE = re.compile(r"\d+\s*al\s*\d+\s*öde\b.*$")
+_BUY_PAY_TOTAL_RE = re.compile(r"\b(?:ile\s+)?toplam\s*[:=]?\s*$")
 _FIRST_PARTY_RE = re.compile(r"\b1p\b")                    # Amazon (1P) son fiyatı → eski/başka fiyat
 # Kampanya koşulu tutarı: "2. ürün 1 TL", "ikinci ürüne 1₺", "2. ürün: 1 TL",
 # "2 al 2. 1₺", "2 alana 1 TL", "1 TL ek ürün". Bu tutar ürünün satış fiyatı
@@ -637,8 +646,9 @@ def _relate_handle_campaign_and_unit(c: Candidate, before: str, after: str) -> b
                 or re.search(r"\d+\s+al\s+\d+\s+öde\b", before)
             c.cls, c.role, c.strong = "cond", "multi_unit" if explicit_multi else "unit", True
             return True
-    if re.search(r"\d+\s+al\s+\d+\s+öde(?:\s+ile)?(?:\s+toplam)?\s*$", before) and c.cls in {"price", "cond"}:
-        c.cls, c.role, c.strong = "cond", "multi_total" if before.endswith("toplam") or re.match(r"^toplam\b", after) else "multi_unit", False
+    if _BUY_PAY_BEFORE_RE.search(before) and c.cls in {"price", "cond"}:
+        total = bool(_BUY_PAY_TOTAL_RE.search(before) or re.match(r"^toplam\b", after))
+        c.cls, c.role, c.strong = "cond", "multi_total" if total else "multi_unit", False
         return True
     return False
 
@@ -973,10 +983,21 @@ def _extract_select_best(pool: list[Candidate], units: list[Candidate]) -> tuple
     values = {c.value for c in pool}
     best = pool[0] if pool else units[0]
     ambiguous = len(values) > 1 or (not pool and bool(units) and not best.strong)
+    # Çoklu alım ("2 al 1 öde ile …", "3 Al 2 Öde İle: …") tutarı ayrı satırda
+    # ise ancak "tanesi/adedi" gibi açık BİRİM işareti taşıyorsa toplamı
+    # gölgeleyebilir: "519 TL" + "(2 Adet Alımda) 1 adet 369 TL" → 369.
+    # Etiketsiz çoklu alım tutarı ("🎁 3 Al 2 Öde İle: 78.79 TL") başka bir
+    # ürüne/kampanya duyurusuna da ait olabilir; "💰 Fiyat: 118.19 TL" gibi
+    # etiketli fiyatı gölgelemez. AYNI satırdaki toplam ise bağlam kesindir
+    # ("Fiyat: 189 TL / 2 al 1 öde ile 94 TL" → 94; mevcut davranış).
+    # "tanesi 137 TL" gibi BİRİM dökümü ürünün kendi parçasıdır; ayrı satırda
+    # da geçerlidir (mevcut davranış korunur).
+    pool_lines = {c.line for c in pool}
     for c in units:
-        if c.role == "multi_unit" and c.value < best.value:
+        if c.role == "multi_unit" and c.value < best.value \
+                and (c.line in pool_lines or c.strong):
             best = c
-        elif c.role == "unit" and c.value < best.value and c.line not in {p.line for p in pool}:
+        elif c.role == "unit" and c.value < best.value and c.line not in pool_lines:
             best = c
     return best, ambiguous
 
@@ -1072,7 +1093,7 @@ _META_LABEL_RE = re.compile(r"^\s*([^\W\d_][^\d:]{0,18}?)\s*:\s*\S")
 _TITLE_LABELS = frozenset({"ürün", "ürün adı", "ürün ismi", "başlık", "model", "isim"})
 _META_WORDS_RE = re.compile(
     r"kupon|\bkod\b|kodu|taksit|kargo|satıcı|satici|stok|geçerli|gecerli|tarihine kadar|"
-    r"fiyat geçmişi|fiyat gecmisi|en düşük|en dusuk|ortalama|yorum|puan|değerlendirme|"
+    r"fiyat geçmişi|fiyat gecmisi|en düşük|en dusuk|ortalama|yorum|(?<!\w)puan|değerlendirme|"
     r"(?<![\w-])link(?![\w-])|tıkla|tikla|sepette|iade|teslimat|ilk \d+|adet ile sınırlı|ödeme|odeme|mağaza|magaza|medyan|gerçek fırsat|gercek firsat|taraf satıcı|taraf satici|fiyat\w*\s*:|fark\s*:|son fiyat|kontrol edin|tanesi|uygula\w*|yerine|(?:adet|birim|tane)\s*(?:baş[ıi]|fiyat[ıi])",
     re.IGNORECASE,
 )
@@ -1839,6 +1860,16 @@ def _line_is_strict_product(raw: str, title: str) -> bool:
         r"\b(?:ürün|ikinci\s+el|sıfır|negatif|boş|bozuk|girdiler|politika|korunur)\b", plain,
     ) or re.search(r"\bprime\s+üyelerine\s+özel\b", plain):
         return False
+    # Etiket/değer biçimindeki zaman satırı ürün adı değildir:
+    # "⏰ Amazon'a göre fırsat bitişi: 27.11.2026 23:55". Satırın KENDİ başlığı
+    # (etiket + ilk değer) ile karşılaştırıldığında birebir eşleşiyordu ve
+    # ``title_source_lines`` ikinci bir "ad kaynağı" sanıp her şeyi
+    # belirsizleştiriyordu (DeFacto vakası). Yalnız bu iki dar söz aranır.
+    if re.search(r"\b(?:bitiş\w*|bitis\w*|başlangıç|baslangic|son\s+tarih|kalan\s+süre)\b.*[:=]",
+                 plain):
+        return False
+    if re.search(r"\b(?:itibarıyla|itibariyla|itibaren)\b", plain):
+        return False
     if PRICE_RE.search(raw) or _URL_RE.search(raw) or _MENTION_RE.search(raw) \
             or _PERCENT_RE.search(raw) or _META_WORDS_RE.search(norm(raw)) \
             or _COUPON_CODE_CONTEXT_RE.search(norm(raw)):
@@ -1988,14 +2019,7 @@ def title_source_line(
 
     wanted = _strip_trailing_ellipsis(title)
     if wanted:
-        targets = [item for item in entries
-                   if item[0] >= 1.0 and _line_is_quote_source(item[3], item[2], wanted)]
-        # Kanalın kendisi de üst satırdaki adı taşıyabilir (kaynak adı satırı);
-        # ``source_name`` verildiğinde o satır hedef DEĞİLDİR.
-        source = norm(source_name).strip(" .,:;!-") if source_name else ""
-        if source:
-            targets = [item for item in targets
-                       if norm(_strip_trailing_ellipsis(item[3])).strip(" .,:;!-") != source]
+        targets = _title_quote_targets(entries, wanted, source_name)
         if len(targets) != 1:
             return None
         target = targets[0]
@@ -2027,9 +2051,104 @@ def title_source_line(
     return index, raw, line_title
 
 
+def _line_word_identical(raw: str, product_title: str) -> bool:
+    """Satırın kelimeleri üst satırdaki adın kelimeleriyle AYNI mı?
+
+    ``⚽ DeFacto …`` + alıntıdaki ``📦 DeFacto …``: emoji dışında tek söz
+    farkı yoktur. Karşılaştırma tam eşitliktir; ``_line_is_quote_source`` gibi
+    kırpılmış önek/parça toleransları burada UYGULANMAZ. Böylece
+    ``Pamuk Havlu`` / ``Cam Bardak`` gibi iki ayrı ürün satırı "aynı adın
+    kopyası" sayılmaz (o durumda hiçbir satır silinmez).
+    """
+    raw_words = _quote_line_tokens(raw)
+    title_words = [norm(word) for word in _TOKEN_RE.findall(product_title or "")]
+    return bool(raw_words) and raw_words == title_words
+
+
+def _title_quote_targets(
+    entries: Sequence[tuple[float, int, str, str]], wanted: str, source_name: str = "",
+) -> list[tuple[float, int, str, str]]:
+    """Üst satırdaki adı güvenle andıran adaylar (kanal imzası elenmiş).
+
+    Dönen liste HENÜZ kesin değildir: birden çok farklı satır üst satırdaki adı
+    andırıyorsa hangisinin silineceği belirsizdir. Kesinlik kararını
+    ``title_source_lines`` (birebir kopya çiftlerini çözer) ve
+    ``title_source_line`` (tek hedef ister) verir.
+    """
+    targets = [item for item in entries
+               if item[0] >= 1.0 and _line_is_quote_source(item[3], item[2], wanted)]
+    # Kanalın kendisi de üst satırdaki adı taşıyabilir (kaynak adı satırı);
+    # ``source_name`` verildiğinde o satır hedef DEĞİLDİR.
+    source = norm(source_name).strip(" .,:;!-") if source_name else ""
+    if source:
+        targets = [item for item in targets
+                   if norm(_strip_trailing_ellipsis(item[3])).strip(" .,:;!-") != source]
+    return targets
+
+
+def title_source_lines(
+    text: str, hints: Sequence[str] = (), limit: int = 160, title: str = "",
+    source_name: str = "",
+) -> list[tuple[int, str, str]]:
+    """Alıntıdaki TÜM güvenilir ad kaynağı satırları (bkz. ``title_source_line``).
+
+    ``title_source_line`` tek satırla çalışır ve kaynak şablonu adı iki satıra
+    yazdığında (üst ``⚽`` satırı + alıntıdaki ``📦`` satırı) belirsizlik sayıp
+    ``None`` dönüyordu; alıntıda ad kalıyordu. Burada aynı adı taşıyan kopyalar
+    birlikte döner. Kurallar ``title_source_line`` ile aynıdır:
+
+    * özel yol devreye girmemeli, rakip başka bir ürün adı satırı olmamalı,
+    * her satır adla (kelime bazında) BAŞLAMALI, komşularla genişletilmemeli
+      ve `` | ``/`` — `` ile parçalanmamalı,
+
+    tek fark: aynı adı taşıyan birden çok satır hedef sayılır. ``title`` boşsa
+    eski (tek satır) davranışı korunur.
+    """
+    if _title_handle_special(text, hints, limit) is not None:
+        return []
+    lines = (text or "").split("\n")
+    entries = _title_collect_entries(lines, _title_hint_tokens(hints))
+    if not entries:
+        return []
+    wanted = _strip_trailing_ellipsis(title)
+    if not wanted:
+        single = title_source_line(text, hints, limit)
+        return [single] if single else []
+    targets = _title_quote_targets(entries, wanted, source_name)
+    if not targets:
+        return []
+    # Aynı adın BİREBİR kopyaları (emoji dışında tek söz farkı yok) birlikte
+    # hedeftir: ``⚽ DeFacto …`` + alıntıdaki ``📦 DeFacto …``. Kopya olmayan
+    # başka bir hedef varsa (``Pamuk Havlu`` + ``Cam Bardak``) belirsizlik
+    # sürer: hiçbiri silinmez.
+    exact = [item for item in targets if _line_word_identical(item[3], wanted)]
+    if not exact:
+        if len(targets) != 1:
+            return []
+        exact = targets
+    if len(targets) > 1 and len(exact) != len(targets):
+        return []
+    exact_indexes = [item[1] for item in exact]
+    for item in exact:
+        if _competitor_product_lines(entries, item, source_name, exact_indexes):
+            return []
+    picked: list[tuple[int, str, str]] = []
+    for item in exact:
+        index, line_title, raw = item[1], item[2], item[3]
+        if _title_extend_with_neighbors(line_title, index, lines) != line_title:
+            continue
+        if not _words_start_with(_quote_line_tokens(raw), _quote_line_tokens(wanted)):
+            continue
+        if len(_segments(raw)) != 1:
+            continue
+        picked.append((index, raw, line_title))
+    return picked
+
+
 def _competitor_product_lines(
     entries: Sequence[tuple[float, int, str, str]],
     target: tuple[float, int, str, str], source_name: str = "",
+    same_title_lines: Sequence[int] = (),
 ) -> list[tuple[float, int, str, str]]:
     """Hedef dışında, silinemeyecek BAŞKA bir ürün adı satırı var mı?
 
@@ -2037,11 +2156,16 @@ def _competitor_product_lines(
     hangi satırın üst başlığa ait olduğu belirsizdir; hiçbir satır silinmez.
     Fiyat taşıyan satır (``₺899 — Ürün``), kanalın kendi adı (``source_name``)
     ve metadata satırları rakip sayılmaz: bunlar ürün adı değildir.
+
+    ``same_title_lines`` üst satırdaki adı AYNEN taşıyan öteki kopyaların satır
+    numaralarıdır (``⚽ DeFacto …`` + alıntıdaki ``📦 DeFacto …``): aynı adın
+    kopyası rakip değildir, ikisi de mükerrerdir.
     """
     source = norm(source_name).strip(" .,:;!-") if source_name else ""
+    ignored = set(same_title_lines)
     competitors = []
     for item in entries:
-        if item[1] == target[1]:
+        if item[1] == target[1] or item[1] in ignored:
             continue
         score, _, line_title, raw = item
         if score < 1.0 or not _line_is_strict_product(raw, line_title):

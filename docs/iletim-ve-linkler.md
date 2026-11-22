@@ -188,27 +188,35 @@ modlarında satır olarak yazılır.
 
 `clean_quote_duplicates: true` (bu depoda açık) alıntıdaki tekrarı temizler.
 Hangi satırların çıkacağı **üst satıra yazılan addan** (`product_title`) türetilir;
-ünlü (`price_filter.title_source_line(text, title=…, source_name=…)`) o adın
-kaynak satırını bulur. Çıkarılan satırlar:
+ünlü (`price_filter.title_source_lines(text, title=…, source_name=…)`) o adın
+kaynak satırlarını bulur. Çıkarılan satırlar:
 
-* üst satırdaki adın **kendisi** — tam eşleşme, baştaki emoji (`⚡`/`📦`) ve üst
-  satıra sığdırma için **kırpılmış** ad (`… Bebek Ağlaması…`) durumlarında da.
-  Böylece ad üst satırda kısaltılsa bile alıntıdaki TAM ad satırı silinir; kısa
-  (tek kelimelik) bir ad başka bir ürünün ön eki sayılıp silinmez: kırpma izi
-  (`…`) aranır ve silme yalnız tek yönlüdür,
+* üst satırdaki adın **kendisi** — tam eşleşme, baştaki emoji (`⚡`/`📦`), üst
+  satıra sığdırma için **kırpılmış** ad (`… Bebek Ağlaması…`) ve kaynağın adı
+  ikinci kez yazdığı **birebir kopya** (`⚽ DeFacto …` + alıntıdaki `📦 DeFacto …`)
+  durumlarında da. Böylece ad üst satırda kısaltılsa bile alıntıdaki TAM ad satırı
+  silinir; kısa (tek kelimelik) bir ad başka bir ürünün ön eki sayılıp silinmez:
+  kırpma izi (`…`) aranır ve silme yalnız tek yönlüdür. Kopya sayılmayan İKİ AYRI
+  ad satırı varsa (`Pamuk Havlu` + `Cam Bardak`) hiçbiri silinmez,
 * `_coupon_codes` ile **doğrulanmış**, tek başına duran kupon kodu satırı,
 * ürün linki/CTA satırı (`👉 Ürün Linki 👈`, `FIRSATA GİT`, `Aşağıdaki butona
-  tıkla…`): yalnız bu CTA sözlerinden oluşan satır silinir (`Tapo C200 Ürün
-  Kılıfı` gibi adlar korunur). Adresin **tek taşıyıcısı** olan satır silinmez:
-  adres ekin `👉 Ürün Linki 👈` satırında ya da bot klavyesinde taşınıyorsa satır
-  çıkarılır; aksi halde satır ve gizli hyperlink yerinde kalır,
+  tıkla…`, `👉 Amazon'da incele`, `🛒 Ürüne git`): yalnız bu CTA/mağaza sözlerinden
+  oluşan satır silinir (`Tapo C200 Ürün Kılıfı` gibi adlar korunur),
+* **yalnızca adres taşıyan satır** (`🔗 https://onu.al/fizd`): tanıtım bilgisi
+  değildir, adres ekin `👉 Ürün Linki 👈` satırında/gömülü hyperlink'inde zaten
+  yazıyor. Yer kazandırır ve ürün adı kısaltmasını azaltır,
+* linkli ürün adı satırı — **ad ve link ikisi de güvenle tespit edildiyse**:
+  ad kaynağı kesin (`title_source_lines`) ve satırdaki her adres başka yerde
+  taşınıyorsa satır çıkar. Ad/bağlantı kesin değilse ya da adresin **tek
+  taşıyıcısı** o satırsa satır (ve gizli hyperlink) yerinde kalır,
 * `tanıtım`/`#tanıtım`/`#reklam`/`#işbirliği`/`sağlandı … içerebilir` sözünü
   taşıyan tanıtım satırı — **ürün adının parçası değilse** (adla ortak kelime
   taşıyan satır korunur),
 * ürün adı taşımayan, yalnız bezeme satırı (`👇👇 … 👇👇`).
 
 "Kesin" değilse hiç dokunulmaz: birden çok ürün adayı, satır içinde fiyat,
-tespit edilemeyen kod ya da linkli ürün adı satırı. **Fiyat satırı korunur**
+tespit edilemeyen kod ya da adresi başka yerde taşınmayan linkli satır.
+**Fiyat satırı korunur**
 (`💰 117,22 TL`): eski davranış ve `test_price_context` beklentisi budur. Tek
 satırlık alıntı yalnız ürün adını taşıyorsa boşaltılmaz; alıntı **tanıtım/CTA
 satırları çıkarıldıktan sonra** boş kalıyorsa tümüyle kaldırılır (blok alıntı hiç
