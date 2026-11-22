@@ -330,6 +330,11 @@ class PriceIsCarriedRequiresProductIdentityTest(unittest.TestCase):
     aynı fiyatlı farklı ürün satırı mükerrer sanılıp alıntıdan çıkarılır.
     """
 
+    def _carried(self, text: str, title: str, index: int = 0) -> bool:
+        match = list(re.finditer(r"[^\n]+", text))[index]
+        return quotes._price_is_carried(
+            text, match, quotes._title_words(price_filter._strip_trailing_ellipsis(title)))
+
     def _removed(self, text: str, title: str) -> list[str]:
         out, _ = quotes.strip_quoted_detected_lines(text, [], title, (), "", ())
         return [line for line in text.split("\n")
@@ -357,6 +362,47 @@ class PriceIsCarriedRequiresProductIdentityTest(unittest.TestCase):
         # Fiyatı BAŞKA hiçbir satırda yazmayan tutar satırı korunur.
         removed = self._removed("Telefon\n\nTelefon\n\n💰 11.499 TL", "Telefon")
         self.assertFalse(any("11.499" in line for line in removed), removed)
+
+    # --- SINIR: tek kelimelik ürün adı -------------------------------
+    def test_single_word_name_duplicate_is_recognised(self):
+        self.assertTrue(self._carried("₺450 — Kettle\n\nKettle 450 TL", "Kettle"))
+
+    def test_single_word_name_does_not_authorise_another_product(self):
+        # "Kettle" tek sözü "Kettle Pro Max" / "Bosch Kettle"ı kapsıyor
+        # görünür; alt küme yetmez, model/marka eki olmamalı.
+        for other in ("Kettle Pro Max 450 TL", "Bosch Kettle 450 TL"):
+            with self.subTest(other=other):
+                self.assertFalse(self._carried(f"₺450 — Kettle\n\n{other}", "Kettle"))
+
+    # --- SINIR: aynı marka / ortak söz, farklı ürün -------------------
+    def test_same_brand_different_model_is_not_a_duplicate(self):
+        cases = [
+            ("₺599 — Xiaomi Buds\n\nXiaomi Buds 5 Pro 599 TL", "Xiaomi Buds"),
+            ("₺599 — Xiaomi Buds\n\nXiaomi Buds 5 599 TL", "Xiaomi Buds"),
+            ("₺599 — Xiaomi Buds\n\nXiaomi Buds 4 599 TL", "Xiaomi Buds"),
+            ("₺4.748 — Philips Ütü\n\nPhilips Lamba 4.748 TL", "Philips Ütü"),
+            ("₺12.999 — iPhone 15\n\niPhone 16 12.999 TL", "iPhone 15"),
+            ("₺6.999 — TV\n\nTV Box 6.999 TL", "TV"),
+        ]
+        for text, title in cases:
+            with self.subTest(title=title, text=text.split("\n\n")[1]):
+                self.assertFalse(self._carried(text, title))
+
+    def test_model_number_is_part_of_the_identity(self):
+        # ``Buds 5``teki 5 model numarasıdır (tutar değil): kimliğe katılır.
+        self.assertEqual(quotes._product_words("Xiaomi Buds 5 599 TL"),
+                         {"xiaomi", "buds", "5"})
+        self.assertEqual(quotes._product_words("₺599 — Xiaomi Buds 5"),
+                         {"xiaomi", "buds", "5"})
+
+    def test_different_model_line_is_not_removed_from_the_quote(self):
+        for other in ("Xiaomi Buds 5 599 TL", "Xiaomi Watch 5 599 TL",
+                      "Kettle Pro Max 450 TL"):
+            with self.subTest(other=other):
+                removed = self._removed(
+                    f"Xiaomi Buds\n\n👉 Ürün Linki 👈\n\n{other}\n\n💰 599 TL",
+                    "Xiaomi Buds")
+                self.assertFalse(any(other in line for line in removed), removed)
 
 
 # ---------------------------------------------------------------------------

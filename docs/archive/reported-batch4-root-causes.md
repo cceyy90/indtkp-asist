@@ -190,3 +190,50 @@ karşılaştırmasından çıkarılır (`_product_words`). Kullanılmayan
 * korpus A/B: **fiyat farkı 0**; bu turda başlık/gövde farkı **0**
   (düzeltmeler mevcut doğru davranışı hiç değiştirmedi),
 * `git diff --check` temiz.
+
+### 9.4 Sınır testleri: tek kelimelik adlar + aynı marka/farklı ürün
+
+`_price_is_carried`'in iki sınır alanı yeniden üretildi; **ikisi de açıktı**.
+
+**A) Tek kelimelik ürün adı.** Kimlik tek söz olduğunda alt-küme testi her
+şeyi kapsıyor görünüyordu:
+
+| Üst satır | Alıntıdaki satır | Önce | Sonra |
+|---|---|---|---|
+| `Kettle` | `Kettle 450 TL` (mükerrer) | True ✓ | True ✓ |
+| `Kettle` | `Kettle Pro Max 450 TL` | **True ✗** | False ✓ |
+| `Kettle` | `Bosch Kettle 450 TL` | **True ✗** | False ✓ |
+| `TV` | `TV Box 6.999 TL` | **True ✗** | False ✓ |
+
+**B) Aynı marka / ortak söz, farklı ürün.** Model eki kimliğe katılmıyordu:
+
+| Üst satır | Alıntıdaki satır | Önce | Sonra |
+|---|---|---|---|
+| `Xiaomi Buds` | `Xiaomi Buds 5 Pro` | **True ✗** | False ✓ |
+| `Xiaomi Buds` | `Xiaomi Buds 5` | **True ✗** | False ✓ |
+| `iPhone 15` | `iPhone 16` | **True ✗** | False ✓ |
+| `Philips Ütü` | `Philips Lamba` | False ✓ | False ✓ |
+
+**Kök neden 1 — alt küme.** `line_words <= other_words` "satırın sözleri
+diğerinde geçiyor" demek; tek sözlü kimlikte bu neredeyse her zaman doğru.
+**Düzeltme:** `_identity_is_duplicate`; ek olarak **diğer satır model/marka
+eklememeli** (`not other - source`). Ölçüm: gerçek mükerrerlerde fazla söz
+**0**, farklı üründe **≥1**.
+
+**Kök neden 2 — çıplak sayı.** `_PRICE_SPAN_RE` para birimini **isteğe bağlı**
+sayıyordu; `Xiaomi Buds 5 599 TL` satırında `5` model numarası tutar sanılıp
+siliniyor, `Buds` ↔ `Buds 5` yanlışlıkla eşleşiyordu.
+**Düzeltme:** para birimi artık **zorunlu** (`₺2.997` ya da `2.997 TL`); çıplak
+sayı model numarasıdır ve kimliğe katılır (`iPhone 15`, `Buds 4`, `128 GB`).
+
+**Doğrulama.** 14/14 sınır vakası doğru; gerçek Koorui/Jacobs/iPhone mükerrerleri
+korunuyor; composer yolunda farklı ürün satırları **silinmiyor** (yalnız CTA);
+7 gerçek vakada kaynak satır `[4]` değişmedi.
+
+| Kontrol | Sonuç |
+|---|---|
+| Tam süit | **1400 test, 0 hata** (1395 + 5 yeni sınır testi) |
+| Golden | **birebir aynı** (`041262944a0372f3`) |
+| A/B fiyat farkı | **0** |
+| A/B bu turun etkisi | başlık 0 / fiyat 0 / gövde 0 |
+| `git diff --check` | temiz |

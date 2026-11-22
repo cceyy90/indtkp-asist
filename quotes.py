@@ -426,11 +426,30 @@ def _price_is_carried(text: str, match: re.Match[str],
         if not line_numbers <= _price_numbers(other):
             continue     # tutar başka satırda yazılı değil
         other_words = _product_words(other)
-        if line_words <= other_words:
+        if _identity_is_duplicate(line_words, other_words):
             return True
-        if title_set and title_set <= other_words:
+        if title_set and _identity_is_duplicate(title_set, other_words):
             return True
     return False
+
+
+def _identity_is_duplicate(source: set[str], other: set[str]) -> bool:
+    """Kaynak kimlik, diğer satırın kimliğinin MÜKERRERİ mi?
+
+    İki koşul birlikte: (1) kaynağın tüm kimlik sözleri diğer satırda geçer,
+    (2) diğer satır kaynağa MODEL/MARKA EKLEMEZ — yani geriye kalan söz bir
+    ürün kimliği taşımaz.
+
+    Ölçüm (korpustan): gerçek mükerrerlerde fazla söz **0**
+    (``Koorui E1512A Monitör`` = ``⚡ 2.997 TL - Koorui E1512A Monitör``);
+    aynı markayı paylaşan farklı üründe fazla söz **≥1**
+    (``Xiaomi Buds`` / ``Xiaomi Buds 5 Pro`` → ``pro``; ``Kettle`` /
+    ``Bosch Kettle`` → ``bosch``). Eski alt-küme testi bunları "mükerrer"
+    sayıp fiyatlı satırı sildirebiliyordu.
+    """
+    if not source or not source <= other:
+        return False
+    return not other - source
 
 
 # Fiyat/tutar sözleri ürün kimliği değildir; karşılaştırmada sayılmazlar.
@@ -440,14 +459,23 @@ _PRICE_STOP_WORDS = frozenset(
 
 
 def _product_words(text: str) -> set[str]:
-    """Satırdaki ÜRÜN sözleri: fiyat aralıkları ve tutar sözleri çıkarılmış."""
+    """Satırdaki ÜRÜN sözleri: TUTAR aralıkları ve tutar sözleri çıkarılmış.
+
+    Yalnız para birimi taşıyan sayılar tutardır. Çıplak sayı model numarasıdır
+    (``Xiaomi Buds 5``, ``iPhone 15``, ``128 GB``) ve kimliğe KATILIR; para
+    birimini isteğe bağlı sayan eski kalıp ``Buds 5``teki ``5``i siliyor ve
+    ``Buds`` ↔ ``Buds 5`` çiftini yanlışlıkla "mükerrer" yapıyordu.
+    """
     plain = text or ""
     for found in _PRICE_SPAN_RE.finditer(plain):
         plain = plain.replace(found.group(0), " ")
     return set(_title_words(plain)) - _PRICE_STOP_WORDS
 
 
-_PRICE_SPAN_RE = re.compile(r"₺?\s*\d+(?:[.,]\d+)*\s*(?:tl|try|₺)?", re.IGNORECASE)
+# Tutar aralığı: para birimi ÖNDE (``₺2.997``) ya da ARKADA (``2.997 TL``)
+# olmalı; ikisi de yoksa sayı model numarasıdır ve silinmez.
+_PRICE_SPAN_RE = re.compile(
+    r"(?:₺\s*\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*\s*(?:tl|try|₺))", re.IGNORECASE)
 
 
 def _price_numbers(line: str) -> set[str]:
