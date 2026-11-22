@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -286,6 +287,76 @@ class ChannelSignatureIsNotATitleTest(unittest.TestCase):
             THRUSTMASTER_TITLE, "Logitech G Pro Flight Yoke System PC Uçuş Simülatörü"))
         self.assertNotEqual(a, b)
         self.assertNotIn("yakala", a.lower())
+
+
+# ---------------------------------------------------------------------------
+# 5b) Varyant notu kuralı gerçek ürün adlarını ELEMEZ
+# ---------------------------------------------------------------------------
+
+class VariantRuleKeepsRealProductNamesTest(unittest.TestCase):
+    """``_VARIANT_NOTE_RE`` yalnız TÜMÜYLE bildirim olan kısa satırı eler.
+
+    Risk: ``renk … seçenek`` alternatifi satırın herhangi bir yerinde
+    eşleşirse, renk/varyant bilgisini adında taşıyan gerçek ürünler ve "var"
+    ile biten kısa ürün adları yanlışlıkla generic sayılır.
+
+    Bildirim satırlarının elenmesi ``test_reported_november_2026_batch3``
+    içinde zaten kilitli; burada yalnız YENİ korunan ürün adları var.
+    """
+
+    def test_real_names_with_colour_variant_words_survive(self):
+        for line in ("Kulaklık Siyah Renk Seçenekleri",
+                     "Bluetooth Kulaklık Renk Seçenekli",
+                     "RGB Renk Seçenekli Mekanik Klavye",
+                     "Tüm Renkler Mevcut Baskı"):
+            with self.subTest(line=line):
+                self.assertFalse(price_filter.is_generic_title(line))
+
+    def test_short_names_ending_with_var_survive(self):
+        for line in ("Şarj Kablosu Var", "Kargo Ücretsiz Var",
+                     "Araç İçin Telefon Tutucu Var"):
+            with self.subTest(line=line):
+                self.assertFalse(price_filter.is_generic_title(line))
+
+
+# ---------------------------------------------------------------------------
+# 5c) Fiyatlı satır ancak ÜRÜN KİMLİĞİ aynıysa silinir
+# ---------------------------------------------------------------------------
+
+class PriceIsCarriedRequiresProductIdentityTest(unittest.TestCase):
+    """Aynı tutarı taşıyan BAŞKA ürün, fiyatlı satırı sildiremez.
+
+    Risk: ``_price_is_carried`` tek ortak sözle ("xiaomi", "pro") yetinirse
+    aynı fiyatlı farklı ürün satırı mükerrer sanılıp alıntıdan çıkarılır.
+    """
+
+    def _removed(self, text: str, title: str) -> list[str]:
+        out, _ = quotes.strip_quoted_detected_lines(text, [], title, (), "", ())
+        return [line for line in text.split("\n")
+                if line.strip() and line.strip() not in out]
+
+    def test_different_product_with_the_same_price_is_not_removed(self):
+        removed = self._removed(
+            "₺599 — Xiaomi Buds\n\nXiaomi Watch 5 599 TL", "Xiaomi Buds")
+        self.assertEqual(removed, [], removed)
+
+    def test_same_amount_alone_does_not_authorise_removal(self):
+        # Tek ortak söz (marka) + aynı tutar yetmez.
+        self.assertFalse(quotes._price_is_carried(
+            "₺4.748 — Philips Ütü\n\nPhilips Lamba 4.748 TL",
+            re.match(r"[^\n]+", "₺4.748 — Philips Ütü"),
+            quotes._title_words("Philips Ütü")))
+
+    def test_true_duplicate_is_still_recognised(self):
+        self.assertTrue(quotes._price_is_carried(
+            '₺2.997 — Koorui E1512A Monitör\n\n⚡ 2.997 TL - Koorui E1512A Monitör',
+            re.match(r"[^\n]+", '₺2.997 — Koorui E1512A Monitör'),
+            quotes._title_words('Koorui E1512A Monitör')))
+
+    def test_single_carrier_price_line_is_never_removed(self):
+        # Fiyatı BAŞKA hiçbir satırda yazmayan tutar satırı korunur.
+        removed = self._removed("Telefon\n\nTelefon\n\n💰 11.499 TL", "Telefon")
+        self.assertFalse(any("11.499" in line for line in removed), removed)
 
 
 # ---------------------------------------------------------------------------

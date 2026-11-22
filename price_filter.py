@@ -1354,11 +1354,16 @@ _CONDITION_WORDS = frozenset(
 _VARIANT_NOTE_RE = re.compile(
     r"^(?:[^\w]*(?:renk|reng|beden|boyut|varyant|seçenek|secenek|option)\w*"
     r"(?:\s+[^\W\d_]\w*){0,3}\s+(?:seçene\w*|secene\w*|mevcut|seçin|secin)"
-    r"|(?:[^\w]*\w+){0,2}\s+(?:seçeneğ\w*|seceneg\w*)\s+var"
-    r"|(?:[^\w]*\w+\s+)?var\s*$"
-    r"|.*\b(?:renk|reng)\w*\s+seçenek\w*"
-    r"|(?:diğer|diger)\s+(?:renk|reng|beden|boyut)\w*(?:\s+\w+){0,3}\s+(?:için|icin)\s+bak\w*)"
-    r"(?:.*(?:için|icin|bak\w*))?$",
+    r"|(?:[^\w]*[^\W\d_]\w*){0,2}\s+(?:seçeneğ\w*|seceneg\w*)\s+var"
+    # "Var" ile biten kısa satır yalnız stok/durum bildirimi olabilir: tek söz
+    # ("Yedek Var") ya da son sözü "var" olan iki söz. "Şarj Kablosu Var"
+    # (ürün) buraya GİRMEZ.
+    r"|(?:[^\w]*[^\W\d_]\w*\s+){0,1}var\s*$"
+    # "Kulaklık Siyah Renk Seçenekleri" ürün adıdır: bu alternatif yalnız satır
+    # RENK ile BAŞLIYORSA devreye girer (her konumda arayınca ürün adını eler).
+    r"|(?:[^\w]*(?:(?:\d+|tüm|tum|farklı|farkli|birçok|bircok|çeşitli|cesitli)\s+)?(?:renk|reng)\w*\s+seçene\w*)"
+    r"|(?:diğer|diger)\s+(?:renk|reng|beden|boyut)\w*(?:\s+\w+){0,3}\s+(?:için|icin)\s+bak\w*\w*)"
+    r"(?:.*(?:için|icin|bak\w*)|(?:\s+[^\W\d_]\w*){1,2}\s*)?$",
     re.IGNORECASE,
 )
 

@@ -396,9 +396,19 @@ def _price_is_carried(text: str, match: re.Match[str],
     """Fiyatlı ad satırının fiyatı BAŞKA bir satırda da yazılı mı?
 
     Koorui: ``₺2.997 — Koorui …`` + ``⚡ 2.997 TL - Koorui …``. Alıntıdaki ad
-    satırı mükerrerdir; fiyatı üst satırda (3.000'in üstü değil, 2.997) zaten
+    satırı mükerrerdir; fiyatı üst satırda (3.000'in üst değil, 2.997) zaten
     var. Yalnız bu durumda satır silinebilir; ``💰 12.999 TL`` gibi fiyat
     TAŞIYAN tek satır her zaman korunur.
+
+    ÜRÜN KİMLİĞİ (güvenlik): "başka satırda aynı tutar var" yetmez — aynı
+    tutarı taşıyan BAŞKA bir ürün (``Xiaomi Buds`` / ``Xiaomi Watch 5 599 TL``)
+    tek ortak marka sözü yüzünden satırı sildirememeli. Silme yetkisi yalnız
+    şu iki durumda verilir:
+
+    1. satırın ÜRÜN SÖZLERİNİN TAMAMI diğer satırda geçiyor (satır, o satırın
+       ürün kimliğini birebir taşıyor), ya da
+    2. ``title_words`` diğer satırın kimliğini TAM kapsıyor (uzun alıntı adı,
+       üst satırdaki kısa adı aynen taşıyor).
     """
     line = match.group(0)
     others = [ln for m in re.finditer(r"[^\n]+", text) if m.start() != match.start()
@@ -408,12 +418,36 @@ def _price_is_carried(text: str, match: re.Match[str],
     line_numbers = _price_numbers(line)
     if not line_numbers:
         return False
+    line_words = _product_words(line)
+    if not line_words:
+        return False
+    title_set = {word for word in title_words if word} - _PRICE_STOP_WORDS
     for other in others:
-        if not _shares_title_words(other, title_words):
-            continue
-        if line_numbers <= _price_numbers(other):
+        if not line_numbers <= _price_numbers(other):
+            continue     # tutar başka satırda yazılı değil
+        other_words = _product_words(other)
+        if line_words <= other_words:
+            return True
+        if title_set and title_set <= other_words:
             return True
     return False
+
+
+# Fiyat/tutar sözleri ürün kimliği değildir; karşılaştırmada sayılmazlar.
+_PRICE_STOP_WORDS = frozenset(
+    "tl try fiyat fiyati fiyatı adet kurus kuruş".split()
+)
+
+
+def _product_words(text: str) -> set[str]:
+    """Satırdaki ÜRÜN sözleri: fiyat aralıkları ve tutar sözleri çıkarılmış."""
+    plain = text or ""
+    for found in _PRICE_SPAN_RE.finditer(plain):
+        plain = plain.replace(found.group(0), " ")
+    return set(_title_words(plain)) - _PRICE_STOP_WORDS
+
+
+_PRICE_SPAN_RE = re.compile(r"₺?\s*\d+(?:[.,]\d+)*\s*(?:tl|try|₺)?", re.IGNORECASE)
 
 
 def _price_numbers(line: str) -> set[str]:
@@ -425,12 +459,6 @@ def _price_numbers(line: str) -> set[str]:
             if digits:
                 numbers.add(digits.lstrip("0") or "0")
     return numbers
-
-
-def _shares_title_words(line: str, title_words: Sequence[str]) -> bool:
-    if not title_words:
-        return False
-    return bool(set(_title_words(line)) & set(title_words))
 
 
 def _promo_line_removed(text: str, spans: Sequence[tuple[int, int]]) -> bool:
