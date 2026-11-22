@@ -1522,11 +1522,19 @@ def _title_collect_entries(lines: list[str], hint_tokens: set[str]) -> list[tupl
     return entries
 
 
-def _title_pick_best(entries: list[tuple[float, int, str, str]]) -> tuple[int, str] | None:
-    """En yüksek puanlı adayı seç; düşük güven (<1.0) ise en erken satıra düş."""
+def _title_pick_best(
+    entries: list[tuple[float, int, str, str]], target: int = 160,
+) -> tuple[int, str] | None:
+    """En yüksek puanlı adayı seç; düşük güven (<1.0) ise en erken satıra düş.
+
+    ``target`` yalnız EŞİT puanlı satırların sırasını belirler (bkz.
+    ``extract_title``): önce puan, sonra "ürün adına benzeme" (uzunluk),
+    sonra satır sırası. Tek başına en yüksek puanlı satır her zaman kazanır;
+    düşük güven yolu ve dönen değerler değişmez.
+    """
     if not entries:
         return None
-    entries.sort(key=lambda item: (-item[0], item[1]))
+    entries.sort(key=lambda item: (-item[0], -_title_length_rank(item[2], target), item[1]))
     score, index, title, _ = entries[0]
     if score < 1.0:
         title = next((entry[2] for entry in sorted(entries, key=lambda item: item[1])), "")
@@ -1746,8 +1754,20 @@ def _title_finalize(title: str, limit: int) -> str:
             title = cut + "…"
     return title
 
+
 def extract_title(text: str, hints: Sequence[str] = (), limit: int = 160) -> str:
-    """Mesajdan ürün başlığını seç. Bulamazsa boş döner."""
+    """Mesajdan ürün başlığını seç. Bulamazsa boş döner.
+
+    Seçim satır puanlamasıyla yapılır (``_title_pick_best`` → en yüksek puan,
+    eşitlikte en üst satır). Uzun bir gerçek ürün adı (Amazon başlığı) ile kısa
+    bir şablon/metadata satırı EŞİT puanda kalırsa kısa satır kazanıyordu
+    ("🗓️ 365 Günün …" başlık oluyordu). Bu yüzden yalnız başlık SEÇİMİNDE —
+    bayrak, config veya başka bir çağıran için hiçbir şey değişmeden — eşitliği
+    belirleyen ``len(cleaned)`` küçük bir ölçüt olarak eklenir: aynı puanlı
+    satırlar arasında ürün adına daha çok benzeyen (en az 12 karakter, en çok
+    ``limit``) kazanır. Üst satıra yazılan metin ``_title_finalize`` ile her
+    zamanki gibi kırpılır.
+    """
     special = _title_handle_special(text, hints, limit)
     if special is not None:
         return special
@@ -1756,19 +1776,39 @@ def extract_title(text: str, hints: Sequence[str] = (), limit: int = 160) -> str
     entries = _title_collect_entries(lines, hint_tokens)
     if not entries:
         return ""
-    picked = _title_pick_best(entries)
+    picked = _title_pick_best(entries, target=limit)
     assert picked is not None
     index, title = picked
     title = _title_extend_with_neighbors(title, index, lines)
     return _title_finalize(title, limit)
 
+
+def _title_length_rank(title: str, target: int = 160) -> int:
+    """Eşit puanlı satırlarda ürün adına benzerlik: 12…``target`` karakter → 1."""
+    return int(12 <= len(title or "") <= max(12, target))
+
+_QUOTE_META_LINE_RE = re.compile(
+    r"\b(?:onaylı\s+satıcı|onayli\s+satici|sağlandı|saglandı|sağlayıcı|saglayici|"
+    r"içerebilir|icerebilir|sponsorlu|sponsor|reklam|işbirliği|isbirligi|"
+    r"tanıtım|tanitim)\b",
+    re.IGNORECASE,
+)
+
+
+def _quote_line_tokens(raw: str) -> list[str]:
+    """Karşılaştırma için satırın kelimeleri (emoji/noktalama düşer, Türkçe küçük harf)."""
+    return [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", raw))]
+
+
 def _line_is_strict_product(raw: str, title: str) -> bool:
     """Satır TEK bir ürün adı mı (fiyat/etiket/kupon/metadata yok, kırpılmamış)?
 
-    Alıntıdan satır silme kararı için: ham satırdaki KELİMELER başlığın
+    Alıntıdan satır silme kararı için: satırdaki KELİMELER başlığın
     kelimeleriyle birebir aynı olmalı (yalnız emoji/noktalama düşmüş); "Fırsat",
     mağaza adı, "Ürün:" etiketi gibi kırpılan sözler varsa satırın tamamını
-    silmek güvenli değildir.
+    silmek güvenli değildir. ``title`` satırın KENDİ başlığıdır (ör. ``⚡ ``/
+    ``📦 `` emojisi düşmüş ad); baştaki emoji ayrıca elenir, böylece aynı
+    kural emojili satırlar için de geçerlidir.
     """
     if not title or len(title.split()) < 2 or is_generic_title(raw) or _is_noise(title):
         return False
@@ -1786,6 +1826,13 @@ def _line_is_strict_product(raw: str, title: str) -> bool:
         r"katılın|katilin|takip|tanıtım|tanitim)\b", plain,
     ) or re.search(r"\b[\w-]+\.(?:com|net|org|biz|co|tr|io)\b", plain):
         return False
+    # Kanalın sabit şablon satırları ("🗓️ 365 Günün En Düşük Fiyatı",
+    # "🏪 Onaylı satıcı Amazon ✅", "📢 @kanal #tanıtım", "ℹ️ … sağlandı
+    # içerik … içerebilir") ürün adı DEĞİLDİR. Üst başlık addan kırpıldığında
+    # bu satırlar alıntıda kalırsa "neden ürün adını silmedi?" görüntüsü
+    # doğuyordu; dar kalıp yalnız bu metadata sözlerini hedefler.
+    if _QUOTE_META_LINE_RE.search(plain):
+        return False
     # Koşul/placeholder satırları da ürün adı sayılmaz: "Prime üyelerine özel",
     # "İkinci El", "Ürün X", "Ürün Adı Pro", "Kalem Set 2. ürün", test notları.
     if re.search(
@@ -1796,29 +1843,138 @@ def _line_is_strict_product(raw: str, title: str) -> bool:
             or _PERCENT_RE.search(raw) or _META_WORDS_RE.search(norm(raw)) \
             or _COUPON_CODE_CONTEXT_RE.search(norm(raw)):
         return False
-    raw_words = [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", raw))]
+    raw_words = _quote_line_tokens(raw)
     title_words = [norm(word) for word in _TOKEN_RE.findall(title)]
     return bool(raw_words) and raw_words == title_words
 
 
+_SYMBOL_ONLY_RE = re.compile(r"[^\w]+", re.UNICODE)
+
+
+def _line_is_edge_title_variant(raw: str, product_title: str) -> bool:
+    """Satır, üst satırdaki adın emoji/harf dışı ekler dışında AYNISI mı?
+
+    ``Amazon Platinum - Amazon İndirimleri - Depo Fırsatları`` satırı gibi
+    kanal imzaları, addaki ortak kelimeler (amazon, fırsatları) yüzünden
+    kelime önekine takılabiliyordu. Bu kontrol, satırın harf/rakam dizisinin
+    üst satırdakiyle BİREBİR aynı olmasını ister (emoji, tire, noktalama
+    sayılmaz); ortak kelime yeterli değildir.
+    """
+    raw_plain = _SYMBOL_ONLY_RE.sub("", norm(raw))
+    title_plain = _SYMBOL_ONLY_RE.sub("", norm(product_title))
+    return bool(raw_plain) and len(raw_plain) >= 8 and raw_plain == title_plain
+
+
+def _words_start_with(words: Sequence[str], prefix: Sequence[str]) -> bool:
+    """``words``, kelime bazında ``prefix`` ile başlıyor mu? (boş prefix: hayır)"""
+    return bool(prefix) and len(words) >= len(prefix) and list(words[:len(prefix)]) == list(prefix)
+
+
+def _strip_quote_prefix(raw: str) -> str:
+    """Satırın başındaki emoji/etiket: ``⚡ Tapo C200 …`` → ``Tapo C200 …``.
+
+    Kaynak şablonları ürün satırını ``⚡``/``📦``/``🛍️`` ile işaretler. Alıntıda
+    bu emoji ürün adının parçası değildir; satır silinince bilgi kaybı olmaz.
+    """
+    return _LEAD_TRIM_RE.sub("", _SYMBOL_RE.sub(" ", raw)).strip()
+
+
+def _strip_trailing_ellipsis(text: str) -> str:
+    return (text or "").rstrip().rstrip("…").rstrip(" ,.;:-–—|").strip()
+
+
+def _quote_title_fragment(raw: str, line_title: str, product_title: str) -> bool:
+    """Satır başlığın KIRPILMIŞ hâli mi (``başlık…``)?
+
+    Kaynak, üst satıra sığdırmak için ürün adını keser (``… Bebek Ağlaması
+    Tespiti…``). Tam eşitlik arayan eski kural bu satırı silmiyordu; alıntıda
+    üst satırın aynısı ikinci kez duruyordu. Kesme mekanizması yalnız TEK YÖNLÜ
+    kabul edilir: satır, üst satıra yazılan adın ÖNEKİ olmalı; fazladan söz
+    taşıyan satır (ürün listesi devamı) silinmez.
+    """
+    raw_words = _quote_line_tokens(raw)
+    title_words = [norm(word) for word in _TOKEN_RE.findall(product_title)]
+    if len(raw_words) < 2 or not title_words or len(raw_words) > len(title_words):
+        return False
+    if raw_words != title_words[:len(raw_words)]:
+        return False
+    # Satırda kırpma izi olmalı ("…" ya da "..."): aksi halde başka bir ürünün
+    # kısa adı da önek sayılırdı.
+    return "…" in raw or "..." in raw
+
+
+def _line_is_quote_title(raw: str, line_title: str, product_title: str) -> bool:
+    """Alıntıdan silinebilir ürün adı satırı mı? (tam eşleşme ya da kırpılmış önek)
+
+    ``_line_is_strict_product`` kararı DEĞİŞTİRİLMEZ; yalnız iki durumda
+    gevşetilir: satırın başındaki emoji (``⚡``/``📦``) ve üst satıra sığdırma
+    için kesilmiş ad (``başlık…``). İkisi de bilgi kaybı yaratmaz: satırın
+    taşıdığı tüm sözler üst satırda zaten yazıyor.
+
+    Satırın "ürün adı" sayılması için ``_line_is_strict_product`` kuralı
+    yine de koşulur; ancak satır üst satırda yazandan FAZLA söz taşıyorsa
+    (kırpılmış üst satır + ``İç Mekan Wi-Fi Güvenlik Kamerası``) birebir
+    eşitlik aranmaz: satırın ÖNEKİ üst satırla aynı olmalı ve satırın kendi
+    başlığı (``line_title``) satırın sözlerini tam tüketmelidir. Böylece
+    ``📦 Selpak …`` gibi emojili satırlar da eşleşir.
+    """
+    if _line_is_strict_product(raw, line_title):
+        return True
+    if not product_title or is_generic_title(raw) or _is_noise(line_title):
+        return False
+    stripped = _strip_quote_prefix(raw)
+    if _line_is_strict_product(stripped, line_title):
+        return True
+    if not _line_is_strict_product(stripped, _strip_trailing_ellipsis(line_title)):
+        return False
+    if _line_is_edge_title_variant(raw, product_title):
+        return True
+    return _quote_title_fragment(stripped, _strip_trailing_ellipsis(product_title))
+
+
+def _line_is_quote_source(raw: str, line_title: str, product_title: str) -> bool:
+    """Satır, üst satıra yazılan adın kaynağı mı? (bkz. ``_line_is_quote_title``)"""
+    return _line_is_quote_title(raw, line_title, product_title)
+
+
 def title_source_line(
-    text: str, hints: Sequence[str] = (), limit: int = 160,
+    text: str, hints: Sequence[str] = (), limit: int = 160, title: str = "",
+    source_name: str = "",
 ) -> tuple[int, str, str] | None:
     """``extract_title`` başlığı TEK bir satırdan güvenle çıkardıysa o satırı ver.
 
-    Alıntıdaki ürün adı satırını silmek için kullanılır (bk. bot.py
-    ``strip_quoted_detected_lines``). "Garanti" koşulu: yalnızca karar kesinse
+    Alıntıdaki ürün adı satırını silmek için kullanılır (bk. ``quotes.py``
+    ``quoted_detected_line_spans``). "Garanti" koşulu: yalnızca karar kesinse
     ``(satır no, ham satır, başlık)`` döner; aksi halde ``None``. Kesin saymak
     için:
 
     * özel yol (katalog fiyatı / numaralı ürün bloğu) devreye girmemeli,
-    * en yüksek puan ``>= 1.0`` olmalı ve ikinci adayla eşit olmamalı
-      (``_title_pick_best`` düşük puanda en erken satıra düşer),
     * seçilen satır `` | ``/`` — `` ile parçalara bölünmemeli, başlık komşu
       satırlarla genişletilmemeli ve kırpılmamalı,
-    * ileti içinde BAŞKA bir katı ürün adı satırı olmamalı (``Pamuk Havlu /\n
-      100 TL / Cam Bardak / 200 TL`` gibi çok ürünlü listeler korunur),
-    * satırda fiyat/URL/etiket/yüzde/kupon kodu/metadata olmamalı.
+    * satırda fiyat/URL/etiket/yüzde/kupon kodu/metadata olmamalı,
+    * ileti içinde BAŞKA bir ürün adı satırı olmamalı (``Pamuk Havlu /\n
+      100 TL / Cam Bardak / 200 TL`` gibi çok ürünlü listeler korunur).
+
+    İki çalışma biçimi vardır:
+
+    ``title`` boş (geriye dönük): en yüksek puanlı satır kazanır ve o satır
+    katı ürün adı olmalıdır (eski davranış birebir aynı).
+
+    ``title`` dolu (üretim): üst satıra GERÇEKTEN yazılan ad verilir. Hedef,
+    o adın kendisini taşıyan satırdır:
+
+    * tam eşleşme,
+    * baştaki emoji (``⚡``/``📦``) düşünce eşleşme,
+    * üst satır için KIRPILMIŞ ad (``… Tespiti…``) → alıntıdaki TAM ad satırı
+      (yalnız tek yönlü önek; fazladan söz taşıyan satır silinmez).
+
+    Bu biçimde "en yüksek puan" koşulu aranmaz: kaynak şablonu üstte
+    ``₺899 — Ürün …`` biçiminde bir başlık satırı da taşıyabilir ve o satır
+    (fiyat içerdiği için) silinemez; hedef yine de tek ve kesindir. Bunun
+    yerine hedefin TEK olması ve ona rakip BAŞKA bir ürün adı satırı
+    bulunmaması aranır. Rakip sayılmayanlar: fiyat taşıyan satırlar (üst
+    başlık/preamble), kanalın kendi adı (``source_name``) ve metadata
+    satırları (``_line_is_strict_product`` zaten eler).
 
     Böylece emin olunmayan satır alıntıda kalır; hiçbir ürün bilgisi
     tespit edilmeden silinmez.
@@ -1829,19 +1985,73 @@ def title_source_line(
     entries = _title_collect_entries(lines, _title_hint_tokens(hints))
     if not entries:
         return None
+
+    wanted = _strip_trailing_ellipsis(title)
+    if wanted:
+        targets = [item for item in entries
+                   if item[0] >= 1.0 and _line_is_quote_source(item[3], item[2], wanted)]
+        # Kanalın kendisi de üst satırdaki adı taşıyabilir (kaynak adı satırı);
+        # ``source_name`` verildiğinde o satır hedef DEĞİLDİR.
+        source = norm(source_name).strip(" .,:;!-") if source_name else ""
+        if source:
+            targets = [item for item in targets
+                       if norm(_strip_trailing_ellipsis(item[3])).strip(" .,:;!-") != source]
+        if len(targets) != 1:
+            return None
+        target = targets[0]
+        if _competitor_product_lines(entries, target, source_name):
+            return None
+        index, line_title, raw = target[1], target[2], target[3]
+        if _title_extend_with_neighbors(line_title, index, lines) != line_title:
+            return None
+        # Üst satıra yazılan ad sığdırma/kırpma yüzünden kısa olabilir; satır
+        # o adla BAŞLAMALI (kelime bazında, tek yönlü).
+        if not _words_start_with(_quote_line_tokens(raw), _quote_line_tokens(wanted)):
+            return None
+        if len(_segments(raw)) != 1:
+            return None
+        return index, raw, line_title
+
     strict = [item for item in entries if item[0] >= 1.0 and _line_is_strict_product(item[3], item[2])]
     if len(strict) != 1:
         return None
     entries.sort(key=lambda item: (-item[0], item[1]))
-    score, index, title, raw = entries[0]
+    score, index, line_title, raw = entries[0]
     if score < 1.0 or (len(entries) > 1 and entries[1][0] >= score) \
-            or (index, title) != (strict[0][1], strict[0][2]):
+            or (index, line_title) != (strict[0][1], strict[0][2]):
         return None
-    if _title_extend_with_neighbors(title, index, lines) != title:
+    if _title_extend_with_neighbors(line_title, index, lines) != line_title:
         return None
-    if _title_finalize(title, limit) != title or len(_segments(raw)) != 1:
+    if _title_finalize(line_title, limit) != line_title or len(_segments(raw)) != 1:
         return None
-    return index, raw, title
+    return index, raw, line_title
+
+
+def _competitor_product_lines(
+    entries: Sequence[tuple[float, int, str, str]],
+    target: tuple[float, int, str, str], source_name: str = "",
+) -> list[tuple[float, int, str, str]]:
+    """Hedef dışında, silinemeyecek BAŞKA bir ürün adı satırı var mı?
+
+    ``Pamuk Havlu / 100 TL / Cam Bardak / 200 TL`` gibi çok ürünlü listelerde
+    hangi satırın üst başlığa ait olduğu belirsizdir; hiçbir satır silinmez.
+    Fiyat taşıyan satır (``₺899 — Ürün``), kanalın kendi adı (``source_name``)
+    ve metadata satırları rakip sayılmaz: bunlar ürün adı değildir.
+    """
+    source = norm(source_name).strip(" .,:;!-") if source_name else ""
+    competitors = []
+    for item in entries:
+        if item[1] == target[1]:
+            continue
+        score, _, line_title, raw = item
+        if score < 1.0 or not _line_is_strict_product(raw, line_title):
+            continue
+        if PRICE_RE.search(raw):          # üst başlık / fiyat satırı: ad değil
+            continue
+        if source and norm(_strip_trailing_ellipsis(raw)).strip(" .,:;!-") == source:
+            continue                      # kanal imzası
+        competitors.append(item)
+    return competitors
 
 
 def analyze(text: str, strike: Sequence[tuple[int, int]] = (),

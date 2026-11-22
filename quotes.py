@@ -1,4 +1,25 @@
-"""Alıntıda tespit edilen satırları temizleme (saf)."""
+"""Alıntıda tespit edilen satırları temizleme (saf).
+
+Kullanıcı istekleri (``clean_quote_duplicates``):
+
+* üst satırda zaten yazan ürün adı ve doğrulanmış tek başına kupon kodu
+  satırı alıntıda tekrar durmasın,
+* ürün adı üst satıra **sığdırmak için kısaltıldıysa** (``… Tespiti…``) da
+  alıntıdaki TAM ad satırı silinsin; baştaki emoji (``⚡``/``📦``) silmeyi
+  engellemesin,
+* ürün linkini de mükemmele yakın tespit ediyoruz; link/CTA satırı
+  (``👉 Ürün Linki 👈``, ``FIRSATA GİT``) da alıntıdan çıkarılabilsin — adres
+  bildirimin ``👉 Ürün Linki 👈`` satırına gömülü kalır,
+* ürün adında olmadığı sürece ``tanıtım``/``#reklam``/``sağlandı … içerebilir``
+  gibi tanıtım yazıları silinsin,
+* alıntıda mesaj kalmazsa alıntı tümüyle kalksın.
+
+"Garanti" şartı: yalnızca emin olunan satır silinir; kuşkulu satır AYNEN kalır.
+Ürün adı kaynağı KESİN değilse hiçbir satır silinmez. Fiyat satırı
+(``💰 117,22 TL``) bilerek KORUNUR: mevcut testler ve doküman "alıntıda fiyat
+kalır" davranışını kilitler; yalnız adın/CTA'nın/metadata'nın mükerrer kopyası
+çıkarılır.
+"""
 
 from __future__ import annotations
 
@@ -14,15 +35,48 @@ from sanitize import (
     _remap_entities,
     _remove_spans,
     _utf16_to_index,
+    clean_url,
 )
 from typing import Any
 
 
-# --- Alıntıda TESPİT EDİLEN satırların silinmesi ----------------------------
-# Kullanıcı isteği ("ilk adım"): üst satırda zaten yazan ürün adı ile tespit
-# edilen tek başına kupon kodu satırı alıntıda tekrar durmasın. "Garanti"
-# şartı: yalnızca emin olunan satır silinir; kuşkulu satır AYNEN kalır.
+# ---------------------------------------------------------------------------
+# Karar ölçütleri
+# ---------------------------------------------------------------------------
+
+# Tek başına kupon kodu satırı (``MODADA250``) — yalnız ``_coupon_codes``
+# doğrularsa silinir.
 _QUOTE_CODE_LINE_RE = re.compile(r"[A-Z0-9İĞÜŞÖÇ]{4,}")
+
+# Kanalın sabit yönlendirme satırları ("👉 Ürün Linki 👈", "FIRSATA GİT",
+# "Aşağıdaki butona tıkla…"). Ürün adı değildir. Yalnız bu CTA sözlerinden
+# oluşan (emoji/noktalama dışında başka kelime taşımayan) satır silinir;
+# "Tapo C200 Ürün Kılıfı" gibi adlar tek kelime yüzünden bu kurala girmez.
+_QUOTE_CTA_WORDS = frozenset("""
+    ürün urun ürünü urunu linki linkini linke linkten fırsata firsata fırsatı
+    firsati git gid gidin gidelim buradan buraya burayi buradaki
+    aşağıdaki asagidaki aşağıda asagida butona butonu buton butondan tıkla
+    tikla tıklayın tiklayin tıklayınız tiklayiniz tıklayiniz al alın alin satın
+    satin hemen şimdi simdi incele gör gor kaçırma kacirma kaçırmayın
+    kacirmayin kaçır kacir
+""".split())
+
+# Kanalın şablon satırları: "Onaylı satıcı Amazon", "Amazon tarafından
+# sağlandı içerik", "#tanıtım", "#reklam", "#işbirliği". Ürün adı taşımazlar;
+# gönderilmiş bildirim yeniden kaynak olduğunda gövdede kalıyorlardı.
+_QUOTE_META_LINE_RE = re.compile(
+    r"(?<![\w])(?:sağlandı|saglandı|sağlayıcı|saglayici|içerebilir|icerebilir|"
+    r"sponsorlu|sponsor|tanıtım|tanitim|reklam|işbirliği|isbirligi)(?![\w])",
+    re.IGNORECASE,
+)
+# "#tanıtım", "#reklam", "#işbirliği": etiket biçiminde de tanıtımdır.
+_QUOTE_META_TAG_RE = re.compile(r"(?<![\w])#(?:tanıtım|tanitim|reklam|işbirliği|isbirligi)(?![\w])",
+                                re.IGNORECASE)
+_QUOTE_TOKEN_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)?", re.UNICODE)
+# Yalnız emoji/bezemelerden oluşan satır (``👇👇 … 👇👇``).
+_QUOTE_SYMBOL_LINE_RE = re.compile(r"^[^\w]+$", re.UNICODE)
+
+# Satırda tıklanabilir bağlantı/etiket olup olmadığını anlamak için.
 _QUOTE_LINK_ENTITY_KINDS = frozenset({
     "MessageEntityUrl", "MessageEntityMention", "MessageEntityMentionName",
     "MessageEntityTextMention", "MessageEntityHashtag", "MessageEntityCashtag",
@@ -45,6 +99,25 @@ def quoted_code_lines(text: str) -> set[str]:
         if _QUOTE_CODE_LINE_RE.fullmatch(line.strip())
         and normalize(line.strip()) in codes
     }
+
+
+def _line_link_urls(text: str, start: int, end: int, entities: Sequence[Any]) -> set[str]:
+    """Satıra oturan bağlantıların adresleri (gizli hyperlink + görünür URL)."""
+    urls = {clean_url(url).rstrip("/").lower() for url in URL_RE.findall(text[start:end])}
+    for entity in entities:
+        url = entity.get("url") if isinstance(entity, dict) else getattr(entity, "url", None)
+        if not url:
+            continue
+        offset = entity.get("offset", 0) if isinstance(entity, dict) else getattr(entity, "offset", 0)
+        length = entity.get("length", 0) if isinstance(entity, dict) else getattr(entity, "length", 0)
+        try:
+            e_start = _utf16_to_index(text, int(offset or 0))
+            e_end = _utf16_to_index(text, int(offset or 0) + int(length or 0))
+        except (TypeError, ValueError):
+            continue
+        if e_start < end and e_end > start:
+            urls.add(clean_url(url).rstrip("/").lower())
+    return urls
 
 
 def _line_has_link(text: str, start: int, end: int, entities: Sequence[Any]) -> bool:
@@ -73,48 +146,198 @@ def _line_has_link(text: str, start: int, end: int, entities: Sequence[Any]) -> 
     return False
 
 
+def _line_urls(text: str, start: int, end: int, entities: Sequence[Any]) -> set[str]:
+    """Satıra oturan GERÇEK adresler (görünür URL ve gizli hyperlink)."""
+    return {url for url in _line_link_urls(text, start, end, entities) if url}
+
+
+def _link_is_carried(text: str, start: int, end: int, entities: Sequence[Any],
+                     carried_urls: Sequence[str]) -> bool:
+    """Satırdaki HER bağlantı başka yerde (ek/klavye) taşınıyor mu?
+
+    Silinen satır bir adresin TEK taşıyıcısı olmamalıdır. ``carried_urls``
+    çağıranın (``composer``) ürün linki eki / gömülü adres kümesidir. Bir URL
+    birebir eşleşmiyorsa aynı SİTE (alan adı + yol) yeter: ürün butonu ile
+    alıntıdaki gizli link izleme parametreleriyle (tag, ref) farklılaşabilir;
+    buton aynı ürün sayfasına gider.
+    """
+    urls = _line_link_urls(text, start, end, entities)
+    if not urls:
+        return True
+    carried = {clean_url(url).rstrip("/").lower() for url in carried_urls if url}
+    return all(_url_carried(url, carried) for url in urls)
+
+
+def _url_carried(url: str, carried: set[str]) -> bool:
+    """``url`` (ya da aynı sayfa) ``carried`` kümesinde açılabiliyor mu?"""
+    key = clean_url(url).rstrip("/").lower()
+    if key in carried:
+        return True
+    base = _url_page(key)
+    return bool(base) and any(_url_page(item) == base for item in carried)
+
+
+def _url_page(url: str) -> str:
+    """Alan adı + yol: izleme sorgusu atılır (``…/dp/B0X?tag=…`` → ``…/dp/b0x``)."""
+    match = re.match(r"(?:[a-z]+://)?([^/?#]+)([^?#]*)", url or "")
+    if not match:
+        return ""
+    host = match.group(1).removeprefix("www.")
+    return host + match.group(2).rstrip("/")
+
+
+def _cta_line(line: str) -> bool:
+    """Satır yalnız CTA sözlerinden mi oluşuyor? (``👉 Ürün Linki 👈``)"""
+    stripped = price_filter._strip_quote_prefix(line)
+    if not stripped:
+        return False
+    words = [normalize(word) for word in _QUOTE_TOKEN_RE.findall(stripped)]
+    return bool(words) and len(words) <= 6 and all(word in _QUOTE_CTA_WORDS for word in words)
+
+
+def _meta_line(line: str) -> bool:
+    """Satır kanalın tanıtım/metadata satırı mı? (``tanıtım``, ``sağlandı``)
+
+    Kullanıcı isteği: ürün adının parçası OLMADIĞI sürece tanıtım sözü taşıyan
+    satır alıntıda durmasın. Ürün adını taşıyan satır ``quoted_detected_line_spans``
+    içinde elenir (başlık kelimeleriyle kesişim), burada yalnız söz aranır.
+    """
+    plain = normalize(price_filter._SYMBOL_RE.sub(" ", line))
+    return bool(_QUOTE_META_LINE_RE.search(plain) or _QUOTE_META_TAG_RE.search(plain))
+
+
+def _dead_line(line: str) -> bool:
+    """Ürün adı taşımayan, yalnız bezeme satırı mı? (``👇👇 … 👇👇``)"""
+    stripped = price_filter._strip_quote_prefix(line)
+    return bool(stripped) and bool(_QUOTE_SYMBOL_LINE_RE.fullmatch(stripped))
+
+
+def _title_words(text: str) -> list[str]:
+    return [normalize(word) for word in _QUOTE_TOKEN_RE.findall(text or "")]
+
+
 def quoted_detected_line_spans(
     text: str, entities: Sequence[Any], product_title: str, hints: Sequence[str] = (),
+    source_name: str = "", carried_urls: Sequence[str] = (),
 ) -> list[tuple[int, int]]:
-    """Alıntıdan silinecek satırların karakter aralıkları (satır sonu hariç)."""
+    """Alıntıdan silinecek satırların karakter aralıkları (satır sonu hariç).
+
+    Karar üst satıra yazılan adın KAYNAK satırı üzerinden verilir
+    (``price_filter.title_source_line``; ``title``/``source_name`` ile). Ad
+    kaynağı kesinleştiyse şu satırlar da çıkarılır:
+
+    * üst satırdaki adın kendisi (tam, emojili ya da üst satır için kırpılmış
+      hâlinin TAM karşılığı),
+    * ürün linki/CTA satırı (``👉 Ürün Linki 👈``, ``FIRSATA GİT``),
+    * tanıtım/metadata satırı (``tanıtım``, ``#reklam``, ``sağlandı …
+      içerebilir``) — ürün adının kelimelerini taşımıyorsa,
+    * ürün adı taşımayan bezeme satırı (``👇👇 … 👇👇``).
+
+    Bağlantı taşıyan satır yalnız adresi BAŞKA yerde de taşınıyorsa
+    (``carried_urls``: ürün linki eki) silinir; böylece hiçbir adresin tek
+    taşıyıcısı silinmez. Ad kaynağı kesin değilse hiçbir şey silinmez.
+    """
     if not (text or "").strip() or not (product_title or "").strip():
         return []
-    wanted: set[str] = set()
-    picked = price_filter.title_source_line(text, hints)
-    # Yalnızca ÜST SATIRDA yazan adın kaynak satırı silinir: kampanya başlığı,
-    # linkten gelen ad ya da farklı bir başlık söz konusuysa dokunulmaz.
-    if picked and normalize(picked[2]) == normalize(product_title):
+    picked = price_filter.title_source_line(
+        text, hints, title=product_title, source_name=source_name,
+    )
+    # Kupon kodu satırı başlıktan BAĞIMSIZ doğrulanır (``_coupon_codes``):
+    # üst satır ürün değil kampanya başlığı olsa da kod satırı mükerrerdir.
+    # Tanıtım/CTA/bezeme satırları da başlıktan bağımsızdır (kullanıcı isteği:
+    # ürün adında olmadıkça "tanıtım" alıntıda kalmasın); ürün adı satırını
+    # silmek ise ad kaynağının kesin olmasını gerektirir.
+    codes = quoted_code_lines(text)
+    wanted: set[str] = set(codes)
+    if picked:
         wanted.add(picked[1])
-    wanted.update(quoted_code_lines(text))
-    if not wanted:
-        return []
-    spans = []
+    title = price_filter._strip_trailing_ellipsis(product_title)
+    title_words = _title_words(title)
+    spans: list[tuple[int, int]] = []
     for match in re.finditer(r"[^\n]+", text):
-        if match.group(0) not in wanted or _line_has_link(text, match.start(), match.end(), entities):
-            continue
+        line = match.group(0)
         start, end = match.start(), match.end()
-        # Satırın kendisiyle birlikte satır sonu da gider: ardında boş satır kalmasın
-        # (alıntıda zaten boş satır varsa o kendi biçimiyle durur).
+        if line in wanted:
+            reason = "title"
+        elif _cta_line(line):
+            reason = "cta"
+        elif _meta_line(line):
+            # Metadata sözü taşıyan satır üst satırdaki adın kelimelerini de
+            # taşıyorsa ürün adının parçasıdır: "Tapo C200 tanıtım" gibi.
+            reason = "" if set(_title_words(line)) & set(title_words) else "meta"
+        elif _dead_line(line):
+            reason = "dead"
+        else:
+            continue
+        if not reason:
+            continue
+        # FİYAT satırı korunur (mevcut davranış ve doküman): üst satırdaki adın
+        # kendisi ya da CTA/metadata olsa bile tutar taşıyan satır
+        # (``💰 117,22 TL``, ``🏷️ 12.999 TL (Son 6 Ayın En Düşük Fiyatı)``)
+        # olduğu gibi kalır.
+        if reason != "title" and price_filter.PRICE_RE.search(line):
+            continue
+        if line in codes and _line_has_link(text, start, end, entities):
+            continue   # linkli kod satırı: kodun kendisi tek taşıyıcıdır
+        if reason == "cta":
+            # Yalnız CTA/placeholder satırı ("👉 Ürün Linki 👈") link taşısa da
+            # silinebilir: adres ekin ürün satırında ya da bot klavyesinde
+            # duruyorsa bilgi kaybı yoktur. Bu satır ürün adı taşımaz.
+            if not _link_is_carried(text, start, end, entities, carried_urls):
+                continue
+        elif reason == "meta":
+            # Tanıtım satırı: gerçek bir adres (URL ya da gizli hyperlink)
+            # taşıyorsa dokunma. "#tanıtım"/"@kanal" etiketi tanıtımın kendi
+            # parçasıdır; kanal adı bildirimin alt satırında zaten yazıyor.
+            if _line_urls(text, start, end, entities):
+                continue
+        elif _line_has_link(text, start, end, entities):
+            continue   # linkli ürün adı satırı alıntının taşıyıcısıdır, silinmez
+        spans.append((start, end))
+    # Satır sonu da gitsin: ardında boş satır kalmasın (alıntıda zaten boş
+    # satır varsa o kendi biçimiyle durur).
+    # Silinen satırların toplamı iletiyi BOŞALTMIYORSA (kalan metinde harf/rakam
+    # varsa) uygulanır; üst satır bu metni zaten taşıdığı için çift görüntü
+    # oluşmaz. Tümüyle boşalan alıntı ``strip_quoted_detected_lines`` içinde
+    # "alıntı komple kalksın" kuralına dönüşür.
+    cleaned_spans: list[tuple[int, int]] = []
+    for start, end in spans:
         if text[end:end + 1] == "\n":
             end += 1
         elif start > 0 and text[start - 1] == "\n":
             start -= 1
-        spans.append((start, end))
-    if not spans or not any(char.isalnum() for char in _remove_spans(text, spans)):
-        return []  # alıntı boşalacaksa hiçbir satır silinmez
-    return spans
+        cleaned_spans.append((start, end))
+    return cleaned_spans
+
+
+def _promo_line_removed(text: str, spans: Sequence[tuple[int, int]]) -> bool:
+    """Silinen aralıklar arasında tanıtım/CTA/bezeme satırı var mı?"""
+    for match in re.finditer(r"[^\n]+", text):
+        if not any(start <= match.start() < end for start, end in spans):
+            continue
+        line = match.group(0)
+        if _cta_line(line) or _meta_line(line) or _dead_line(line):
+            return True
+    return False
 
 
 def strip_quoted_detected_lines(
     text: str, entities: Sequence[Any], product_title: str, hints: Sequence[str] = (),
+    source_name: str = "", carried_urls: Sequence[str] = (),
 ) -> tuple[str, list[Any]]:
-    """Tespit edilen ad/kod satırlarını alıntıdan çıkar; entity'leri UTF-16 ile taşı.
+    """Tespit edilen ad/kod/link/tanıtım satırlarını alıntıdan çıkar.
+
+    Alıntı bu satırlardan sonra BOŞ kalıyorsa (kullanıcı isteği: "alıntı mesajda
+    mesaj kalmazsa alıntıyı komple kaldırabiliriz") tümü boşaltılır: dönen metin
+    ``""`` olur ve çağıran blok alıntıyı hiç kurmaz.
 
     Silme aralıkları karakter indeksidir; ``_remap_entities`` ve
     ``_blank_line_spans`` temizlikte kullanılan güvenli yolu yeniden kullanır:
     gizli hyperlink'ler kendi etiketlerinde kalır, artan boş satırlar sıkışır.
     """
-    spans = quoted_detected_line_spans(text, entities, product_title, hints)
+    spans = quoted_detected_line_spans(
+        text, entities, product_title, hints, source_name, carried_urls,
+    )
     if not spans:
         return text, list(entities)
     merged = _merge_spans(spans)
@@ -125,4 +348,12 @@ def strip_quoted_detected_lines(
         compact = _remove_spans(cleaned, blank)
         remapped = _remap_entities(cleaned, compact, remapped, blank)
         cleaned = compact
+    if not cleaned.strip():
+        # Kullanıcı isteği: "alıntıda mesaj kalmazsa alıntıyı komple kaldırabiliriz".
+        # Bu yalnız TANITIM/CTA satırları da çıkarıldığında geçerlidir; sadece ürün
+        # adı satırı çıkıp alıntı boşalıyorsa (tek satırlık alıntı) eski güvence
+        # korunur ve hiçbir satır silinmez.
+        if not _promo_line_removed(text, merged):
+            return text, list(entities)
+        return "", []
     return cleaned, remapped

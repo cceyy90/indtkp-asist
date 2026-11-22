@@ -186,13 +186,32 @@ döker; `"off"` ek bağlantı satırı yazmaz. Kaynağın arama butonları bot b
 modda da satır olmaz (klavyede durur); klavyesiz hesap kopyasında `smart` ve `all`
 modlarında satır olarak yazılır.
 
-`clean_quote_duplicates: true` (bu depoda açık) alıntıdaki tekrarın yalnızca **ilk
-adımını** temizler: üst satırda yazan ürün adı, kaynak mesajda TEK ve kesin bir
-ürün adı satırı olarak tespit edildiyse o satır alıntıdan çıkarılır; ayrıca
-`_coupon_codes` ile doğrulanmış, tek başına duran kupon kodu satırı da çıkarılır.
-"Kesin" değilse hiç dokunulmaz: birden çok ürün adayı, satır içinde fiyat/URL/
-kod/metadata, kırpılmış başlık, linkli satır, tespit edilemeyen kod ya da alıntıyı
-boşaltacak silme durumlarının hiçbirinde satır silinmez. Üst başlık, fiyat, tekrar
-(dedup) anahtarı, arama sorgusu ve ürün linkleri daima **orijinal** mesajdan
-hesaplanır; temizlik yalnızca görünen alıntı metnine ve onun entity offset'lerine
-uygulanır.
+`clean_quote_duplicates: true` (bu depoda açık) alıntıdaki tekrarı temizler.
+Hangi satırların çıkacağı **üst satıra yazılan addan** (`product_title`) türetilir;
+ünlü (`price_filter.title_source_line(text, title=…, source_name=…)`) o adın
+kaynak satırını bulur. Çıkarılan satırlar:
+
+* üst satırdaki adın **kendisi** — tam eşleşme, baştaki emoji (`⚡`/`📦`) ve üst
+  satıra sığdırma için **kırpılmış** ad (`… Bebek Ağlaması…`) durumlarında da.
+  Böylece ad üst satırda kısaltılsa bile alıntıdaki TAM ad satırı silinir; kısa
+  (tek kelimelik) bir ad başka bir ürünün ön eki sayılıp silinmez: kırpma izi
+  (`…`) aranır ve silme yalnız tek yönlüdür,
+* `_coupon_codes` ile **doğrulanmış**, tek başına duran kupon kodu satırı,
+* ürün linki/CTA satırı (`👉 Ürün Linki 👈`, `FIRSATA GİT`, `Aşağıdaki butona
+  tıkla…`): yalnız bu CTA sözlerinden oluşan satır silinir (`Tapo C200 Ürün
+  Kılıfı` gibi adlar korunur). Adresin **tek taşıyıcısı** olan satır silinmez:
+  adres ekin `👉 Ürün Linki 👈` satırında ya da bot klavyesinde taşınıyorsa satır
+  çıkarılır; aksi halde satır ve gizli hyperlink yerinde kalır,
+* `tanıtım`/`#tanıtım`/`#reklam`/`#işbirliği`/`sağlandı … içerebilir` sözünü
+  taşıyan tanıtım satırı — **ürün adının parçası değilse** (adla ortak kelime
+  taşıyan satır korunur),
+* ürün adı taşımayan, yalnız bezeme satırı (`👇👇 … 👇👇`).
+
+"Kesin" değilse hiç dokunulmaz: birden çok ürün adayı, satır içinde fiyat,
+tespit edilemeyen kod ya da linkli ürün adı satırı. **Fiyat satırı korunur**
+(`💰 117,22 TL`): eski davranış ve `test_price_context` beklentisi budur. Tek
+satırlık alıntı yalnız ürün adını taşıyorsa boşaltılmaz; alıntı **tanıtım/CTA
+satırları çıkarıldıktan sonra** boş kalıyorsa tümüyle kaldırılır (blok alıntı hiç
+kurulmaz). Üst başlık, fiyat, tekrar (dedup) anahtarı, arama sorgusu ve ürün
+linkleri daima **orijinal** mesajdan hesaplanır; temizlik yalnızca görünen alıntı
+metnine ve onun entity offset'lerine uygulanır.

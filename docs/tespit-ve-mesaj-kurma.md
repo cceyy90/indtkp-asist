@@ -11,8 +11,14 @@ Bir kaynak mesajı bildirime şu sırayla dönüşür (`composer.compose_message
    `Marka:`–`Model:` devamı işlenir.
 4. **Üst satır** (`header`): `₺fiyat — ürün adı`. TL fiyatı yoksa ve metinde TL tutarı hiç geçmiyorsa
    `$12,99 — ad` (yalnızca gösterim); hâlâ yoksa `ad ❓`.
-5. **Alıntı** (`quotes`): üst satırda yazan ad satırı ve doğrulanmış kupon kodu satırları alıntıdan silinir
-   (satır sonuyla birlikte: arkada boş satır kalmaz). Emin olunmayan satır olduğu gibi kalır.
+5. **Alıntı** (`quotes`): üst satıra yazılan adın **kaynak satırı** (`price_filter.title_source_line`,
+   `title=`/`source_name=` ile; emoji ve üst satıra sığdırma için kırpılmış ad da tolere edilir),
+   doğrulanmış kupon kodu satırları, ürün linki/CTA satırı (`👉 Ürün Linki 👈`, `FIRSATA GİT`) ve
+   ürün adının parçası olmayan tanıtım satırları (`tanıtım`, `#reklam`, `sağlandı … içerebilir`)
+   alıntıdan silinir (satır sonuyla birlikte: arkada boş satır kalmaz). Fiyat satırı ve yalnız
+   tanıtım satırları çıkarıldığında boşalan **tek satırlık** alıntı korunur; tanıtım/CTA
+   çıkarıldıktan sonra alıntı boş kalıyorsa alıntı (blok alıntı) hiç kurulmaz. Emin olunmayan
+   satır olduğu gibi kalır.
 6. **Ek bölümü** (`composer`): hangi gruptan kaç kez geldiyse grup adları altına mesaj bağlantıları gömülür.
 7. **Sığdırma**: Telegram sınırı (UTF-16) için fiyat korunarak ad kuyruğu kısaltılır.
 
