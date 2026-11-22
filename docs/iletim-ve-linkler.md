@@ -19,6 +19,23 @@ denenmez; sırayla deneyip ilk başarılı olanı kullanır:
 - `/durum` komutu hangi yolun kaç kez işe yaradığını gösterir:
   `İletim sırası: forward → copy → media → text → link | kullanılan: forward×120, media×7`
 
+### Ürün linki yoksa ileti hiç iletilmez
+
+Zincire girmeden önce üç koşul **birlikte** sağlanırsa ileti elenir ve imleç
+başarıyla ilerletilir (mesaj sonsuza dek yeniden denenmez):
+
+1. ileti hiçbir **ürün sayfası bağlantısı** taşımıyor (`👉 Ürün Linki 👈`
+   yazısına gömülü gizli link, buton ya da görünür URL — hepsi sayılır; arama
+   servisi, sohbet/sosyal ağ adresi, görsel dosyası ve mağaza ana sayfası
+   sayılmaz),
+2. **güvenli fiyat** yok (üst satır `❓` olurdu),
+3. ileti başlığı **yalnızca kanal imzası** (`ia ❓ / /ia / indirimalarmi Sıcak
+   Fırsatlar` gibi).
+
+Medyası olan (afiş de bir fırsat olabilir), fiyatı olan ya da kayda değer bir
+başlığı olan linksiz gönderiler eskisi gibi iletilir. `/durum` çıktısındaki
+`Link yok: N` sayacı bu kapının kaç iletiyi elediğini gösterir.
+
 ---
 
 ## 8. Gizli bağlantılar ve fiyat arama düğmeleri

@@ -13,6 +13,7 @@ from telethon.tl import functions, types
 import appstate
 import composer
 import pollcursor
+import price_filter
 from dedupflow import dedup_after_send, dedup_before_send
 from dedupmatch import dedup_offer_key, next_poll_interval, offer_terms, recover_poll_interval
 from delivery import deliver
@@ -64,6 +65,15 @@ async def on_new_message(rt: Runtime, event: events.NewMessage.Event) -> None:
         appstate.SOURCE_IN_FLIGHT.discard(key)
 
 
+def _only_channel_signature(text: str) -> bool:
+    """Metnin tek anlamlı içeriği kanal imzası mı (ürün adı/fiyat/link yok)?"""
+    title = price_filter.extract_title(text)
+    # Başlık hiç yoksa (salt medya / boş metin) mevcut davranış korunur: böyle
+    # iletiler eskisi gibi iletilir. Yalnızca başlık VARSA ve başlık tek başına
+    # kanal imzasıysa içerik sayılmaz.
+    return bool(title) and price_filter._is_channel_signature(title)
+
+
 async def process_source_event(rt: Runtime, event: Any) -> None:
     """Bir kaynak mesajı için eşleştirme ve teslim akışı: sayaçlar, kelime/fiyat filtreleri, tekrar birleştirme, teslim ve bildirim."""
     appstate.STATS["seen"] += 1
@@ -84,6 +94,21 @@ async def process_source_event(rt: Runtime, event: Any) -> None:
     if teaser or is_blank_reply(event):
         log.info("İçeriksiz mesaj elendi (chat=%s id=%s): ürün, fiyat ya da bağlantı yok.",
                  event.chat_id, event.id)
+        pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
+        return
+    # ÜRÜN LİNKİ YOKSA İLETME (kullanıcı kuralı). Kural, içeriği yalnızca kanal
+    # imzasından ibaret iletileri hedefler ("ia ❓ / /ia / indirimalarmi Sıcak
+    # Fırsatlar" → ne ürün ne fiyat ne link). Ölçüt üçü birden: ürün sayfası
+    # bağlantısı YOK, güvenli fiyat YOK, medya YOK ve başlık yalnızca kanal
+    # imzası (ya da hiç başlık yok). Böylece linksiz ama fiyatlı/başlıklı ya da
+    # görselli gerçek fırsatlar (afiş de bir fırsat olabilir) eskisi gibi
+    # iletilir; yalnızca "ia ❓ / /ia / <kaynak adı>" gibi içeriksiz metin
+    # elenir.
+    if not composer.has_product_link(event) and getattr(msg, "media", None) is None and (
+            price_filter.extract_price(text).confidence not in {"high", "medium"}
+            and _only_channel_signature(text)):
+        appstate.STATS["no_product_link"] = int(appstate.STATS.get("no_product_link", 0) or 0) + 1
+        log.info("Ürün linki ve fiyatı yok, iletilmedi (chat=%s id=%s): %.60s", event.chat_id, event.id, text)
         pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
         return
     if not matches(text, appstate.FILTER_INCLUDE, appstate.FILTER_EXCLUDE, appstate.FILTER_MODE,

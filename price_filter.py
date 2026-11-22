@@ -992,6 +992,15 @@ def _extract_select_best(pool: list[Candidate], units: list[Candidate]) -> tuple
     # ("Fiyat: 189 TL / 2 al 1 öde ile 94 TL" → 94; mevcut davranış).
     # "tanesi 137 TL" gibi BİRİM dökümü ürünün kendi parçasıdır; ayrı satırda
     # da geçerlidir (mevcut davranış korunur).
+    # BELİRSİZLİĞİ DOĞRULAYAN BİRİM: havuzda birden çok farklı tutar var ama
+    # bu tutarlardan biri, açık birim işareti taşıyan (``tanesi 294 TL``) güçlü
+    # bir adayla AYNIYSA belirsizlik yoktur: birim fiyatı hangi tutarın ürün
+    # fiyatı olduğunu söyler (``🎯 344 TL / TADINDA100 koduyla 2 adet alımda
+    # tanesi 294 TL`` → 294). Yalnız TEK böyle aday varsa uygulanır.
+    if ambiguous and len(values) > 1:
+        confirming = [c for c in units if c.strong and c.value in values]
+        if len(confirming) == 1:
+            best, ambiguous = confirming[0], False
     pool_lines = {c.line for c in pool}
     for c in units:
         if c.role == "multi_unit" and c.value < best.value \
@@ -1085,7 +1094,18 @@ _SYMBOL_RE = re.compile(
     "[\U0001F000-\U0001FFFF\u2600-\u27BF\u2B00-\u2BFF\u2190-\u21FF\u25A0-\u25FF"
     "\u2300-\u23FF\ufe0f\u200d\u20e3\u2000-\u200b\u2028-\u202f]"
 )
-_PERCENT_RE = re.compile(r"%\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*%")
+# ``%20-22``, ``%10-12``: yağ oranı gibi ARALIK yüzdeleri tek bir yüzde değildir.
+# Eski kalıp yalnız ``%20``i yutup aralığın kuyruğunu (``-22``) üründe bırakıyordu
+# (``Kakao Tozu S 20-22``); aralığın tamamı tek eşleşme sayılır. Ayrıca rakamla
+# BİTİŞİK yüzde (``Streci%100``) yüzde değil ürün sözünün parçasıdır: ``Streci%100``
+# → ``Streci`` kırpması ``StreciPolietilen`` ile eşleşmeyi bozuyordu (koroplast_strec).
+# Sondaki yüzde biçimi (``9 %``) yalnız arada BOŞLUK varken eşleşir: rakama bitişik
+# ``%`` önceki kalıba girer, böylece ``S9 %20-22`` satırındaki model kodu (``S9``)
+# yüzde sanılıp ürün adından düşmez (altınmarka vakası).
+_PERCENT_RE = re.compile(
+    r"(?<!\w)%\s*\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?"
+    r"|\d+(?:[.,]\d+)?\s+%"
+)
 _LABEL_PREFIX_RE = re.compile(r"^\s*(?:ürün adı|ürün ismi|ürün|başlık|model|isim)\s*[:\-–]\s*", re.IGNORECASE)
 _LEAD_TRIM_RE = re.compile(r"^[\s|:;,\-–—•·>»*_~=/\\.!?]+")
 _TRAIL_TRIM_RE = re.compile(r"[\s|:;,\-–—•·>»*_~=/\\!?]+$")
@@ -1197,6 +1217,12 @@ def _remove_noise(line: str) -> str:
         # part of a product name; discount/statistic percentages remain noise.
         composition = bool(re.fullmatch(r"%\s*(?:0|100)", match.group())
                            and re.match(r"\s*(?:yer\s+f[ıi]st[ıi]ğ[ıi]|kakao|pamuk|doğal)\b", suffix))
+        # Yağ oranı gibi ARALIK yüzdesi ("%10-12 Yağ") ürünün özelliğidir; kaynakta
+        # aralık işareti çoğu zaman düşer ("Natürel -12 Yağ"). Yalnız sayı taşıyan
+        # bu tür bir ölçü sözü indirimi/istatistiği değil ürünü niteler.
+        if re.search(r"\b(?:yağ|yag|yağlı|yagli|kakao|pamuk|polyester|polietilen|poliüretan)\b", suffix) \
+                and not re.search(r"indirim|altında|fark|tasarruf", suffix):
+            return match.group()
         if (not line[:match.start()].strip() or composition) and re.search(r"[^\W\d_]", suffix) \
                 and not re.search(r"indirim|altında|fark|tasarruf", suffix):
             return match.group()
@@ -1305,6 +1331,23 @@ _CONDITION_WORDS = frozenset(
 )
 
 
+# Varyant/renk seçimi NOTU ürün adı değildir: "✅ Siyah Renk seçeneği var",
+# "Renk seçenekleri mevcut", "Diğer renkler için …". Kaynaklar bu satırı ürün
+# adının altına ayrıca yazıyor; ✅ bonusu (+4) yüzünden gerçek adı geçip üst
+# başlık "Siyah Renk seçeneği var" oluyordu (kullanıcı bildirimi, Rampage).
+_VARIANT_NOTE_RE = re.compile(
+    r"\b(?:renk|reng|beden|boyut|model|varyant|seçenek|secenek|option)s?\w*\s+"
+    r"(?:seçene\w*|secene\w*|mevcut|var|seçin|secin|için|icin)",
+    re.IGNORECASE,
+)
+
+
+def _is_variant_note(text: str) -> bool:
+    """Satır yalnız varyant/renk/beden SEÇİMİ notu mu (ürün kimliği değil)?"""
+    plain = norm(_remove_noise(text))
+    return bool(_VARIANT_NOTE_RE.search(plain))
+
+
 def is_generic_title(text: str) -> bool:
     """Reject standalone conditions/statistics/CTA, not product pack sizes.
 
@@ -1314,6 +1357,8 @@ def is_generic_title(text: str) -> bool:
     """
     plain = norm(_remove_noise(text)).strip(" ()[]{}.,:;!-")
     if not plain or plain in STORES or _GENERIC_TITLE_RE.search(plain):
+        return True
+    if _is_variant_note(plain):
         return True
     if _STORE_LOCATIVE_PREFIX_RE.match(plain) and re.search(r"\b\d+\s+alana\s+\d+\b", plain):
         # Mağaza + BOGO + kupon kodu satırı ürün kimliği değildir. Arama
@@ -1412,6 +1457,7 @@ def _score_line(raw: str, cleaned: str, position: int, hint_tokens: set[str], le
         raw.lstrip().startswith("✅") and count >= 4
         and not any(char.isdigit() for char in cleaned)
         and not PRICE_RE.search(raw) and not _META_WORDS_RE.search(norm(plain))
+        and not _is_variant_note(plain)
     )
     if lead_product or checkmark_product:
         score += 4
@@ -1801,7 +1847,108 @@ def extract_title(text: str, hints: Sequence[str] = (), limit: int = 160) -> str
     assert picked is not None
     index, title = picked
     title = _title_extend_with_neighbors(title, index, lines)
+    title, _repaired = _title_repair_source(title, lines, index, limit)
+    # (Eski kod burada ``_title_finalize``ı iki kez çağırıp aynı sonucu
+    # karşılaştırıyordu — tautoloji; tek çağrı yeter.)
     return _title_finalize(title, limit)
+
+
+def _title_repair_source(
+    title: str, lines: Sequence[str], index: int, limit: int,
+) -> tuple[str, bool]:
+    """Kesilmiş kaynak başlığı, aynı adı TAM taşıyan başka bir satırdan onar.
+
+    Kaynak şablonu üst satırda adı eksik bırakıyor (``… 55x57 cm (1 x 40``,
+    ``… Meyve ve Sebze``) ama aynı iletide tam adı da yazıyor
+    (``… (1 x 40 Adet)``, ``… Sebze Saklama, Kullan At Streç Film 25 mt``).
+    Kırpılmış satır başlık seçildiğinde üst satıra yarım ad yazılıyordu.
+    Onarım yalnız şu dar koşullarda yapılır:
+
+    * başlık ``limit``e SIĞIYOR (kırpma zorunlu değil): kaynak satır kısa ama
+      sonu kesik (eşleşmemiş parantez) ya da tavanın hemen altında kalıyor,
+    * BAŞKA bir satır kesik başlığın sözleriyle BAŞLIYOR ve en çok 14 söz
+      ekliyor (``Adet)``, kapanış parantezi, kısa kuyruk),
+    * o satırın tamamı ``limit``e sığıyor (``limit`` + ``limit // 8``),
+    * tamamlanacak satırın kendisi fiyat/CTA/metadata satırı değil.
+
+    Böylece yalnız "yarım kalan ad" tamamlanır; eşleşme yoksa ad aynen kalır.
+    İkinci değer, onarımın uygulanıp uygulanmadığını söyler.
+    """
+    raw = lines[index] if 0 <= index < len(lines) else ""
+    finalized_len = len(_title_finalize(title, limit))
+    if finalized_len >= limit:
+        return title, False
+    opened = re.search(r"\([^)]*$", title) is not None
+    if not opened and finalized_len < limit - 12:
+        # Kaynak satır sonu kesik görünmüyor ve tavana yakın değil: gerçekten
+        # kısa bir ad; tamamlamanın tek meşru biçimi "sayıdan sonra gelen
+        # çokluk sözü"dür (``… 65x80cm 10`` → ``… 10 Adet``). Aşağıdaki dar
+        # kalıp dışında hiçbir satır bu kademede kullanılmaz.
+        stem_tokens = _quote_line_tokens(title)
+        for other in lines:
+            stripped = other.strip()
+            if not stripped or stripped == raw.strip():
+                continue
+            cleaned = _title_line_plain(stripped)
+            tokens = _quote_line_tokens(cleaned)
+            if len(tokens) != len(stem_tokens) + 1 or tokens[:-1] != stem_tokens:
+                continue
+            if tokens[-1] not in {"adet", "li", "lı", "lu", "lü"}:
+                continue
+            if PRICE_RE.search(stripped) or _URL_RE.search(stripped) or _cta_or_meta(stripped):
+                continue
+            if len(cleaned) > limit + limit // 8:
+                continue
+            return cleaned, True
+        return title, False
+    candidate_options: list[str] = []
+    for other in lines:
+        stripped = other.strip()
+        if not stripped or stripped == raw.strip():
+            continue
+        cleaned = _title_line_plain(stripped)
+        if len(cleaned) <= len(title) or not cleaned.startswith(title):
+            continue
+        tail = cleaned[len(title):]
+        if not re.match(r"[\s)\]]", tail):
+            continue
+        if _TOKEN_RE.findall(tail) and len(_TOKEN_RE.findall(tail)) > 14:
+            continue
+        if len(cleaned) > limit + limit // 8:
+            continue
+        if PRICE_RE.search(stripped) or _URL_RE.search(stripped) or _cta_or_meta(stripped):
+            continue
+        candidate_options.append(cleaned)
+    if not candidate_options:
+        return title, False
+    # Birden çok tamamlayıcı varsa en KISA olanı seç (adın kendisi, devamı
+    # olmayan sözler eklenmez); eşitlik varsa hiçbirini uygulama.
+    unique = sorted(set(candidate_options), key=len)
+    if len(unique) > 1 and len(unique[0]) == len(unique[1]):
+        return title, False
+    return unique[0], True
+
+
+def _cta_or_meta(line: str) -> bool:
+    """Satır CTA/metadata mı (başlık tamamlamada kullanılmaz)."""
+    plain = norm(_SYMBOL_RE.sub(" ", line))
+    return bool(_QUOTE_META_LINE_RE.search(plain))
+
+
+def _title_line_plain(raw: str) -> str:
+    """Satırın ad metni: emoji/kenar fiyatı/kenar süsleri atılmış hâli.
+
+    ``_trim_edges`` paket adedini (``Adet``) ``DEAL_WORDS`` üzerinden atabildiği
+    için burada yalnız üst satır için kullanılan hafif temizlik yapılır: emoji,
+    baştaki/sondaki fiyat, etiket ve süs sözcükleri. Adın parçası olan
+    ``(1 x 40 Adet)`` gibi sözler KORUNUR.
+    """
+    text = _SYMBOL_RE.sub(" ", raw or "")
+    text = _strip_edge_price(text)
+    text = _LABEL_PREFIX_RE.sub("", text)
+    text = _LEAD_TRIM_RE.sub("", text)
+    text = _TRAIL_TRIM_RE.sub("", text)
+    return " ".join(text.split())
 
 
 def _title_length_rank(title: str, target: int = 160) -> int:
@@ -1821,7 +1968,81 @@ def _quote_line_tokens(raw: str) -> list[str]:
     return [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", raw))]
 
 
-def _line_is_strict_product(raw: str, title: str) -> bool:
+def _token_variants(word: str) -> set[str]:
+    """``word``ün eşleşme biçimleri: yüzde/kalıp işaretleri ve kesme kırpmaları.
+
+    Kaynak satır ile üst satıra yazılan ad aynı ürün sözünde farklı yazılıyor:
+    ``Streci%100 Polietilen`` (alıntı) ↔ ``Streci Polietilen`` (üst satır; kaynak
+    ``%100``ü düşürmüş) ve ``%10-12`` ↔ ``-12``. Karşılaştırma yalnız KELİME
+    eşitliğiyle yapıldığında bu üç kırpma biçimi "başka ürün" sanılıyordu;
+    bu yardımcı iki yazımı ortak bir biçime indirger.
+    """
+    token = norm(word or "")
+    if not token:
+        return set()
+    variants = {token}
+    # "streci%100" → "streci", "streci%100" → "streci100": üst satır hangi
+    # yazımı taşıyorsa biri tutar (kaynak yüzdeyi düşürmüş ya da düşürmemiş).
+    if "%" in token:
+        head, _, tail = token.partition("%")
+        variants.add(head)
+        variants.add(head + tail)
+    # "10-12" ↔ "12": kaynak üst satıra aralığın yalnız kuyruğunu yazmış.
+    if re.fullmatch(r"\d+\s*-\s*\d+", token):
+        variants.add(re.sub(r"^\d+\s*-\s*", "", token))
+    # "1x40" ↔ "1" / "40": kaynak "x" kalıbını düşürebiliyor.
+    if re.match(r"^\d+x\d+", token):
+        variants.update(part for part in re.split(r"x", token, maxsplit=1) if part)
+    return variants
+
+
+_GLUED_PERCENT_RE = re.compile(r"(?<=\w)%\s*\d+(?:[.,]\d+)?")
+
+
+def _compare_tokens(text: str) -> list[str]:
+    """Karşılaştırma kelimeleri: sözcüğe BİTİŞİK yüzde (``Streci%100``) düşer.
+
+    ``Streci%100 Polietilen`` (alıntı) ile ``Streci Polietilen`` (üst satır)
+    aynı addır; kaynak yüzdeyi üst satıra taşımamıştır. ``%``/rakam ayrı
+    kelime sayıldığı için ham karşılaştırma "fazla kelime" sanıyordu.
+    """
+    return _quote_line_tokens(_GLUED_PERCENT_RE.sub("", text or ""))
+
+
+def _line_tokens_match_title(raw: str, title: str, *, prefix_only: bool = False) -> bool:
+    """Satırın kelimeleri üst satırdaki adla (kırpma toleransıyla) aynı mı?
+
+    ``prefix_only`` doğruysa satır adın ÖNEKİ olabilir (ad sığdırma/kırpma
+    yüzünden kısa kalmış); yanlışsa kelime sayıları eşit olmalıdır. Her iki
+    durumda da kelimeler ``_token_variants`` üzerinden karşılaştırılır.
+    """
+    raw_tokens = _compare_tokens(raw)
+    title_tokens = _compare_tokens(title)
+    if not raw_tokens or not title_tokens:
+        return False
+    if not prefix_only and len(raw_tokens) != len(title_tokens):
+        return False
+    # Kırpma iki yönde de olabilir: üst satır için KISALTILMIŞ ad (``… (1 x 40``
+    # satırın öneki) ya da kaynağın kısa yazdığı ad (satır adın öneki). Kısa
+    # taraf uzun tarafın kelime öneki olmalı.
+    if prefix_only and len(raw_tokens) != len(title_tokens):
+        shorter, longer = ((raw_tokens, title_tokens) if len(raw_tokens) < len(title_tokens)
+                           else (title_tokens, raw_tokens))
+        if longer[:len(shorter)] != shorter:
+            return False
+        # Fazladan söz taşıyan taraf adın devamı olmalı: tam cümle/metadata
+        # değil. Uzun kuyruk (ürün listesi) belirsizlik sayılır.
+        if len(longer) - len(shorter) > 24:
+            return False
+    # Kısa taraf uzun tarafın öneki olmalı; kırpma SONDADIR, başta olan
+    # farklılık başka bir satır/ürün demektir.
+    for left, right in zip(raw_tokens, title_tokens):
+        if not (_token_variants(left) & _token_variants(right)):
+            return False
+    return True
+
+
+def _line_is_strict_product(raw: str, title: str, *, tolerant: bool = False) -> bool:
     """Satır TEK bir ürün adı mı (fiyat/etiket/kupon/metadata yok, kırpılmamış)?
 
     Alıntıdan satır silme kararı için: satırdaki KELİMELER başlığın
@@ -1871,8 +2092,17 @@ def _line_is_strict_product(raw: str, title: str) -> bool:
     if re.search(r"\b(?:itibarıyla|itibariyla|itibaren)\b", plain):
         return False
     if PRICE_RE.search(raw) or _URL_RE.search(raw) or _MENTION_RE.search(raw) \
-            or _PERCENT_RE.search(raw) or _META_WORDS_RE.search(norm(raw)) \
+            or _META_WORDS_RE.search(norm(raw)) \
             or _COUPON_CODE_CONTEXT_RE.search(norm(raw)):
+        return False
+    if tolerant:
+        # Yalnız SON koşullar gevşetilir: ``%100``/aralık yüzdesi gibi bir söz
+        # adın parçasıysa satır elenmez, kırpma/bitişik-yüzde toleranslı kelime
+        # eşleşmesi aranır (``_compare_tokens`` bitişik yüzdeyi düşürür).
+        # Yüzde tek başına burada geçerli DEĞİLDİR: eşleşme olmadan yalnız
+        # "%50 indirim" satırı zaten başlıkla eşleşmez.
+        return _line_tokens_match_title(raw, title, prefix_only=False)
+    if _PERCENT_RE.search(raw):
         return False
     raw_words = _quote_line_tokens(raw)
     title_words = [norm(word) for word in _TOKEN_RE.findall(title)]
@@ -2065,6 +2295,23 @@ def _line_word_identical(raw: str, product_title: str) -> bool:
     return bool(raw_words) and raw_words == title_words
 
 
+def _line_word_matches_title(raw: str, product_title: str, *, prefix_only: bool = True) -> bool:
+    """Satırın SÖZLERİ üst satırdaki adla aynı mı (kırpma toleranslı)?
+
+    ``_line_tokens_match_title`` ile aynı karşılaştırma, fakat satırın tüm
+    sözleri ürün adı sayılır: fiyat/URL/metadata/CTA yok, emoji dışında tek
+    fark kırpma. Tüm anlamsal süzgeçler (ürün/ikinci el placeholder'ı, kanal
+    tanıtımı, fiyat/URL/yüzde/kupon/metadata) aynen
+    ``_line_is_strict_product`` içinde kalır; yalnız son "kelimeler birebir
+    aynı" koşulu gevşetilir. Karar yine TEK satıra bağlıdır.
+    """
+    if not product_title or len(product_title.split()) < 2:
+        return False
+    if is_generic_title(raw) or not _line_is_strict_product(raw, product_title, tolerant=True):
+        return False
+    return _line_tokens_match_title(raw, product_title, prefix_only=prefix_only)
+
+
 def _title_quote_targets(
     entries: Sequence[tuple[float, int, str, str]], wanted: str, source_name: str = "",
 ) -> list[tuple[float, int, str, str]]:
@@ -2074,11 +2321,90 @@ def _title_quote_targets(
     andırıyorsa hangisinin silineceği belirsizdir. Kesinlik kararını
     ``title_source_lines`` (birebir kopya çiftlerini çözer) ve
     ``title_source_line`` (tek hedef ister) verir.
+
+    İki kademe: (1) ``_line_is_quote_source`` (katı, mevcut davranış),
+    (2) satırın TÜM sözleri adla (kırpma toleranslı) aynı
+    (``_line_word_matches_title``). İkinci kademe yalnız ad satırının
+    ``%``/model kodu gibi bir söz yüzünden katı süzgeçten düştüğü hâllerde
+    devreye girer; satır emin değilse hiçbir şey silinmez.
     """
+    # KANAL İMZASI hedef değildir: ``indirimalarmi Sıcak Fırsatlar`` gibi
+    # yalnız kanal sözlerinden oluşan satır, ad metniyle kelime öneki paylaştığı
+    # için katı süzgeçten geçebiliyor. Bu satır silinse kanal imzası kaybolur ve
+    # asıl ad satırı alıntıda kalır.
     targets = [item for item in entries
-               if item[0] >= 1.0 and _line_is_quote_source(item[3], item[2], wanted)]
+               if item[0] >= 1.0 and _line_is_quote_source(item[3], item[2], wanted)
+               and not _is_channel_signature(item[3])]
+    if not targets:
+        # Katı süzgeç, ad satırı ``%``/model kodu gibi bir söz taşıdığında
+        # hiçbir satırı hedef göstermez (``Streci %100 Polietilen``). O zaman
+        # SÖZLERİ adla birebir aynı olan (kırpma toleransı olmayan) satırlar
+        # hedef sayılır; kırpılmış adın toleransı ikinci kademededir.
+        targets = [item for item in entries
+                   if item[0] >= 1.0 and _line_word_matches_title(item[3], wanted, prefix_only=False)
+                   and not _is_channel_signature(item[3])]
     # Kanalın kendisi de üst satırdaki adı taşıyabilir (kaynak adı satırı);
     # ``source_name`` verildiğinde o satır hedef DEĞİLDİR.
+    source = norm(source_name).strip(" .,:;!-") if source_name else ""
+    if source:
+        targets = [item for item in targets
+                   if norm(_strip_trailing_ellipsis(item[3])).strip(" .,:;!-") != source]
+    return targets
+
+
+_CHANNEL_SIGNATURE_WORDS = frozenset(
+    "sadece paylaşım paylasim tek grup sıcak sicak firsatlar fırsatlar firsatz "
+    "indirimalarmi indirim fırsat firsat kanal kanalı kanali".split()
+)
+
+
+def _is_channel_signature(raw: str) -> bool:
+    """Satır yalnız kanal/parola sözlerinden mi oluşuyor?
+
+    ``Fırsatlar (Sadece Paylaşım)``, ``indirimalarmi Sıcak Fırsatlar``,
+    ``tek grup``: bunlar ürün adı değil, kaynağın imzasıdır. Rakip/paylaşım
+    karşılaştırmalarında "başka bir ürün" sayılmamalı. Ürün sözüyle karışan
+    satır (``Sıcak Fırsat Kettle``) buraya GİRMEZ: tüm sözler imza
+    sözlerinden oluşmalı.
+    """
+    words = [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", raw or ""))]
+    words = [word for word in words if word]
+    return bool(words) and len(words) <= 6 and all(word in _CHANNEL_SIGNATURE_WORDS for word in words)
+
+
+def _title_looks_unstable(title: str, wanted: str, limit: int = 160) -> bool:
+    """Üst satırdaki ad, alıntıdaki kaynak satırla BİREBİR eşleşemeyecek kadar
+    oynak mı? (kırpma toleranslı ikinci kademe için ön koşul)
+
+    İmzalar: ad ``…``/``...`` ile bitiyor, ad içinde kapanmamış parantez var
+    (``… (1 x 40``), ya da ad ``limit``e yakın/aşkın (``… Meyve ve Sebze…``).
+    Kesik/oynak görünmeyen kısa adlar (``Ürün X``, ``iPhone 15``,
+    ``Kalem Set 2. ürün``) bu kademeye girmez. (Eski ``%`` + model kodu
+    imzası kaldırıldı: o adlar artık birinci kademede birebir bulunuyor;
+    bkz. ``_line_is_strict_product(tolerant=True)``.)
+    """
+    if not wanted:
+        return False
+    if (title or "").rstrip().endswith(("…", "...")):
+        return True
+    if re.search(r"\([^)]*$", wanted):
+        return True
+    return len(wanted) >= limit - 8
+
+
+def _title_quote_targets_tolerant(
+    entries: Sequence[tuple[float, int, str, str]], wanted: str, source_name: str = "",
+) -> list[tuple[float, int, str, str]]:
+    """Katı süzgeci geçemeyen ama SÖZLERİ adla aynı olan aday satırlar.
+
+    ``_title_quote_targets`` yalnız ``_line_is_quote_source``ten geçenleri
+    döndürür; ad satırı ``%100``/model kodu gibi bir söz taşıdığında oradan
+    düşer. Burada satırın tüm sözleri (fiyat/URL/CTA yok) üst satırdaki adla
+    kırpma toleransıyla karşılaştırılır. Karar yine çağıranda: tek satır
+    eşleşmeli ve rakip ürün adı bulunmamalı.
+    """
+    targets = [item for item in entries
+               if item[0] >= 1.0 and _line_word_matches_title(item[3], wanted)]
     source = norm(source_name).strip(" .,:;!-") if source_name else ""
     if source:
         targets = [item for item in targets
@@ -2115,33 +2441,119 @@ def title_source_lines(
         single = title_source_line(text, hints, limit)
         return [single] if single else []
     targets = _title_quote_targets(entries, wanted, source_name)
-    if not targets:
-        return []
     # Aynı adın BİREBİR kopyaları (emoji dışında tek söz farkı yok) birlikte
     # hedeftir: ``⚽ DeFacto …`` + alıntıdaki ``📦 DeFacto …``. Kopya olmayan
     # başka bir hedef varsa (``Pamuk Havlu`` + ``Cam Bardak``) belirsizlik
     # sürer: hiçbiri silinmez.
-    exact = [item for item in targets if _line_word_identical(item[3], wanted)]
-    if not exact:
-        if len(targets) != 1:
+    picked = _title_pick_sources(targets, wanted, lines, entries, source_name, exact_only=True)
+    if not picked and _title_looks_unstable(title, wanted, limit):
+        # İKİNCİ KADEME: üst satıra sığdırma/kırpma yüzünden ad hiçbir satırla
+        # birebir aynı değil (``…HyperSpeed…``, ``Natürel %10-12``,
+        # ``… (1 x 40`` ↔ ``… (1 x 40 Adet)``). Yalnız ad GERÇEKTEN kesik
+        # görünüyorsa (``…`` ile bitiyor, parantezi kapanmamış ya da kaynak
+        # satır ``limit``i aşıyor) denenir: kırpma toleranslı kelime
+        # eşleşmesi + TEK satır koşulu.
+        tolerant = _title_quote_targets_tolerant(entries, wanted, source_name)
+        picked = _title_pick_sources(tolerant, wanted, lines, entries, source_name, exact_only=False)
+    if not picked and wanted:
+        # ÜÇÜNCÜ KADEME: ad, fiyatla birlikte TEK bir satırda duruyor
+        # (``₺2.786 — Einhell …``, ``₺4.160 — Razer …``). Bu satır fiyat
+        # taşıdığı için alıntıdan SİLİNMEZ; burada yalnız "üst satırdaki adın
+        # kaynağı bu satırdır" bilgisi kesinleşir. Fiyatın kendisi üst satırda
+        # zaten yazıyor olduğundan bilgi kaybı olmaz.
+        picked = _title_cost_line_sources(lines, wanted, source_name, entries)
+    if not picked:
+        # ÜÇÜNCÜ KADEME: üst satıra yazılan ad fiyatla birlikte TEK bir satırda
+        # duruyor (``₺138 — Çiftçi Nohut 1 Kg``). O satır silinmez (fiyat da
+        # taşır) ama üst satırın kaynağı olduğu KESİNLEŞİR: bu bilgiyi
+        # ``_title_source_line_indexes`` kullanır. Burada dönen satır "silinecek"
+        # anlamına gelmez; ``quotes`` fiyat satırını korur.
+        picked = _title_cost_line_sources(lines, wanted, source_name, entries)
+    return picked
+
+
+def _title_pick_sources(
+    targets: Sequence[tuple[float, int, str, str]], wanted: str, lines: list[str],
+    entries: Sequence[tuple[float, int, str, str]], source_name: str, *, exact_only: bool,
+) -> list[tuple[int, str, str]]:
+    """``targets`` içinden üst satırdaki adın kaynaklarını seç (tek kademe).
+
+    ``exact_only`` doğruyken yalnız BİREBİR kopya satırlar (eski davranış
+    birebir korunur), yanlışken üst satır için KIRPILMIŞ/TAM adı taşıyan tek
+    satır (toleranslı kelime eşleşmesi). Yarışan farklı adaylar varsa hiçbiri
+    silinmez (belirsizlik korunur).
+    """
+    if exact_only:
+        chosen = [item for item in targets if _line_word_identical(item[3], wanted)]
+        if not chosen:
+            if len(targets) != 1:
+                return []
+            chosen = list(targets)
+        if len(targets) > 1 and len(chosen) != len(targets):
             return []
-        exact = targets
-    if len(targets) > 1 and len(exact) != len(targets):
-        return []
-    exact_indexes = [item[1] for item in exact]
-    for item in exact:
-        if _competitor_product_lines(entries, item, source_name, exact_indexes):
+    else:
+        # Kırpılmış ad (``… (1 x 40``) hiçbir satırla birebir aynı değildir;
+        # satır adın TAMAMINI ya da kırpılmış hâlini taşır. Yalnız TEK satır
+        # toleranslı eşleşiyorsa kabul edilir.
+        chosen = [item for item in targets if _line_tokens_match_title(item[3], wanted, prefix_only=True)]
+        if len(chosen) != 1:
+            return []
+    chosen_indexes = [item[1] for item in chosen]
+    for item in chosen:
+        if _competitor_product_lines(entries, item, source_name, chosen_indexes):
             return []
     picked: list[tuple[int, str, str]] = []
-    for item in exact:
+    for item in chosen:
         index, line_title, raw = item[1], item[2], item[3]
         if _title_extend_with_neighbors(line_title, index, lines) != line_title:
             continue
-        if not _words_start_with(_quote_line_tokens(raw), _quote_line_tokens(wanted)):
+        if not _line_tokens_match_title(raw, wanted, prefix_only=True):
             continue
         if len(_segments(raw)) != 1:
             continue
         picked.append((index, raw, line_title))
+    return picked
+
+
+def _title_cost_line_sources(
+    lines: Sequence[str], wanted: str, source_name: str,
+    entries: Sequence[tuple[float, int, str, str]],
+) -> list[tuple[int, str, str]]:
+    """Üst satırdaki adı FİYATLA birlikte taşıyan tek satırı bul.
+
+    ``₺138 — Çiftçi Nohut 1 Kg`` / ``₺2.689 — Philips Baristina …``: kaynak
+    şablonu adı fiyatla aynı satıra yazıyor. Bu satır FİYAT taşıdığı için
+    alıntıdan SİLİNMEZ (kullanıcı kuralı: fiyat satırı korunur); burada yalnız
+    "üst satırdaki adın kaynağı bu satırdır" bilgisi kesinleştirilir. Emin
+    olunmayan satır dönmez: fiyat eki dışındaki sözler adın sözleriyle birebir
+    aynı olmalı, başka rakip ürün adı satırı bulunmamalıdır.
+    """
+    source = norm(source_name).strip(" .,:;!-") if source_name else ""
+    title_tokens = _quote_line_tokens(wanted)
+    if len(title_tokens) < 2:
+        return []
+    picked: list[tuple[int, str, str]] = []
+    for index, raw in enumerate(lines):
+        stripped = (raw or "").strip()
+        if not stripped:
+            continue
+        if source and norm(_strip_trailing_ellipsis(stripped)).strip(" .,:;!-") == source:
+            continue
+        # Satırın ad metni: emoji ve fiyat eki dışında kalan sözler.
+        # Yalnız FİYAT taşıyan satır: bu kademenin varlık sebebi fiyatla aynı
+        # satırda duran addır. Fiyatsız satırlar üstteki iki kademede çözülür.
+        if not PRICE_RE.search(stripped):
+            continue
+        plain = _title_line_plain(stripped)
+        if not plain or is_generic_title(stripped) or _is_noise(plain):
+            continue
+        if _line_tokens_match_title(plain, wanted, prefix_only=True):
+            picked.append((index, stripped, plain))
+    if len(picked) != 1:
+        return []
+    item = picked[0]
+    if _competitor_product_lines(entries, (1.0, item[0], item[2], item[1]), source_name, [item[0]]):
+        return []
     return picked
 
 
@@ -2174,6 +2586,12 @@ def _competitor_product_lines(
             continue
         if source and norm(_strip_trailing_ellipsis(raw)).strip(" .,:;!-") == source:
             continue                      # kanal imzası
+        # KANAL İMZASI ad değildir: ``indirimalarmi Sıcak Fırsatlar``,
+        # ``Fırsatlar (Sadece Paylaşım)`` gibi yalnız kanal/parola sözlerinden
+        # oluşan satır. Ürün sözüyle karışan satır (``Sıcak Fırsat Kettle``)
+        # bu kalıba girmez; yalnız TÜM sözler imza sözüyse elenir.
+        if _is_channel_signature(raw):
+            continue
         competitors.append(item)
     return competitors
 

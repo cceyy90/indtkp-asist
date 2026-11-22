@@ -122,6 +122,17 @@ def product_links(obj: Any, limit: int = LINK_APPENDIX_LIMIT) -> list[dict[str, 
     return buttons[:limit] if buttons else links[:1]
 
 
+def has_product_link(obj: Any) -> bool:
+    """İletide ürün sayfasına götüren EN AZ bir bağlantı var mı?
+
+    Kullanıcı kuralı: "ürün linki olmayan mesaj hiç iletilmesin" (kaynakta
+    kayıp pratikte yok; yalnız kupon duyuruları linksiz olabiliyor). Yalnız
+    ``is_product_link`` ölçütü kullanılır: arama servisleri, sohbet/sosyal ağ
+    adresleri, mağaza ana sayfası ve görsel dosyaları ürün linki sayılmaz.
+    """
+    return any(is_product_link(item["url"]) for item in extract_links(obj))
+
+
 def _compose_resolve_header(
     obj: Any, cleaned_obj: Any, source_body: str, fallback_title: str,
 ) -> tuple[str, str, str, bool]:

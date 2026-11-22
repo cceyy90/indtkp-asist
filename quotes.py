@@ -54,10 +54,10 @@ _QUOTE_CODE_LINE_RE = re.compile(r"[A-Z0-9İĞÜŞÖÇ]{4,}")
 # "Tapo C200 Ürün Kılıfı" gibi adlar tek kelime yüzünden bu kurala girmez.
 _QUOTE_CTA_WORDS = frozenset("""
     ürün urun ürünü urunu linki linkini linke linkten fırsata firsata fırsatı
-    firsati git gid gidin gidelim buradan buraya burayi buradaki
-    aşağıdaki asagidaki aşağıda asagida butona butonu buton butondan tıkla
-    tikla tıklayın tiklayin tıklayınız tiklayiniz tıklayiniz al alın alin satın
-    satin hemen şimdi simdi incele gör gor kaçırma kacirma kaçırmayın
+    firsati yakala yakalayın yakalayin git gid gidin gidelim buradan
+    buraya burayi buradaki aşağıdaki asagidaki aşağıda asagida butona butonu buton
+    butondan tıkla tikla tıklayın tiklayin tıklayınız tiklayiniz tıklayiniz al alın
+    alin satın satin hemen şimdi simdi incele gör gor kaçırma kacirma kaçırmayın
     kacirmayin kaçır kacir
 """.split())
 
@@ -220,7 +220,7 @@ _QUOTE_BROWSE_VERB_RE = re.compile(
     r"(?<![\w])(?:incele|g[öo]r|git|a[çc]|ziyaret\s+et)(?![\w])", re.IGNORECASE)
 _QUOTE_STORE_WORD_RE = re.compile(
     r"(?<![\w])(?:amazon|hepsiburada|trendyol|n11|magaza|mağaza|satıcı|satici|"
-    r"urun|ürün|link|site|sayfa)\w*(?:['’]\w+)?", re.IGNORECASE)
+    r"urun|ürün|link|site|sayfa|mağazası|magazasi)\w*(?:['’]\w+)?", re.IGNORECASE)
 # "ürüne git" gibi çekimli CTA sözleri (``_QUOTE_CTA_WORDS`` yalın hâlleri
 # taşır: ürün/urun). Yalnız ekler düşürülür, yeni söz eklenmez.
 _QUOTE_CTA_STEM_RE = re.compile(
@@ -246,8 +246,17 @@ def _browse_cta_line(line: str) -> bool:
     words = [normalize(word) for word in _QUOTE_TOKEN_RE.findall(stripped)]
     if not words or len(words) > 6:
         return False
-    if not (_QUOTE_BROWSE_VERB_RE.search(stripped) and _QUOTE_STORE_WORD_RE.search(stripped)):
+    # İki imza yeterli: CTA fiili ("incele/git/gör") ya da ürüne yönlendiren
+    # söz ("Link", "Fırsat") + mağaza/ürün/link sözü. İkisi de yoksa satır
+    # ürün adı olabilir; dokunulmaz.
+    if not _QUOTE_STORE_WORD_RE.search(stripped):
         return False
+    cta_prefix = bool(_QUOTE_CTA_STEM_RE.search(stripped) or _QUOTE_BROWSE_VERB_RE.search(stripped))
+    if not (cta_prefix or _QUOTE_BROWSE_VERB_RE.search(stripped)):
+        # "🛒 Hepsiburada Link !" gibi satırlar CTA fiili taşımaz ama ürüne
+        # götüren "link" sözünü taşır; yalnız tek başına mağaza adı
+        # ("🛍️ Amazon") yeterli değildir.
+        return bool(re.search(r"(?<![\w])(?:link|linki|linke)(?![\w])", normalize(stripped)))
     return all(_quote_cta_word(word) or bool(_QUOTE_STORE_WORD_RE.fullmatch(word))
                for word in words)
 
@@ -325,8 +334,10 @@ def quoted_detected_line_spans(
         # FİYAT satırı korunur (mevcut davranış ve doküman): üst satırdaki adın
         # kendisi ya da CTA/metadata olsa bile tutar taşıyan satır
         # (``💰 117,22 TL``, ``🏷️ 12.999 TL (Son 6 Ayın En Düşük Fiyatı)``)
-        # olduğu gibi kalır.
-        if reason != "title" and price_filter.PRICE_RE.search(line):
+        # olduğu gibi kalır. Kaynak şablonu adı fiyatla aynı satıra yazıyorsa
+        # (``₺138 — Çiftçi Nohut 1 Kg``) o satır da silinmez: fiyat bilgisi
+        # taşıyan tek satır olabilir.
+        if price_filter.PRICE_RE.search(line):
             continue
         if line in codes and _line_has_link(text, start, end, entities):
             continue   # linkli kod satırı: kodun kendisi tek taşıyıcıdır

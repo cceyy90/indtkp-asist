@@ -52,6 +52,8 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         + (f" | Hedefe iletilemeyen: {appstate.STATS['failed']}" if appstate.STATS["failed"] else "")
         + (f" | Telefon bildirimi başarısız: {appstate.STATS['notification_failed']}"
            if appstate.STATS.get("notification_failed") else "")
+        + (f" | Link yok: {appstate.STATS['no_product_link']}"
+           if appstate.STATS.get("no_product_link") else "")
         + "\n"
         f"• Son eşleşme: {last_line}\n"
         f"• Hedef: {appstate.DESTINATION_LABEL}\n"
