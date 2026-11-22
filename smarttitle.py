@@ -49,7 +49,7 @@ def _multi_product_titles(text: str) -> list[str]:
     for _, block in blocks:
         title = price_filter.extract_title(block, limit=MESSAGE_LIMIT)
         if (title and not price_filter.is_generic_title(title)
-                and len(WORD_TOKEN_RE.findall(title)) >= 3
+                and len(WORD_TOKEN_RE.findall(title)) >= 2
                 and not re.search(r"\b(?:ürün|urun)\b", normalize(title))):
             titles.append(title)
     return titles if len(titles) >= 2 else []

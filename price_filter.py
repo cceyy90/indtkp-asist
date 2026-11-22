@@ -60,7 +60,7 @@ def strike_spans_from_entities(text: str, entities: Iterable[Any] | None) -> lis
 # --------------------------------------------------------------------------
 
 _CUR = r"(?:TL|₺|TRY|YTL)"
-_NUM = r"(?:\d{1,3}\s+bin(?:\s+\d{1,3})?|\d{1,3}(?:[.\u00a0\u202f, \t]\d{3})+(?:[,.]\d{1,2})?|\d+(?:[,.]\d{1,2})?)"
+_NUM = r"(?:\d{1,3}\s+bin(?:\s+\d{1,3})?|\d{1,3}(?:[.\u00a0\u202f, \t]\d{3})+(?:[,.]\d{1,2}|[,.]-)?|\d+(?:[,.]\d{1,2}|[,.]-)?)"
 _LETTER = "A-Za-zÇĞİÖŞÜçğıöşü"
 # Bozuk sayının başını fiyat sayma (1..299 / 1,2,3); tek son noktalama serbest.
 _AMOUNT_END = r"(?!\d|[.,][\d.,])"
@@ -92,7 +92,7 @@ _BARE_PRICE_MIN = 500.0
 
 def parse_amount(raw: str) -> float | None:
     """'1.299,90' / '1,299.90' / '1299' / '129,9' → float."""
-    text = (raw or "").strip()
+    text = re.sub(r"[,.]-$", "", (raw or "").strip())   # "14.999,-" / "499.-" (kuruşsuz yazım)
     bins = re.fullmatch(r"(\d{1,3})\s+bin(?:\s+(\d{1,3}))?", text, re.IGNORECASE)
     if bins:
         tail = int(bins.group(2) or 0)
@@ -188,7 +188,7 @@ _THRESHOLD_DATIVE_RE = re.compile(
 _THRESHOLD_LIK_RE = re.compile(r"^[’']\s*(?:lik|lık|luk|lük)\b", re.IGNORECASE)
 _DATIVE_RE = re.compile(r"^[’']\s?(?:ye|ya|e|a)\b", re.IGNORECASE)
 _ABLATIVE_RE = re.compile(r"^[’']\s?(?:den|dan|ten|tan)\b", re.IGNORECASE)
-_MONTHLY_RE = re.compile(r"^\s*(?:/\s*ay|[x×]\s*\d|\+\s*kdv)", re.IGNORECASE)
+_MONTHLY_RE = re.compile(r"^\s*(?:/\s*ay|[x×]\s*\d)", re.IGNORECASE)
 _FREE_RE = re.compile(r"(?<![\w])(?:ücretsiz|ucretsiz|bedava|free)(?![\w])", re.IGNORECASE)
 _FREE_BLOCK_RE = re.compile(
     r"kargo|teslimat|gönderim|gonderim|iade|kurulum|montaj|deneme|üyelik|uyelik|aboneli|"
@@ -337,8 +337,20 @@ def _classify_check_threshold_and_dative(after_clean: str, after_raw: str, befor
     return None
 
 
+_PAREN_OLD_PRICE_RE = re.compile(r"^\s*[(\[]\s*(?:liste|eski|önceki|onceki|piyasa|normal|etiket|tavsiye|ortalama)\b")
+_SHIPPING_NOTE_AFTER_RE = re.compile(
+    r"^\s*(?:kargo|teslimat|gönderim|gonderim)\w*\s*(?::|-|–)?\s*"
+    r"(?:(?:bedava|ücretsiz|ucretsiz|dahil|hariç|haric|avantaj\w*|bizden|yok)\b|[^\d\n]{0,14}\d)",
+    re.IGNORECASE,
+)
+
+
 def _classify_check_after_tokens(after_raw: str, after_tokens: list[str]) -> tuple[str, bool] | None:
-    connector = bool(re.match(r"^\s*[+&,;|/\-–—]", after_raw))
+    # "1.299 TL kargo bedava" / "2.299 TL kargo 29 TL": kargo sözcüğü tutarı değil, kargo notunu niteler;
+    # tutar ürün fiyatıdır. "(liste fiyatı 1.899 TL)" gibi eski-fiyat parantezi bir SONRAKİ tutarı niteler, öncekini değil
+    # ("56616₺ (Bonus kartlara 12 taksit)" ise önceki tutarı niteler; o durumda eski kurallar geçerlidir).
+    connector = (bool(re.match(r"^\s*[+&,;|/\-–—]", after_raw)) or bool(_SHIPPING_NOTE_AFTER_RE.match(norm(after_raw)))
+                 or bool(_PAREN_OLD_PRICE_RE.match(norm(after_raw))))
     if not connector and _SENTENCE_BREAK_RE.match(after_raw):
         # Bağlaç gibi cümle sonu da ilişkiyi keser: "Farklı" tutarı niteleyen "fark"
         # değildir. Küçük harfle süren özensiz yazım ("100 TL. üzeri") eskisi gibi kalır.
@@ -824,6 +836,7 @@ def has_campaign_marker(text: str) -> bool:
 _PRODUCT_HEADER_RE = re.compile(r"(?<!\w)\d+\s*\.\s*ürün\s*[:：]", re.IGNORECASE)
 _FEATURED_PRODUCT_RE = re.compile(r"\b(?:öne\s+çıkan|önerilen|seçili|ana)\s+ürün\b\s*[:：-]", re.IGNORECASE)
 _EMOJI_NUMBER_RE = re.compile(r"[1-5]️⃣")
+_LIST_MARKER_RE = re.compile(r"(?m)^[ \t]*(\d{1,2})[ \t]*[)\-–.][ \t]+(?=\S)")
 
 
 def _numbered_product_blocks(text: str) -> list[tuple[int, str]]:
@@ -839,6 +852,14 @@ def _numbered_product_blocks(text: str) -> list[tuple[int, str]]:
                 for i, m in enumerate(emoji_matches)]
         # Strip the leading emoji number ("1️⃣") so title does not retain a stray "1"
         return [(s, _EMOJI_NUMBER_RE.sub("", b, count=1).lstrip()) for s, b in raw_blocks]
+    # Düz numaralı liste: "1) Ürün … 1.499 TL" / "2) Ürün … 3.999 TL". Numaralar 1'den ardışık gitmeli ve en az
+    # iki blokta TL fiyatı olmalı (adım listeleri "1. Uygulamayı aç" ürün listesi sayılmaz).
+    list_matches = list(_LIST_MARKER_RE.finditer(text or ""))
+    if len(list_matches) >= 2 and [int(m.group(1)) for m in list_matches[:2]] == [1, 2]:
+        raw = [(m.start(), (text or "")[m.end():list_matches[i + 1].start() if i + 1 < len(list_matches) else len(text)])
+               for i, m in enumerate(list_matches)]
+        if sum(1 for _, block in raw if PRICE_RE.search(block)) >= 2:
+            return [(start, block.lstrip()) for start, block in raw]
     return []
 
 
@@ -1202,7 +1223,7 @@ def _strip_edge_price(line: str) -> str:
 
 def _trim_edges(line: str) -> str:
     """Baş/sondaki fırsat sözcüklerini, kenar fiyatını ve ayraçları temizle (ürün adı ortada kalır)."""
-    line = strip_store_prefix(_strip_tags(line))
+    line = _STOCK_LEAD_RE.sub("", strip_store_prefix(_strip_tags(line)))
 
     def bare(word: str) -> str:
         return norm(re.sub(r"^[^\w]+|[^\w]+$", "", word))
@@ -1539,8 +1560,42 @@ def _title_try_continuation(title: str, index: int, lines: list[str]) -> str:
     return f"{cleaned} {continuation}"
 
 
+_SPEC_LEAD_RE = re.compile(
+    r"^\s*\d+(?:[.,]\d+)?\s?(?:gb|tb|mb|mah|inç|inc|inch|cm|mm|ml|lt|litre|kg|gr|w|kw|hz|mp|ghz|adet|'?li|'?lı|"
+    r"'?lu|'?lü)\b|^\s*\d+(?:[.,]\d+)?\s?\"",
+    re.IGNORECASE,
+)
+_BRAND_LINE_RE = re.compile(r"^\s*(?:marka|brand)\s*[:\-–]\s*(.+?)\s*$", re.IGNORECASE)
+_MODEL_LABEL_LINE_RE = re.compile(r"^\s*(?:model|ürün adı|ürün ismi|ürün)\s*[:\-–]", re.IGNORECASE)
+
+
+def _title_try_spec_join(title: str, index: int, lines: list[str]) -> str:
+    """Teknik özellik satırı ("256 GB Doğal Titanyum") tek başına ad seçildiyse üstündeki ürün adıyla birleştir;
+    ad satırı seçilmiş ve hemen altı özellik satırıysa altını ekle. Marka:/Model: etiketli çiftte markayı başa al."""
+    if _MODEL_LABEL_LINE_RE.match(lines[index]) and index > 0:
+        brand = _BRAND_LINE_RE.match(lines[index - 1])
+        if brand and norm(brand.group(1)) not in norm(title):
+            return f"{brand.group(1).strip()} {title}"
+    if _SPEC_LEAD_RE.match(title) and index > 0 and lines[index - 1].strip():
+        prev = lines[index - 1]
+        cleaned = _trim_edges(_remove_noise(prev))
+        if (cleaned and len(cleaned.split()) >= 2 and not _is_noise(cleaned) and not _META_WORDS_RE.search(norm(prev))
+                and not _META_LABEL_RE.match(prev) and not _SPEC_LEAD_RE.match(cleaned)
+                and not re.match(r"^\s*📂\ufe0f?", prev) and not PRICE_RE.search(prev)):
+            return f"{cleaned} {title}"
+    if index + 1 < len(lines) and lines[index + 1].strip() and _SPEC_LEAD_RE.match(lines[index + 1]):
+        nxt = _trim_edges(_remove_noise(lines[index + 1]))
+        if (nxt and len(nxt.split()) <= 6 and not _is_noise(nxt) and not PRICE_RE.search(lines[index + 1])
+                and not _META_WORDS_RE.search(norm(lines[index + 1])) and not _META_LABEL_RE.match(lines[index + 1])):
+            return f"{title} {nxt}"
+    return title
+
+
 def _title_extend_with_neighbors(title: str, index: int, lines: list[str]) -> str:
     """Kısa başlığı komşu satırlarla tamamla: marka+devam veya önceki satır continuations."""
+    joined = _title_try_spec_join(title, index, lines)
+    if joined != title:
+        return joined
     if len(title.split()) <= 2 and index + 1 < len(lines):
         return _title_try_short_extension(title, index, lines)
     if index > 0 and (re.match(r"[a-zçğıöşü\d]", title) or title.lstrip().startswith(("+", "&"))
@@ -1549,9 +1604,139 @@ def _title_extend_with_neighbors(title: str, index: int, lines: list[str]) -> st
     return title
 
 
+# --- Yabancı para birimi (YALNIZCA gösterim) -----------------------------------------------------
+# AliExpress/Amazon gibi yurt dışı fırsatlarda tutar $/€/£ ile gelir. Bunlar TL fiyat süzgeçlerine (alt/üst sınır,
+# fiyat düşüşü, tekrar karşılaştırması) KARIŞMAZ: PriceInfo üretmez; yalnızca üst satırda "$12,99" diye gösterilir.
+_FNUM = r"(?:\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
+FOREIGN_PRICE_RE = re.compile(
+    rf"(?<![\w.,])(?:(?P<sym>[$€£])\s?(?P<a1>{_FNUM})(?![\d.,]*\d\s?(?:TL|₺))"
+    rf"|(?P<a2>{_FNUM})\s?(?P<code>[$€£](?!\s?\d)|USD|EUR|GBP|(?:dolar|euro|sterlin)(?:[’']?[^\W\d_]*)))(?![^\W\d_])",
+    re.IGNORECASE,
+)
+_FOREIGN_SYMBOL = {"$": "$", "usd": "$", "dolar": "$", "€": "€", "eur": "€", "euro": "€", "£": "£", "gbp": "£", "sterlin": "£"}
+_FOREIGN_BEFORE_NEG_RE = re.compile(
+    r"(?:kargo|gönderim|gonderim|teslimat|kupon|indirim|taksit|min\.?|bedeli|ücreti|ucreti|üzeri|üzerine|limit"
+    r"|(?:eski|önceki|onceki|liste|piyasa|normal|etiket|tavsiye)(?:\s+fiyat\w*)?)\W{0,8}$", re.IGNORECASE)
+_FOREIGN_AFTER_NEG_RE = re.compile(
+    r"^\W{0,3}(?:(?:kargo|teslimat|gönderim)\w*(?!\W{0,3}(?:bedava|ücretsiz|ucretsiz|dahil|hariç|haric))"
+    r"|kupon|indirim|off\b|taksit|ücreti\b|ucreti\b|üzeri|üzerine|iade)", re.IGNORECASE)
+_FOREIGN_LABEL_RE = re.compile(r"(?:fiyat\w*|price|şimdi|simdi|now|sadece|yalnızca|only)\W{0,4}$", re.IGNORECASE)
+
+
+def parse_foreign_amount(raw: str) -> float | None:
+    """"12.99", "12,99", "1.299,50", "1,299.50", "1.299" (binlik) → float."""
+    text = (raw or "").strip()
+    if not text or not re.fullmatch(_FNUM, text):
+        return None
+    if "," in text and "." in text:
+        decimal = "," if text.rfind(",") > text.rfind(".") else "."
+    else:
+        separator = "," if "," in text else "." if "." in text else ""
+        parts = text.split(separator) if separator else [text]
+        # tek ayraç: son bölüm tam 3 hane ise binlik ("1.299"), değilse ondalık ("12,99")
+        decimal = separator if separator and not (len(parts[-1]) == 3 and len(parts) >= 2) else ""
+    if decimal:
+        whole, _, frac = text.rpartition(decimal)
+        value = float(re.sub(r"[.,]", "", whole) + "." + frac)
+    else:
+        value = float(re.sub(r"[.,]", "", text))
+    return value if value > 0 else None
+
+
+def extract_foreign_price(text: str) -> tuple[float, str] | None:
+    """Metindeki tek ve güvenli yabancı para tutarı: (değer, "$"/"€"/"£"); belirsizse None.
+
+    Kargo/kupon/indirim/eski-fiyat/taksit gibi bağlamdaki tutarlar atlanır. Birden fazla farklı tutar kalırsa
+    yalnızca "Fiyat/Price/Şimdi/Now" etiketlisi seçilir; yine belirsizse yanlış fiyat yazmamak için None döner.
+    """
+    clean = re.sub(r"https?://\S+|www\.\S+", " ", text or "")
+    found: list[tuple[float, str, bool]] = []
+    for match in FOREIGN_PRICE_RE.finditer(clean):
+        raw = match.group("a1") or match.group("a2")
+        value = parse_foreign_amount(raw)
+        symbol = _FOREIGN_SYMBOL.get(norm((match.group("sym") or match.group("code") or "")).split("’")[0].split("'")[0].strip())
+        if value is None or symbol is None:
+            continue
+        line_start = clean.rfind("\n", 0, match.start()) + 1
+        before = clean[line_start:match.start()][-16:]
+        after = clean[match.end():clean.find("\n", match.end()) if "\n" in clean[match.end():] else len(clean)][:16]
+        if _FOREIGN_BEFORE_NEG_RE.search(before) or _FOREIGN_AFTER_NEG_RE.match(after):
+            continue
+        found.append((value, symbol, bool(_FOREIGN_LABEL_RE.search(before))))
+    distinct = {(value, symbol) for value, symbol, _ in found}
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    labeled = {(value, symbol) for value, symbol, label in found if label}
+    return next(iter(labeled)) if len(labeled) == 1 else None
+
+
+_PRICE_LABEL_TAIL_RE = re.compile(
+    r"(?:\b(?:fiyat|fiyatı|fiyati|price|şimdi|simdi|sadece|yalnızca|yalnizca|sepette|net|toplam|ödenecek)\b\s*[:=\-–]?\s*"
+    r"(?:\d[\d.,]*\s*[-–]?\s*)*|[-–]\s*)+$",
+    re.IGNORECASE,
+)
+_PRICE_LEAD_LABEL_RE = re.compile(
+    r"^(?:\W*(?:fiyat|fiyatı|fiyati|price|şimdi|simdi|sadece|yalnızca|yalnizca|sepette|net|toplam)\b\s*[:=\-–]?\s*)+$",
+    re.IGNORECASE,
+)
+_LIST_PREFIX_RE = re.compile(r"^\s*\d{1,2}\s*(?:\)|[-–]\s)\s*(?=[^\W\d_])")
+_STOCK_LEAD_RE = re.compile(r"^\s*(?:stokta|stoklarda)\s+var\b[\s!:.\-–—|]*", re.IGNORECASE)
+_PRICE_TAIL_JUNK_RE = re.compile(r"^(?:[’'][^\W\d_]+|\s*[\-–—|:;,()\[\]]+)*\s*")
+
+
+_CAMPAIGN_WORDS_RE = re.compile(
+    r"kupon|indirim|üzeri|üzerine|alımda|alimda|\bkod\w*|altında|altinda|üzerinde|taksit|toplam|peşin|pesin|ödeme|odeme|"
+    r"aşamasında|asamasinda|alışveriş|alisveris|sepette|kampanya|\btık|\btik|\böde\b|\bode\b",
+    re.IGNORECASE,
+)
+_URL_LIKE_RE = re.compile(r"\S+\.\S+/\S*|\bwww\.\S+|\bhttps?://\S+", re.IGNORECASE)
+_DANGLING_TAIL_RE = re.compile(r"\s+(?:için|icin|ile|ve|ama|fakat|veya)$", re.IGNORECASE)
+
+
+def _cut_inline_price(title: str) -> str:
+    """Ürün başlığının ortasında kalan fiyat ifadesini ve ardındaki fiyat cümlesini at.
+
+    "Bosch Çamaşır Makinesi 899 TL yerine" → "Bosch Çamaşır Makinesi";
+    "Fiyat:1299TL Philips Tıraş Makinesi" → "Philips Tıraş Makinesi". Fiyat üst satırda ayrıca yazılır; başlıkta
+    kalması tekrar ve gürültü demektir. Kupon/kampanya cümleleri (başlığın kendisi kampanya koşuludur), kısa
+    ya da dengesiz parçalar ve meta metinler DEĞİŞTİRİLMEZ: emin olunmayan başlık aynen kalır.
+    """
+    matches = [m for m in (PRICE_RE.search(title or ""), FOREIGN_PRICE_RE.search(title or "")) if m]
+    if not matches:
+        return title
+    match = min(matches, key=lambda m: m.start())
+    head = title[:match.start()]
+    tail = title[match.end():]
+    head_clean = _PRICE_LABEL_TAIL_RE.sub("", head).rstrip(" -–—|:;,(\t")
+    words = head_clean.split()
+    if re.search(r"[^\W\d_]", head_clean) and not _PRICE_LEAD_LABEL_RE.match(head_clean):
+        if (_CAMPAIGN_WORDS_RE.search(norm(head_clean)) or head_clean.count("(") != head_clean.count(")")
+                or head_clean.count('"') % 2 or head_clean.endswith(("`", "(", "[", '"', "'", "«", "“", "/"))
+                or "<" in head_clean):
+            return title
+        tail_letters = bool(re.search(r"[^\W\d_]", _URL_LIKE_RE.sub(" ", tail)))
+        if len(words) >= 2 or (len(words) == 1 and not tail_letters):
+            if len(words) < 5 and _CAMPAIGN_WORDS_RE.search(norm(tail)):
+                return title
+            return _DANGLING_TAIL_RE.sub("", head_clean)
+        return title
+    # Fiyat (etiketiyle) başta: etiket+fiyat atılır, ürün adı sonrasındadır.
+    if _CAMPAIGN_WORDS_RE.search(norm(title)):
+        return title
+    rest = _PRICE_TAIL_JUNK_RE.sub("", tail, count=1).strip()
+    return rest if re.search(r"[^\W\d_]", rest) else title
+
+
 def _title_finalize(title: str, limit: int) -> str:
     """Boşlukları normalize et ve limit aşımında kimlik koruyarak kırp."""
-    title = " ".join(title.split())
+    cut = _cut_inline_price(" ".join(title.split()))
+    if cut != " ".join(title.split()):
+        cut = _trim_edges(cut) or cut     # fiyatın yanında kalan "sadece/bugün" gibi süs sözcükleri de gitsin
+    title = " ".join(cut.split())
+    title = _LIST_PREFIX_RE.sub("", title, count=1) or title     # "1) Samsung Buds" → "Samsung Buds"
+    tail = _PRICE_LABEL_TAIL_RE.search(title)
+    if tail and re.search(r"fiyat|price", tail.group(0), re.IGNORECASE) and title[:tail.start()].strip():
+        title = title[:tail.start()].rstrip(" -–—|:;,(")
     if len(title) > limit:
         identity_extension = limit >= 160 and bool(
             _MODEL_RE.search(title[limit:]) or _CATALOG_CONNECTION_RE.search(title)
