@@ -132,3 +132,61 @@ deduped 0); `VE` yalnız ayırıcıdır.
   kayıtlar yukarıdaki 4 başlık + 5 gövde farkıyla birebir örtüşür.
 * **7 vaka:** başlık 7/7 doğru, fiyat 7/7 doğru, kaynak satır 7/7 doğru
   (`srcs` hep `[4]` — Jacobs `[4]`, Koorui `[4]`).
+
+---
+
+## 9. Merge öncesi hedefli inceleme (iki risk)
+
+İncelemede iki potansiyel risk bildirildi; ikisi de **yeniden üretildi** ve dar
+bir düzeltmeyle kapatıldı.
+
+### 9.1 `_VARIANT_NOTE_RE` gerçek ürün adlarını eliyordu
+
+`renk … seçenek` alternatifi satırın **herhangi bir yerinde** eşleşiyordu:
+
+| Satır | Önce | Sonra |
+|---|---|---|
+| `Kulaklık Siyah Renk Seçenekleri` | generic ✗ | ürün ✓ |
+| `Bluetooth Kulaklık Renk Seçenekli` | generic ✗ | ürün ✓ |
+| `RGB Renk Seçenekli Mekanik Klavye` | generic ✗ | ürün ✓ |
+| `Şarj Kablosu Var` | generic ✗ | ürün ✓ |
+| `Kargo Ücretsiz Var` | generic ✗ | ürün ✓ |
+| `Araç İçin Telefon Tutucu Var` | generic ✗ | ürün ✓ |
+| `Siyah Renk seçeneği var` | generic ✓ | generic ✓ |
+| `Renk seçenekleri mevcut` | generic ✓ | generic ✓ |
+| `2 renk seçeneği mevcut` | generic ✓ | generic ✓ |
+| `Diğer renkler için bakınız` | generic ✓ | generic ✓ |
+| `Yedek Var` / `Stokta Var` | generic ✓ | generic ✓ |
+
+**Düzeltme.** Alternatif yalnız satır RENK ile **başlıyorsa** devreye girer
+(isteğe bağlı `sayı / tüm / farklı / birçok / çeşitli` niceleyicisiyle);
+`var$` alternatifi en fazla **iki sözlü** satırı kapsar.
+
+### 9.2 `_price_is_carried` tek ortak sözle silme yetkisi veriyordu
+
+Eski `_shares_title_words` yalnız **tek ortak söz** arıyordu; aynı tutarı
+taşıyan **farklı ürün** satırı "mükerrer" sanılıp alıntıdan çıkarılabiliyordu.
+Yeniden üretim: `Xiaomi Buds` başlığı + alıntıda `Xiaomi Watch 5 599 TL` →
+`_price_is_carried` **True** dönüyordu (yalnız `xiaomi` ortak).
+
+**Düzeltme.** Silme yetkisi yalnız iki durumda:
+
+1. satırın **ürün sözlerinin tamamı** diğer satırda geçiyor (birebir kimlik),
+2. `title_words` diğer satırın kimliğini **tam kapsıyor**.
+
+Fiyat/tutar sözleri (`tl`, `fiyat`, `adet`, tutar aralıkları) kimlik
+karşılaştırmasından çıkarılır (`_product_words`). Kullanılmayan
+`_shares_title_words` kaldırıldı.
+
+**Doğrulama.** Gerçek Koorui mükerreri hâlâ True; `Xiaomi Buds`/`Xiaomi Watch`,
+`Philips Ütü`/`Philips Lamba` (aynı tutar) False; tek taşıyıcı fiyat satırı
+(`💰 11.499 TL`) silinmiyor.
+
+### 9.3 Sonuçlar
+
+* tam süit: **1395 test, 0 hata** (1389 + 6 yeni koruma testi),
+* golden: **birebir aynı** (sha256 `041262944a0372f3`) — `expected.json`
+  güncellenmedi, gereksiz golden değişikliği yok,
+* korpus A/B: **fiyat farkı 0**; bu turda başlık/gövde farkı **0**
+  (düzeltmeler mevcut doğru davranışı hiç değiştirmedi),
+* `git diff --check` temiz.
