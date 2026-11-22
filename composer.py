@@ -301,23 +301,6 @@ def compose_message(
         obj, cleaned_obj, source_body, product_title,
     )
 
-    body = source_body
-    body_entities = entities_for_text(cleaned_obj, source_body)
-    body_obj = cleaned_obj
-    if appstate.CLEAN_QUOTE_DUPLICATES and appstate.SMART_HEADER and quote_body:
-        # Yalnızca GÖRÜNEN alıntı temizlenir. Başlık, fiyat, tekrar kimliği,
-        # arama sorgusu ve ürün linkleri ORİJİNAL (kırpılmamış) mesajdan
-        # hesaplanmaya devam eder; doğru tespitler değişmez.
-        new_body, new_body_entities = strip_quoted_detected_lines(
-            source_body, body_entities, product_title, _webpage_hints(obj),
-        )
-        if new_body != source_body:
-            body, body_entities = new_body, new_body_entities
-            body_obj = copy.copy(cleaned_obj)
-            body_obj.message = body
-            body_obj.raw_text = body
-            body_obj.entities = body_entities
-
     name = (source_name or "").strip() or None
     # Kaynak adı varsa orijinal mesajın adresi ADIN İÇİNE gömülür; ayrı satır
     # yazılmaz (kullanıcı isteği). Ad yoksa adresin tek taşıyıcısı eski
@@ -341,12 +324,46 @@ def compose_message(
     # ``measure_tail`` ise o satırın bütçesini de taşır.
     measure_tail = (source_line or (f"🔗 {message_link_label}: {message_link}" if message_link else ""),
                     name or "")
-    appendix_text, appendix_links = _compose_fit_appendix(
-        lambda product_limit: _compose_build_appendix(
-            cleaned_obj, source_body, link_kinds, hidden_links, has_keyboard, product_limit),
-        body_obj, header_text, body, measure_tail, limit, sep,
-        real_tail=(source_line, name or ""),
-    )
+
+    def fit_appendix(body_text: str) -> tuple[str, list[tuple[int, int, str]]]:
+        """Ek bölümünü ``body_text`` gövdesiyle kur (bütçe ölçüsü gövdeye bağlı)."""
+        body_object = cleaned_obj
+        if body_text != source_body:
+            body_object = copy.copy(cleaned_obj)
+            body_object.message = body_text
+            body_object.raw_text = body_text
+        return _compose_fit_appendix(
+            lambda product_limit: _compose_build_appendix(
+                cleaned_obj, source_body, link_kinds, hidden_links, has_keyboard, product_limit),
+            body_object, header_text, body_text, measure_tail, limit, sep,
+            real_tail=(source_line, name or ""),
+        )
+
+    body = source_body
+    body_entities = entities_for_text(cleaned_obj, source_body)
+    appendix_text, appendix_links = fit_appendix(body)
+    if appstate.CLEAN_QUOTE_DUPLICATES and appstate.SMART_HEADER and quote_body:
+        # Yalnızca GÖRÜNEN alıntı temizlenir. Başlık, fiyat, tekrar kimliği ve
+        # arama sorgusu ORİJİNAL (kırpılmamış) mesajdan hesaplanmaya devam eder.
+        # Ürün linkleri de orijinalden kurulur: ekin taşıdığı adres kümesi
+        # ``carried_urls`` olarak temizliğe verilir; alıntıdaki bir satır
+        # silinecekse adresi ekte/klavyede taşınıyor olmalıdır (tek taşıyıcı
+        # silinmez).
+        new_body, new_body_entities = strip_quoted_detected_lines(
+            source_body, body_entities, product_title, _webpage_hints(obj),
+            source_name=name or "",
+            # Bir adres "taşınıyor" sayılır: ya ekin ürün/link satırında yazıyor ya
+            # da (bot bildiriminde) klavyede düğme olarak duruyor.
+            carried_urls=(
+                [url for _, _, url in appendix_links]
+                + ([item["url"] for item in product_links(cleaned_obj)] if has_keyboard else [])
+            ),
+        )
+        if new_body != source_body:
+            body, body_entities = new_body, new_body_entities
+            # Alıntı kısaldı: ek satırlarının ölçü bütçesi de yeniden kurulur
+            # (eskiden gövde kısaydı, daha çok satır sığıyordu).
+            appendix_text, appendix_links = fit_appendix(body)
 
     segments: list[tuple[str, str]] = [
         ("header", header_text),

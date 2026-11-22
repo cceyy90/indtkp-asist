@@ -245,7 +245,7 @@ def _tree_attr(bot, name: str):
         return getattr(bot, name)
     import importlib  # noqa: PLC0415 - sürüme göre içe aktarılır
     for module_name in ("composer", "sanitize", "constants", "appstate", "dedupbadge", "header", "producttitle",
-                        "searchbuttons", "botapi"):
+                        "searchbuttons", "botapi", "confutil", "botentities"):
         try:
             module = importlib.import_module(module_name)
         except ImportError:
