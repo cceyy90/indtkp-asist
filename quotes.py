@@ -338,7 +338,12 @@ def quoted_detected_line_spans(
         # (``₺138 — Çiftçi Nohut 1 Kg``) o satır da silinmez: fiyat bilgisi
         # taşıyan tek satır olabilir.
         if price_filter.PRICE_RE.search(line):
-            continue
+            # İstisna (4. parti, Koorui): fiyatlı satır aynı zamanda üst satırdaki
+            # adın MÜKERRERİ ise ve TAŞIDIĞI fiyat üst satırda/diğer satırlarda
+            # zaten yazılıysa satır silinebilir: fiyat kaybı yok, mükerrer ad
+            # gider. Farklı bir fiyat taşıyan satır (indirim/ikinci el) korunur.
+            if reason != "title" or not _price_is_carried(text, match, title_words):
+                continue
         if line in codes and _line_has_link(text, start, end, entities):
             continue   # linkli kod satırı: kodun kendisi tek taşıyıcıdır
         if reason == "cta":
@@ -384,6 +389,104 @@ def quoted_detected_line_spans(
             start -= 1
         cleaned_spans.append((start, end))
     return cleaned_spans
+
+
+def _price_is_carried(text: str, match: re.Match[str],
+                      title_words: Sequence[str]) -> bool:
+    """Fiyatlı ad satırının fiyatı BAŞKA bir satırda da yazılı mı?
+
+    Koorui: ``₺2.997 — Koorui …`` + ``⚡ 2.997 TL - Koorui …``. Alıntıdaki ad
+    satırı mükerrerdir; fiyatı üst satırda (3.000'in üst değil, 2.997) zaten
+    var. Yalnız bu durumda satır silinebilir; ``💰 12.999 TL`` gibi fiyat
+    TAŞIYAN tek satır her zaman korunur.
+
+    ÜRÜN KİMLİĞİ (güvenlik): "başka satırda aynı tutar var" yetmez — aynı
+    tutarı taşıyan BAŞKA bir ürün (``Xiaomi Buds`` / ``Xiaomi Watch 5 599 TL``)
+    tek ortak marka sözü yüzünden satırı sildirememeli. Silme yetkisi yalnız
+    şu iki durumda verilir:
+
+    1. satırın ÜRÜN SÖZLERİNİN TAMAMI diğer satırda geçiyor (satır, o satırın
+       ürün kimliğini birebir taşıyor), ya da
+    2. ``title_words`` diğer satırın kimliğini TAM kapsıyor (uzun alıntı adı,
+       üst satırdaki kısa adı aynen taşıyor).
+    """
+    line = match.group(0)
+    others = [ln for m in re.finditer(r"[^\n]+", text) if m.start() != match.start()
+              for ln in [m.group(0)]]
+    if not others:
+        return False
+    line_numbers = _price_numbers(line)
+    if not line_numbers:
+        return False
+    line_words = _product_words(line)
+    if not line_words:
+        return False
+    title_set = {word for word in title_words if word} - _PRICE_STOP_WORDS
+    for other in others:
+        if not line_numbers <= _price_numbers(other):
+            continue     # tutar başka satırda yazılı değil
+        other_words = _product_words(other)
+        if _identity_is_duplicate(line_words, other_words):
+            return True
+        if title_set and _identity_is_duplicate(title_set, other_words):
+            return True
+    return False
+
+
+def _identity_is_duplicate(source: set[str], other: set[str]) -> bool:
+    """Kaynak kimlik, diğer satırın kimliğinin MÜKERRERİ mi?
+
+    İki koşul birlikte: (1) kaynağın tüm kimlik sözleri diğer satırda geçer,
+    (2) diğer satır kaynağa MODEL/MARKA EKLEMEZ — yani geriye kalan söz bir
+    ürün kimliği taşımaz.
+
+    Ölçüm (korpustan): gerçek mükerrerlerde fazla söz **0**
+    (``Koorui E1512A Monitör`` = ``⚡ 2.997 TL - Koorui E1512A Monitör``);
+    aynı markayı paylaşan farklı üründe fazla söz **≥1**
+    (``Xiaomi Buds`` / ``Xiaomi Buds 5 Pro`` → ``pro``; ``Kettle`` /
+    ``Bosch Kettle`` → ``bosch``). Eski alt-küme testi bunları "mükerrer"
+    sayıp fiyatlı satırı sildirebiliyordu.
+    """
+    if not source or not source <= other:
+        return False
+    return not other - source
+
+
+# Fiyat/tutar sözleri ürün kimliği değildir; karşılaştırmada sayılmazlar.
+_PRICE_STOP_WORDS = frozenset(
+    "tl try fiyat fiyati fiyatı adet kurus kuruş".split()
+)
+
+
+def _product_words(text: str) -> set[str]:
+    """Satırdaki ÜRÜN sözleri: TUTAR aralıkları ve tutar sözleri çıkarılmış.
+
+    Yalnız para birimi taşıyan sayılar tutardır. Çıplak sayı model numarasıdır
+    (``Xiaomi Buds 5``, ``iPhone 15``, ``128 GB``) ve kimliğe KATILIR; para
+    birimini isteğe bağlı sayan eski kalıp ``Buds 5``teki ``5``i siliyor ve
+    ``Buds`` ↔ ``Buds 5`` çiftini yanlışlıkla "mükerrer" yapıyordu.
+    """
+    plain = text or ""
+    for found in _PRICE_SPAN_RE.finditer(plain):
+        plain = plain.replace(found.group(0), " ")
+    return set(_title_words(plain)) - _PRICE_STOP_WORDS
+
+
+# Tutar aralığı: para birimi ÖNDE (``₺2.997``) ya da ARKADA (``2.997 TL``)
+# olmalı; ikisi de yoksa sayı model numarasıdır ve silinmez.
+_PRICE_SPAN_RE = re.compile(
+    r"(?:₺\s*\d+(?:[.,]\d+)*|\d+(?:[.,]\d+)*\s*(?:tl|try|₺))", re.IGNORECASE)
+
+
+def _price_numbers(line: str) -> set[str]:
+    """Satırdaki tutarların normalize edilmiş hâli (``2.997`` / ``2997``)."""
+    numbers: set[str] = set()
+    for match in price_filter.PRICE_RE.finditer(line or ""):
+        for token in re.findall(r"\d+(?:[.,]\d+)*", match.group(0)):
+            digits = re.sub(r"[.,]", "", token)
+            if digits:
+                numbers.add(digits.lstrip("0") or "0")
+    return numbers
 
 
 def _promo_line_removed(text: str, spans: Sequence[tuple[int, int]]) -> bool:
