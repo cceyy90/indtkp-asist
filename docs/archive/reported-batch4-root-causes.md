@@ -1,0 +1,134 @@
+# Bildirilen 7 örnek (4. parti): kök neden analizi ve düzeltmeler (2026-11)
+
+Kullanıcı 7 gerçek gönderi iletti (6'sı `///` ile ayrılmış; DJI ve Koorui
+arasındaki `VE` yalnızca **ayırıcıdır**, çift birleştirilmemiştir). Belirtiler
+benzer görünse de **kök nedenler farklıdır**; her biri ayrı ve dar bir kalıpla
+düzeltildi. Değişiklikler `price_filter.py` ve `quotes.py` içinde;
+`dedupmatch.py` **hiç değiştirilmedi**.
+
+> Kural: doğru tespitleri bozmadan ilerlemek. Bu yüzden her düzeltme **dar bir
+> kalıba** bağlandı; blanket kural denemeleri geri alındı (§7).
+
+---
+
+## 1. Koorui — adın kaynağı FİYAT ÖNEKLİ satır
+
+**Belirti.** Ad/link doğru; ama alıntıdaki mükerrer ad satırı
+(`⚡ 2.997 TL - Koorui …`) gövdede kalıyor.
+
+**Kök neden.** İki aday da (`₺2.997 — Koorui …` üst satırı ve `⚡ 2.997 TL -
+Koorui …` alıntı satırı) **fiyat taşıyor**. Fiyatı atan ortak bir normalizasyon
+olmadığı için ikisi de "adın kendisi" sayılmıyordu; `free` (fiyatsız) havuz
+boş kalıyor, `_title_pick_sources` hiçbir şey seçemiyordu (`srcs: []`).
+
+**Düzeltme.** `_strip_price_prefix` zaten vardı (yalnız `_line_is_quote_title`
+içinde kullanılıyordu). Artık:
+
+* `_title_quote_targets` ayrıca `_is_price_prefixed_source` denetler,
+* `_title_pick_sources` toleranslı eşleşmeyi fiyat öneki atılmış satırda da dener,
+* adaylar `>1` ise **üst satır OLMAYAN** satır (mükerrer) seçilir — üst satır
+  zaten görünürdedir ve alıntıdan silinmez.
+
+**Fiyat korunması (quotes.py).** Fiyat satırı koşulsuz korunuyordu; Koorui'de
+mükerrer ad satırı fiyat taşıdığı için korunuyordu. Yeni `_price_is_carried`:
+satır **ad kaynağıysa** (reason `title`) ve taşıdığı tutar **başka bir ad
+satırında zaten yazılıysa** silinebilir. Farklı tutar taşıyan satır
+(`💰 11.499 TL`) her zaman korunur → fiyat kaybı yok.
+
+## 2. Jacobs — üst satır tavanda kesik, `line_title` de kesik
+
+**Belirti.** Üst satır `… Kapsül Kahve 18` (kesik); alıntıdaki tam ad
+`… Kapsül Kahve 18 Adet`. Mükerrer ad satırı kalkmıyor.
+
+**Kök neden.** `_title_collect_entries` satırın kendi `line_title`'ını da
+kırpıyor (`… 18`). `_line_is_quote_title` bu **kırpılmış** başlıkla katı
+`_line_is_strict_product` çağırıyor; ham satır `Adet` sözünü taşıdığı için
+tüketilemiyor ve satır kaynak sayılmıyordu.
+
+**Düzeltme.** Satır, `line_title`'dan **daha uzunsa** ve **tam adı** taşıyorsa
+kaynaktır. Üst satırla aynı kısa satır buraya girmez (bkz. §7).
+
+## 3. USPA — kupon BAŞLIĞI ürün adı değil, kupon KOŞULU tekrar anahtarı
+
+**Belirti.** Üst satır `₺519 — indirimi USPA500 koduyla` (anlamsız); gerçek ad
+alıntıdaki uzun satır.
+
+**Kök neden.** Bu satırı elemek için eklenen `_is_coupon_code_line` "kod…"
+ile **başlayan** satırları da eliyordu. `KOD200 koduyla 3 adet alımda 250 TL`
+bir koşul satırıdır ve farklı gönderilerde tekrar anahtarı olarak işe yarar;
+elenince birleştirme bozuldu.
+
+**Düzeltme.** Lead yalnız `indirim… / kupon… / kampanya…` (isteğe bağlı
+`sepet…`) ile başlar. `kod…` tek başına yetmez.
+
+> Kural: `indirim\w*\s*` boşluğu yutuyordu → `\s+`; literal `➕` `norm`
+> sonrası tutmaz → `[\u2795+]`; `sepette?` ≠ `sepet`.
+
+## 4. ASUS — uzun ad satırı, `|` sonrası farklı sözler
+
+**Belirti.** "Alıntıdaki adı neden kaldıramadık?"
+
+**Kök neden.** Kaynak satırı başlıktan **uzun** ve başlık tavanda kesilmemiş
+(`… ITX Anakart` vs `… ITX Anakart | Intel H810 … Lisansı!`). Tam kelime öneki
+karşılaştırması `|` sonrası sözler yüzünden tutmuyordu; `_segments_are_product_text`
+kapısı da yalnız ilk parçayı doğruluyordu.
+
+**Düzeltme.** Eşleşme **toleranslı önek** ile: satırın ilk sözleri adı
+tüketmeli ve satırın tamamı temiz ürün metni olmalı (fiyat/URL/CTA/imza yok).
+Ayrıca üst satırla aynı kısa satırlar kaynak sayılmaz (§7).
+
+## 5. Thrustmaster / Philips / DJI — kanal imzası başlık olmamalı
+
+**Kök neden.** Üst satır `₺6.171 — YAKALA` (CTA) ya da imza satırı seçiliyordu.
+`_title_quote_targets`'ta **puan kapısı (≥1.0)** uzun adı eksi puanla
+(`-2.50`) eliyordu; satır "üst satırdaki adın kaynağı mı" sorusu için puan
+eşiği anlamsızdır.
+
+**Düzeltme.** Kapı kaldırıldı; yerine yapısal koşul: satır üst satıra yazılan
+adı **taşımalı** ve **kanal imzası olmamalı** (`_CHANNEL_SIGNATURE_WORDS`).
+Bare `fırsat` CTA listesine **eklenmedi** (`🔥 FIRSAT 🔥` korunur); CTA sözleri
+`yakala, hemen, koş, tıkla, kaçırma…` olarak `DEAL_WORDS`'e eklendi.
+
+## 6. Birleşme hatası — kök neden BAŞLIK, `dedupmatch.py` değil
+
+Ölçüm (`/tmp/probe/merge_wrong.py`): Thrustmaster + farklı ürün (Logitech) aynı
+şablonla gelince başlık `YAKALA`ya çöküyor; `dedup_offer_key` ikisi için de
+`yakala` oluyor ve **2 ürün tek bildirime** birleşiyordu.
+
+**Düzeltme.** Başlık düzeldiği için anahtarlar ayrı:
+
+```
+DELIVERED: 2 | deduped: 0
+KEY: … hotas … thrustmaster … | count: 1
+KEY: flight g logitech pc pro simulatoru system ucus yoke | count: 1
+```
+
+Ayrıca 7 gönderinin tamamı uçtan uca **7 ayrı bildirim** olarak teslim edilir
+(testte kilitli). DJI + Koorui hiçbir zaman birleşmiyordu (ölçüldü: DELIVERED 2,
+deduped 0); `VE` yalnız ayırıcıdır.
+
+## 7. Denenip GERİ ALINAN kurallar (denial listesi)
+
+| Deneme | Neden geri alındı |
+|---|---|
+| `all(len(word) <= 2)` → generic | `LG TV`, `TV`, `PC` gibi kısa **marka** adları başlıktan düşüyor, tekrar anahtarı kayboluyor (birleştirme bozulur). |
+| `all(len(word) <= 1)` | `ia ❓` / `/ia` artık başlık oluyor (teaser geri gelir). |
+| Satır, `product_title`'dan uzunsa kaynak | `🔥 başlık` gibi CTA satırları ürün adı sanıldı (altın referansta 2 kayıt bozuldu). **`line_title`** ile karşılaştırmak gerekir. |
+| Fiyat satırlarını tümden silmek | `💰 12.999 TL` tek taşıyıcı olabilir; `quotes.py` sözleşmesi korunur. |
+| `dedupmatch.py` değişikliği | Gerek yok: hata başlık tarafında. |
+| `\bsıfır\b` / `\btakip\b` blanket yasağı | `Sıfır Yanık Garantisi`, `Hareket Tespit ve Takibi` gibi meşru adları eler. |
+
+---
+
+## 8. Doğrulama
+
+* **Tam süit:** 1389 test, **0 hata** (golden dahil).
+* **Korpus A/B** (`/tmp/ab`, 563 kayıt, `ca7234e` tabanı):
+  * başlık farkı **4**, fiyat farkı **0**, gövde farkı **5**;
+  * 3 başlık farkı iyileşme (`Akakçe Takip Bildirimi` → gerçek ürün adı);
+  * 1 başlık farkı koşul satırının elenmesi (`kodunu kullanın` → boş);
+  * 5 gövde farkının tamamı **mükerrer ad satırının silinmesi** (istenen davranış).
+* **Golden:** `expected.json` yeniden üretildi (onay kodu sonrası); değişen
+  kayıtlar yukarıdaki 4 başlık + 5 gövde farkıyla birebir örtüşür.
+* **7 vaka:** başlık 7/7 doğru, fiyat 7/7 doğru, kaynak satır 7/7 doğru
+  (`srcs` hep `[4]` — Jacobs `[4]`, Koorui `[4]`).

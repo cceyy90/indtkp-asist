@@ -1128,7 +1128,12 @@ DEAL_WORDS = frozenset(
     "dan ye ya için icin sepette sepet link tıkla tikla incele git gör gor "
     "ilk adet geçerli gecerli kadar fiyatına fiyatina fiyatıyla fiyatiyla indi düşürdü dusurdu "
     "uyarı uyari dikkat önemli onemli duyuru haber güncel guncel yenilendi 3p alımda alimda tanıtım tanitim alalım alalim "
-    "işbirliği isbirligi reklam medyanın medyanin".split()
+    "işbirliği isbirligi reklam medyanın medyanin "
+    # Yalnız eylem/CTA sözcüklerinden oluşan satır ürün adı değildir:
+    # "🛒 FIRSATI YAKALA", "YAKALA", "HEMEN AL". (Kaynak şablonu üst satıra
+    # adı yazmayıp yalnız CTA bıraktığında üst başlık "YAKALA" oluyordu.)
+    "yakala yakalayın yakalayin hemen koş kos tıkla tikla tıklayın tiklayin "
+    "kaçırma kacirma alalım alalim".split()
 )
 STORES = frozenset(
     "amazon hepsiburada trendyol n11 mediamarkt teknosa vatan çiçeksepeti ciceksepeti a101 bim şok "
@@ -1321,7 +1326,11 @@ _GENERIC_TITLE_RE = re.compile(
     # açılış taraması eski bildirimleri okurken bu satırdan tekrar anahtarı kurmamalı.
     r"ürün\s+linki(?:\s+\d+)?\s*$|"
     r"(?:bu\s+)?(?:fiyat\s+)?uzun\s+sürmez|stoklar\s+tükenmeden|aşağıdaki\s+butona|"
-    r"[a-z0-9][a-z0-9_-]*\s+(?:koduyla|kodla|kodu\s+ile|kuponuyla|kuponla|kodunu\s+uygula\w*)"
+    # Kupon/kod başlığı ürün adı değildir: "indirimi USPA500 koduyla",
+    # "Sepet indirimi ➕ USPA500 koduyla". Kalıp satırın BAŞINDAN başlar;
+    # "Polar Hırka … koduyla" gibi ürün cümleleri buraya girmez.
+    r"(?:sepette?\s+)?(?:indirim\w*(?:\s*[\u2795+])?\s+)?(?:[\u2795+]\s*)?[a-z0-9][a-z0-9_-]*\s+"
+    r"(?:koduyla|kodla|kodu\s+ile|kuponuyla|kuponla|kodunu\s+uygula\w*)"
     r"(?:\s+(?:fiyat\w*\s*)?(?:\d[\d.,]*\s*(?:tl|₺|try)|₺\s*\d[\d.,]*))?\s*$|.*kodunu\s+uygula\w*\s*$)",
     re.IGNORECASE,
 )
@@ -1332,20 +1341,64 @@ _CONDITION_WORDS = frozenset(
 
 
 # Varyant/renk seçimi NOTU ürün adı değildir: "✅ Siyah Renk seçeneği var",
-# "Renk seçenekleri mevcut", "Diğer renkler için …". Kaynaklar bu satırı ürün
-# adının altına ayrıca yazıyor; ✅ bonusu (+4) yüzünden gerçek adı geçip üst
-# başlık "Siyah Renk seçeneği var" oluyordu (kullanıcı bildirimi, Rampage).
+# "Renk seçenekleri mevcut". Kaynaklar bu satırı ürün adının altına ayrıca
+# yazıyor; ✅ bonusu (+4) yüzünden gerçek adı geçip üst başlık "Siyah Renk
+# seçeneği var" oluyordu (kullanıcı bildirimi, Rampage).
+#
+# KURAL DAR: not, satırın TAMAMI olmalı. Eski kalıp sözcük grubunu satırın
+# HERHANGİ bir yerinde arıyordu; gerçek ürün adının SONUNDAKİ parantez eki
+# ("… Polar Hırka(Renkler Mevcut)") satırı "varyant notu" yapıp ürün adını
+# `is_generic_title` ile öldürüyordu — U.S. Polo hırkası üst başlık yerine
+# "₺519 — indirimi USPA500 koduyla" seçiliyordu (kullanıcı bildirimi).
+# Not her zaman tek başına, kısa bir satırdır (≤6 söz); çentik/emoji serbest.
 _VARIANT_NOTE_RE = re.compile(
-    r"\b(?:renk|reng|beden|boyut|model|varyant|seçenek|secenek|option)s?\w*\s+"
-    r"(?:seçene\w*|secene\w*|mevcut|var|seçin|secin|için|icin)",
+    r"^(?:[^\w]*(?:renk|reng|beden|boyut|varyant|seçenek|secenek|option)\w*"
+    r"(?:\s+[^\W\d_]\w*){0,3}\s+(?:seçene\w*|secene\w*|mevcut|seçin|secin)"
+    r"|(?:[^\w]*\w+){0,2}\s+(?:seçeneğ\w*|seceneg\w*)\s+var"
+    r"|(?:[^\w]*\w+\s+)?var\s*$"
+    r"|.*\b(?:renk|reng)\w*\s+seçenek\w*"
+    r"|(?:diğer|diger)\s+(?:renk|reng|beden|boyut)\w*(?:\s+\w+){0,3}\s+(?:için|icin)\s+bak\w*)"
+    r"(?:.*(?:için|icin|bak\w*))?$",
     re.IGNORECASE,
 )
 
 
 def _is_variant_note(text: str) -> bool:
-    """Satır yalnız varyant/renk/beden SEÇİMİ notu mu (ürün kimliği değil)?"""
-    plain = norm(_remove_noise(text))
-    return bool(_VARIANT_NOTE_RE.search(plain))
+    """Satır TÜMÜYLE varyant/renk/beden bildirimi mi (ürün kimliği değil)?
+
+    Yalnızca kısa ve tamamen bildirim cümlesi olan satırlar sayılır; ürün adına
+    eklenmiş "(Renkler Mevcut)" gibi bir sonek satırı bu kurala girmez.
+    """
+    plain = norm(_remove_noise(text)).strip(" ()[]{}.,:;!-")
+    if not plain or len(plain.split()) > 6:
+        return False
+    return bool(_VARIANT_NOTE_RE.match(plain))
+
+
+# Kupon/kod BAŞLIĞI ürün adı değildir: "indirimi USPA500 koduyla",
+# "🛍️ Sepet indirimi ➕ TADIM100 koduyla", "Yeni indirim kodu KASIM150 geldi".
+# Eski kalıp yalnız kod sözcüğünün satır SONUNDA olduğu hâlleri yakalıyordu;
+# "Sepet indirimi ➕ USPA500 koduyla" satırı kupon kodunu taşıdığı için +2
+# model bonusu alıp gerçek ürün adını (3.0) geçiyor (3.5) ve üst başlık
+# "₺519 — Sepet indirimi ➕ USPA500 koduyla" oluyordu (kullanıcı bildirimi).
+# Ölçüt: satırda kod/kupon bağlamı VAR ve indirim sözcüğü ürün sözünden önce
+# geliyor. "Kulaklık TADIM100 koduyla alınır" gibi ürün cümleleri korunur
+# (indirim sözcüğü yok / ürün sözü başta).
+# Lead yalnız İNDİRİM/KUPON/KAMPANYA sözüyle başlar. ``kod…`` tek başına
+# yetmez: "KOD200 koduyla 3 adet alımda 250 TL" bir KOŞUL satırıdır ve tekrar
+# anahtarı olarak işe yarar ("KOD200 koduyla 3"); onu elemek birleştirmeyi
+# bozuyordu. "indirimi USPA500 koduyla" ise başlık olmamalı.
+_COUPON_TITLE_LEAD_RE = re.compile(
+    r"^(?:sepet\w*\s+)?(?:indirim\w*|kupon\w*|kampanya\w*)"
+    r"(?:\s*[\u2795+]\s*(?:indirim\w*|kupon\w*|kampanya\w*))*\s*",
+    re.IGNORECASE,
+)
+
+
+def _is_coupon_code_line(plain: str) -> bool:
+    """Satır kupon/kod BAŞLIĞI mı (indirim sözüyle başlar + kod taşır)?"""
+    return bool(_COUPON_CODE_CONTEXT_RE.search(plain)
+                and _COUPON_TITLE_LEAD_RE.match(plain))
 
 
 def is_generic_title(text: str) -> bool:
@@ -1359,6 +1412,12 @@ def is_generic_title(text: str) -> bool:
     if not plain or plain in STORES or _GENERIC_TITLE_RE.search(plain):
         return True
     if _is_variant_note(plain):
+        return True
+    if _ALERT_TITLE_RE.search(plain):
+        # "Akakçe Takip Bildirimi": ürün adı değil (başlık olmasın) ama alıntıda
+        # tek içerik olabilir; ``_line_is_strict_product`` bunu ayrıca eler.
+        return True
+    if _is_coupon_code_line(plain):
         return True
     if _STORE_LOCATIVE_PREFIX_RE.match(plain) and re.search(r"\b\d+\s+alana\s+\d+\b", plain):
         # Mağaza + BOGO + kupon kodu satırı ürün kimliği değildir. Arama
@@ -1388,7 +1447,17 @@ def is_generic_title(text: str) -> bool:
     if "bildirimlerinizi aç" in plain or "bildirimlerinizi ac" in plain:
         return True
     words = re.findall(r"[^\W\d_]+", PRICE_RE.sub(" ", plain))
-    return not words or all(w in _CONDITION_WORDS or w in DEAL_WORDS or w in STORES for w in words)
+    if not words or all(w in _CONDITION_WORDS or w in DEAL_WORDS or w in STORES for w in words):
+        return True
+    # TEK sözcüklü, çok kısa (≤2 harf) satırlar ürün adı değildir: kaynak
+    # şablonunun bozuk artığı (``ia ❓``, ``/ia``) üst başlığa taşınıyordu.
+    # Kısa MARKA/kısaltma adları ("LG TV", "TV", "PC") KORUNUR: ham satırda
+    # BÜYÜK harfle yazılmışsa tekrar anahtarı olarak değerlidir; ``norm``
+    # zaten küçük harfe indirdiği için ham metne bakmak gerekir.
+    if len(words) != 1 or len(words[0]) > 2:
+        return False
+    raw_word = _remove_noise(text).strip(" ()[]{}.,:;!-").split(maxsplit=1)
+    return not (raw_word and raw_word[0].isupper())
 
 
 def _is_noise(text: str) -> bool:
@@ -1607,6 +1676,21 @@ def _title_pick_best(
         title = next((entry[2] for entry in sorted(entries, key=lambda item: item[1])), "")
         index = next((entry[1] for entry in sorted(entries, key=lambda item: item[1])), index)
     return index, title
+
+
+def _title_drop_signature_entries(
+    entries: list[tuple[float, int, str, str]],
+) -> list[tuple[float, int, str, str]]:
+    """Kanal imzası satırlarını başlık adaylarından çıkar (hepsi imzaysa dokunma).
+
+    Kaynak şablonu ürün adını uzun ve "ağır" yazdığında (uzunluk cezası, ``|``
+    ile bölünen parçalar, 16 sözden fazla) imza satırı en yüksek puanı alıp üst
+    başlık ``₺6.171 — YAKALA`` oluyordu. İmza satırı ürün adı DEĞİLDİR; hiç
+    ürün adayı kalmazsa (ileti gerçekten yalnız imza taşıyor) eski davranış
+    korunur ve liste aynen döner.
+    """
+    kept = [item for item in entries if not _is_channel_signature_title(item[3])]
+    return kept or entries
 
 
 def _title_try_short_extension(title: str, index: int, lines: list[str]) -> str:
@@ -1843,7 +1927,7 @@ def extract_title(text: str, hints: Sequence[str] = (), limit: int = 160) -> str
     entries = _title_collect_entries(lines, hint_tokens)
     if not entries:
         return ""
-    picked = _title_pick_best(entries, target=limit)
+    picked = _title_pick_best(_title_drop_signature_entries(entries), target=limit)
     assert picked is not None
     index, title = picked
     title = _title_extend_with_neighbors(title, index, lines)
@@ -2063,10 +2147,17 @@ def _line_is_strict_product(raw: str, title: str, *, tolerant: bool = False) -> 
     # Kanal tanıtımı / açıklama / çıplak alan adı satırları da ürün adı değil:
     # "Açıklama satırı", "📣 Diğer kanallarımız için TAZEFIRSAT.com". Bunlar
     # başlık seçicisine girebilir; alıntı temizliği için fazla risklidir.
+    # ``takip`` ÇIPLAK aranmaz: ürün cümlelerinde sık geçiyor ("Lens Takip",
+    # "Stok Takip Cihazı", "Takip Kuponu"). Kanal anlamı yalnız kanal/takip
+    # kalıbında (`bizi takip edin`, `kanalı takip et`) geçerlidir; kelimeler
+    # arasında boşluk sınırı vardır, "Lens Takip" yakalanmaz.
     if re.search(
         r"\b(?:açıklama|aciklama|satır|satir|kanalımız|kanallarımız|kanalim|kanallar|"
-        r"katılın|katilin|takip|tanıtım|tanitim)\b", plain,
+        r"katılın|katilin|tanıtım|tanitim)\b", plain,
     ) or re.search(r"\b[\w-]+\.(?:com|net|org|biz|co|tr|io)\b", plain):
+        return False
+    if re.search(r"\b(?:bizi|bizi\s+)?takip\s+(?:edin|et|edebilirsiniz|etmeyi)\b|"
+                 r"\btakip\s+(?:için|icin)\b|\bkanal\w*\s+takip\b", plain):
         return False
     # Kanalın sabit şablon satırları ("🗓️ 365 Günün En Düşük Fiyatı",
     # "🏪 Onaylı satıcı Amazon ✅", "📢 @kanal #tanıtım", "ℹ️ … sağlandı
@@ -2077,9 +2168,17 @@ def _line_is_strict_product(raw: str, title: str, *, tolerant: bool = False) -> 
         return False
     # Koşul/placeholder satırları da ürün adı sayılmaz: "Prime üyelerine özel",
     # "İkinci El", "Ürün X", "Ürün Adı Pro", "Kalem Set 2. ürün", test notları.
+    # ``sıfır`` tek başına placeholder İŞARETİ DEĞİLDİR: gerçek ürün cümlelerinde
+    # sık geçiyor ("Sıfır Yanık Garantisi", "Sıfır Km", "Sıfırlanabilir").
+    # Eski kalıp satırın TAMAMINI reddediyordu; Philips PerfectCare ütüsünün
+    # "… Sıfır Yanık Garantisi …" satırı bu yüzden hiç ad kaynağı olamıyordu
+    # (kullanıcı bildirimi: "📦" satırı alıntıda kaldı). Placeholder anlamı
+    # YALNIZ kısa/salt satırlarda geçerlidir ("Sıfır", "Ürün X").
     if re.search(
-        r"\b(?:ürün|ikinci\s+el|sıfır|negatif|boş|bozuk|girdiler|politika|korunur)\b", plain,
+        r"\b(?:ürün|ikinci\s+el|negatif|boş|bozuk|girdiler|politika|korunur)\b", plain,
     ) or re.search(r"\bprime\s+üyelerine\s+özel\b", plain):
+        return False
+    if re.search(r"\bsıfır\b", plain) and len(plain.split()) <= 4:
         return False
     # Etiket/değer biçimindeki zaman satırı ürün adı değildir:
     # "⏰ Amazon'a göre fırsat bitişi: 27.11.2026 23:55". Satırın KENDİ başlığı
@@ -2132,12 +2231,35 @@ def _words_start_with(words: Sequence[str], prefix: Sequence[str]) -> bool:
 
 
 def _strip_quote_prefix(raw: str) -> str:
-    """Satırın başındaki emoji/etiket: ``⚡ Tapo C200 …`` → ``Tapo C200 …``.
+    """Satırın başındaki emoji/etiket ve FİYAT: ``⚡ Tapo C200 …`` → ``Tapo C200 …``.
 
     Kaynak şablonları ürün satırını ``⚡``/``📦``/``🛍️`` ile işaretler. Alıntıda
     bu emoji ürün adının parçası değildir; satır silinince bilgi kaybı olmaz.
+
+    Bazı şablonlar adı fiyatla aynı satıra yazıyor (``⚡ 2.997 TL - Koorui
+    E1512A …``): adın KENDİSİNİ çıkarmak için fiyat öneki de atılır. Çağıran
+    bu sonucu yalnızca "satırın adı bu mu" kararında kullanır; satırın fiyat
+    taşıdığı bilgisi ayrıca (``PRICE_RE``) korunur.
     """
     return _LEAD_TRIM_RE.sub("", _SYMBOL_RE.sub(" ", raw)).strip()
+
+
+def _strip_price_prefix(raw: str) -> str:
+    """Satırın başındaki fiyat: ``⚡ 2.997 TL - Koorui …`` → ``Koorui …``.
+
+    Bazı şablonlar adı fiyatla AYNI satıra yazıyor. Bu yardımcı yalnız "satırın
+    adı bu mu" kararlarında kullanılır; satır fiyat taşıdığı için alıntıdan yine
+    silinmez (``quotes.py`` fiyat satırını koşulsuz korur). Fiyat dışında metin
+    kalmıyorsa satır olduğu gibi döner.
+    """
+    text = (_strip_quote_prefix(raw) or "").strip()
+    if not text:
+        return text
+    match = PRICE_RE.match(text)
+    if not match:
+        return text
+    tail = text[match.end():].lstrip(" -–—:|•·,")
+    return tail if _TOKEN_RE.search(tail) else text
 
 
 def _strip_trailing_ellipsis(text: str) -> str:
@@ -2164,6 +2286,23 @@ def _quote_title_fragment(raw: str, line_title: str, product_title: str) -> bool
     return "…" in raw or "..." in raw
 
 
+def _segments_are_product_text(segments: Sequence[str], line_title: str) -> bool:
+    """Bölünmüş satırın her parçası temiz ürün metni mi (ilk parça ad)?
+
+    Fiyat, URL, bahis/CTA, kanal imzası ya da metadata taşıyan parça varsa
+    satırın TAMAMI silinemez (bilgi kaybı olur): çağıran ``False`` alır.
+    """
+    first = _quote_line_tokens(segments[0])
+    expected = _quote_line_tokens(line_title) or _quote_line_tokens(_strip_quote_prefix(segments[0]))
+    if not first or first != expected:
+        return False
+    for part in segments:
+        if PRICE_RE.search(part) or _URL_RE.search(part) or _cta_or_meta(part) \
+                or _QUOTE_META_LINE_RE.search(norm(part)):
+            return False
+    return True
+
+
 def _line_is_quote_title(raw: str, line_title: str, product_title: str) -> bool:
     """Alıntıdan silinebilir ürün adı satırı mı? (tam eşleşme ya da kırpılmış önek)
 
@@ -2181,10 +2320,34 @@ def _line_is_quote_title(raw: str, line_title: str, product_title: str) -> bool:
     """
     if _line_is_strict_product(raw, line_title):
         return True
+    # ``|``/``•`` ile bölünmüş satır: kaynak şablonu adı ve özellik listesini
+    # ayırıyor ve ``line_title`` yalnız İLK parça oluyor ("ASUS PRO H810T-CSM
+    # Intel LGA1851 ITX Anakart | Intel H810 LGA1851 DDR5 … Lisansı!"). Katı
+    # kural tüm satırın sözlerini adla birebir karşılaştırdığı için reddediyor.
+    # Satırın TÜM parçaları temiz ürün metniyse (fiyat/URL/CTA/kanal imzası
+    # yok) ve ilk parça adın kendisiyse satır ad kaynağıdır.
+    segments = _segments(raw)
+    if len(segments) > 1 and _segments_are_product_text(segments, line_title):
+        return True
     if not product_title or is_generic_title(raw) or _is_noise(line_title):
         return False
+    # Satır, üst satıra YAZILAN addan UZUNSA ve tam adı taşıyorsa kaynaktır:
+    # üst satır tavanda kesilmiştir (``… Kapsül Kahve 18`` vs ``… 18 Adet``).
+    # Kırpılmış ``line_title`` katı kuralı geçemediği için bu kontrol gerekir.
+    # Üst satırla AYNI satır buraya girmez (``🔥 başlık`` gibi CTA/kısa
+    # satırlar kaynak sanılmasın): satır adı gerçekten UZATMALI.
+    if (len(_quote_line_tokens(raw)) > len(_quote_line_tokens(line_title))
+            and _line_tokens_match_title(raw, product_title, prefix_only=False)
+            and _line_is_strict_product(raw, raw)):
+        return True
     stripped = _strip_quote_prefix(raw)
     if _line_is_strict_product(stripped, line_title):
+        return True
+    # Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``): fiyat atılınca satır
+    # üst satırdaki adın kendisidir. Satır yine de fiyat taşıdığı için
+    # alıntıdan silinmez (bkz. ``quotes.py``); bu yalnız "kaynak bu mu" bilgisi.
+    price_stripped = _strip_price_prefix(raw)
+    if price_stripped != stripped and _line_is_strict_product(price_stripped, line_title):
         return True
     if not _line_is_strict_product(stripped, _strip_trailing_ellipsis(line_title)):
         return False
@@ -2250,6 +2413,12 @@ def title_source_line(
     wanted = _strip_trailing_ellipsis(title)
     if wanted:
         targets = _title_quote_targets(entries, wanted, source_name)
+        # FİYAT taşımayan adaylar arasında TEK satır varsa o kesindir: fiyat
+        # satırı (``₺899 — …``) alıntıdan zaten silinmez (``quotes.py`` fiyat
+        # satırını korur), belirsiziği o yaratmamalı.
+        free = [item for item in targets if not PRICE_RE.search(item[3])]
+        if len(free) == 1:
+            targets = free
         if len(targets) != 1:
             return None
         target = targets[0]
@@ -2263,7 +2432,11 @@ def title_source_line(
         if not _words_start_with(_quote_line_tokens(raw), _quote_line_tokens(wanted)):
             return None
         if len(_segments(raw)) != 1:
-            return None
+            # ``|`` ile bölünmüş satırda ilk parça adın tamamıysa (``ASUS PRO … |
+            # Intel H810 … Lisansı!``) satır kaynaktır.
+            segments = _segments(raw)
+            if not (len(segments) > 1 and _line_tokens_match_title(segments[0], wanted, prefix_only=True)):
+                return None
         return index, raw, line_title
 
     strict = [item for item in entries if item[0] >= 1.0 and _line_is_strict_product(item[3], item[2])]
@@ -2292,7 +2465,19 @@ def _line_word_identical(raw: str, product_title: str) -> bool:
     """
     raw_words = _quote_line_tokens(raw)
     title_words = [norm(word) for word in _TOKEN_RE.findall(product_title or "")]
-    return bool(raw_words) and raw_words == title_words
+    if not raw_words or not title_words:
+        return False
+    if raw_words == title_words:
+        return True
+    # ``|``/``•`` ile bölünmüş satırda İLK parça adın tamamı olabilir
+    # ("ASUS PRO H810T-CSM … Anakart | Intel H810 LGA1851 … Lisansı!"). Üst
+    # satırdaki ad ilk parçayla birebir aynıysa satır adın kaynağıdır; kalan
+    # parçalar özellik listesidir ve alıntıda tekrar etmemeli.
+    segments = _segments(raw)
+    if len(segments) > 1:
+        first_words = _quote_line_tokens(segments[0])
+        return bool(first_words) and first_words == title_words
+    return False
 
 
 def _line_word_matches_title(raw: str, product_title: str, *, prefix_only: bool = True) -> bool:
@@ -2332,9 +2517,39 @@ def _title_quote_targets(
     # yalnız kanal sözlerinden oluşan satır, ad metniyle kelime öneki paylaştığı
     # için katı süzgeçten geçebiliyor. Bu satır silinse kanal imzası kaybolur ve
     # asıl ad satırı alıntıda kalır.
-    targets = [item for item in entries
-               if item[0] >= 1.0 and _line_is_quote_source(item[3], item[2], wanted)
-               and not _is_channel_signature(item[3])]
+    def raw_of(item: tuple[float, int, str, str]) -> str:
+        return item[3]
+
+    def _is_quote_exact(item: tuple[float, int, str, str], wanted_title: str) -> bool:
+        return _line_word_identical(item[3], wanted_title)
+
+    def _is_price_prefixed_source(item: tuple[float, int, str, str]) -> bool:
+        """Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``) kaynak mı?
+
+        Ad satırında fiyat da var; satır alıntıdan SİLİNMEZ (fiyat kuralı) ama
+        üst satırdaki adın kaynağı olduğu kesinleşmeli ki ``title_source_lines``
+        doğru satırı bildirsin. Baştaki fiyat atılınca satır adın kendisidir.
+        """
+        stripped = _strip_price_prefix(item[3])
+        if stripped == _strip_quote_prefix(item[3]):
+            return False
+        return (_line_is_strict_product(stripped, _strip_price_prefix(item[2]))
+                and not _is_channel_signature(item[3]))
+
+    def _is_source(item: tuple[float, int, str, str]) -> bool:
+        """Satır üst satırdaki adın kaynağı mı? (puan kapısı YOK)
+
+        Puan eşiği (≥1.0) üst başlık SEÇİMİ için anlamlıdır; "bu satır üst
+        satırdaki adın kaynağı mı" sorusu için değil. Çok uzun bir ürün adı
+        uzunluk cezası yüzünden eksi puan alabiliyor (Thrustmaster: ``-2.5``)
+        ve satır hiç hedef sayılmıyordu. Kural yine katı: satır, üst satıra
+        YAZILAN adın kendisini taşımalı.
+        """
+        return ((_line_is_quote_source(item[3], item[2], wanted)
+                 and not _is_channel_signature(item[3]))
+                or _is_price_prefixed_source(item))
+
+    targets = [item for item in entries if _is_source(item)]
     if not targets:
         # Katı süzgeç, ad satırı ``%``/model kodu gibi bir söz taşıdığında
         # hiçbir satırı hedef göstermez (``Streci %100 Polietilen``). O zaman
@@ -2343,6 +2558,13 @@ def _title_quote_targets(
         targets = [item for item in entries
                    if item[0] >= 1.0 and _line_word_matches_title(item[3], wanted, prefix_only=False)
                    and not _is_channel_signature(item[3])]
+    # Kanal İMZASI hiçbir kademede hedef değildir. ``source_name`` verilmediğinde
+    # (canlı akışta kaynak adı çoğu zaman yok) ``Amazon Platinum - Amazon
+    # İndirimleri - Depo Fırsatları`` gibi satırlar ad sözlerini paylaştığı için
+    # hedef listesine girebiliyor ve GERÇEK ad satırıyla birlikte belirsizlik
+    # doğuruyordu (Philips PerfectCare: 📦 satırı silinmiyordu).
+    targets = [item for item in targets
+               if not _is_channel_signature(raw_of(item)) or _is_quote_exact(item, wanted)]
     # Kanalın kendisi de üst satırdaki adı taşıyabilir (kaynak adı satırı);
     # ``source_name`` verildiğinde o satır hedef DEĞİLDİR.
     source = norm(source_name).strip(" .,:;!-") if source_name else ""
@@ -2352,9 +2574,21 @@ def _title_quote_targets(
     return targets
 
 
+# Kaynak/izleme BAŞLIĞI: "Akakçe Takip Bildirimi", "Fiyat Alarmı", "Stok
+# Bildirimi". Ürün adı değildir ama alıntıdaki TEK içerik satırıysa silinmesi
+# bilgi kaybıdır (kullanıcı: "alıntıda mesaj kalmazsa komple kaldır" kuralı
+# zaten boşalan alıntıyı atar; burada satır başka bir şeyle birlikte duruyor).
+_ALERT_TITLE_RE = re.compile(
+    r"\b(?:takip|fiyat|stok|alarm|bildirim)\w*\s+(?:bildirim|alarm|uyarı|takip)\w*\b",
+    re.IGNORECASE,
+)
+
+
 _CHANNEL_SIGNATURE_WORDS = frozenset(
-    "sadece paylaşım paylasim tek grup sıcak sicak firsatlar fırsatlar firsatz "
-    "indirimalarmi indirim fırsat firsat kanal kanalı kanali".split()
+    "sadece paylaşım paylasim onemli önemli tek grup sıcak sicak firsatlar fırsatlar "
+    "fırsatları firsatlari firsatz "
+    "indirimalarmi indirim fırsat firsat kanal kanalı kanali kampanya depo platinum "
+    "amazon indirimleri amp tr".split()
 )
 
 
@@ -2362,14 +2596,40 @@ def _is_channel_signature(raw: str) -> bool:
     """Satır yalnız kanal/parola sözlerinden mi oluşuyor?
 
     ``Fırsatlar (Sadece Paylaşım)``, ``indirimalarmi Sıcak Fırsatlar``,
-    ``tek grup``: bunlar ürün adı değil, kaynağın imzasıdır. Rakip/paylaşım
-    karşılaştırmalarında "başka bir ürün" sayılmamalı. Ürün sözüyle karışan
-    satır (``Sıcak Fırsat Kettle``) buraya GİRMEZ: tüm sözler imza
-    sözlerinden oluşmalı.
+    ``Amazon Platinum - Amazon İndirimleri - Depo Fırsatları``, ``İNDİRİM &
+    FIRSAT TR 🛍| Kampanya & Sıcak Fırsatlar``: bunlar ürün adı değil,
+    kaynağın imzasıdır. Ürün sözüyle karışan satır (``Sıcak Fırsat Kettle``)
+    buraya GİRMEZ: tüm sözler imza sözlerinden oluşmalı.
+
+    Neden önemli: bu satırlar üst başlık adayı seçildiğinde (kaynak şablonu
+    ürün adını uzun/ağır yazdığında imza daha yüksek puan alabiliyor) üst
+    satır ``₺6.171 — YAKALA`` gibi anlamsız kalıyor ve TEKRAAR BİRLEŞTİRME
+    bütün farklı ürünleri tek bildirimde topluyordu.
     """
     words = [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", raw or ""))]
     words = [word for word in words if word]
-    return bool(words) and len(words) <= 6 and all(word in _CHANNEL_SIGNATURE_WORDS for word in words)
+    return bool(words) and len(words) <= 8 and all(word in _CHANNEL_SIGNATURE_WORDS for word in words)
+
+
+def _is_channel_signature_title(raw: str) -> bool:
+    """Üst başlık için imza sayılan satır: kanal imzası ya da kanal ana hatı.
+
+    ``_is_channel_signature`` tek başına yetmez: şablon imzayı `` | ``
+    ayırıcıyla birleştirebiliyor (``İNDİRİM &amp; FIRSAT TR 🛍| Kampanya &
+    Sıcak Fırsatlar`` → ilk parça ``İNDİRİM &amp; FIRSAT TR 🛍``) ve bu parça
+    imza sözleri dışında söz taşımaz. Başlık SEÇİMİNDE daha geniş olan bu
+    kural kullanılır; satır silme kararı yine ``_is_channel_signature``.
+    """
+    if _is_channel_signature(raw):
+        return True
+    for part in _segments(raw):
+        if _is_channel_signature(part):
+            continue
+        words = [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", part))]
+        words = [word for word in words if word]
+        if not words or not all(word in _CHANNEL_SIGNATURE_WORDS for word in words):
+            return False   # en az bir parça "bilinmeyen" → imza değil
+    return True
 
 
 def _title_looks_unstable(title: str, wanted: str, limit: int = 160) -> bool:
@@ -2475,6 +2735,7 @@ def title_source_lines(
 def _title_pick_sources(
     targets: Sequence[tuple[float, int, str, str]], wanted: str, lines: list[str],
     entries: Sequence[tuple[float, int, str, str]], source_name: str, *, exact_only: bool,
+    self_limit: int = 160,
 ) -> list[tuple[int, str, str]]:
     """``targets`` içinden üst satırdaki adın kaynaklarını seç (tek kademe).
 
@@ -2484,12 +2745,43 @@ def _title_pick_sources(
     silinmez (belirsizlik korunur).
     """
     if exact_only:
-        chosen = [item for item in targets if _line_word_identical(item[3], wanted)]
+        # FİYAT satırı (``₺899 — Tapo …``) adın kopyası gibi görünse de alıntıdan
+        # zaten silinmez; onu "kopya" saymak gerçek kopyayla (``⚡ Tapo …``)
+        # belirsizlik yaratıp HİÇBİR satırın silinmemesine yol açıyordu.
+        # Fiyat taşıyan adaylar yalnız "kaynak" bilgisi için tutulur.
+        chosen: list[tuple[float, int, str, str]] = []
+        free = [item for item in targets if not PRICE_RE.search(item[3])]
+        # Fiyat satırı alıntıdan zaten silinmez (``quotes.py``). Yalnız "kaynak
+        # bu mu" bilgisi için kullanılır; bu yüzden fiyatlı adayları da aynı
+        # yarışa sokarız — ama ÖNCE fiyatsız (silinebilir) adaylara bakarız.
+        for pool in (free, list(targets)):
+            if not pool:
+                continue
+            identical = [item for item in pool if _line_word_identical(item[3], wanted)]
+            if identical:
+                chosen = identical
+                break
+            tolerant = [item for item in pool
+                        if _line_tokens_match_title(item[3], wanted, prefix_only=True)
+                        # Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``):
+                        # fiyat atılınca satırın kendisi üst satırdaki addır.
+                        or _line_tokens_match_title(_strip_price_prefix(item[3]), wanted,
+                                                    prefix_only=True)]
+            if len(tolerant) > 1:
+                # Birden çok satır fiyat önekini atınca adın kendisi oluyorsa
+                # (``₺2.997 — Koorui …`` üst satırı + ``⚡ 2.997 TL - Koorui …``)
+                # mükerrer olan, üst satır OLMAYAN satırdır: üst satır zaten
+                # görünürde ve alıntıdan silinmez. Onu seç.
+                index_zero = [item for item in tolerant if item[1] != 0]
+                if len(index_zero) == 1:
+                    tolerant = index_zero
+            if len(tolerant) == 1:
+                # Tek toleranslı aday: satır üst satırdaki adın kırpılmış hâlini
+                # ya da kuyruk eklenmiş tam hâlini taşır. Rakip ürün kontrolü
+                # aşağıda aynen çalışır.
+                chosen = tolerant
+                break
         if not chosen:
-            if len(targets) != 1:
-                return []
-            chosen = list(targets)
-        if len(targets) > 1 and len(chosen) != len(targets):
             return []
     else:
         # Kırpılmış ad (``… (1 x 40``) hiçbir satırla birebir aynı değildir;
@@ -2505,11 +2797,24 @@ def _title_pick_sources(
     picked: list[tuple[int, str, str]] = []
     for item in chosen:
         index, line_title, raw = item[1], item[2], item[3]
-        if _title_extend_with_neighbors(line_title, index, lines) != line_title:
+        # ``_title_extend_with_neighbors`` farklı bir DÖNÜŞ değeri verdiyse satır
+        # komşusuyla birleşiyor demektir. Üst satırdaki ad KIRPILMIŞSA (``…Vlog'lar…``)
+        # bu beklenen bir durumdur: satır kırpma artığını taşır ve üst satır zaten
+        # sözlerin tamamını yazıyor. Kırpılmamış adlarda eski güvence aynen kalır.
+        if not _title_looks_unstable("", wanted, self_limit) \
+                and _title_extend_with_neighbors(line_title, index, lines) != line_title:
             continue
-        if not _line_tokens_match_title(raw, wanted, prefix_only=True):
+        if not (_line_tokens_match_title(raw, wanted, prefix_only=True)
+                # Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``).
+                or _line_tokens_match_title(_strip_price_prefix(raw), wanted, prefix_only=True)):
             continue
-        if len(_segments(raw)) != 1:
+        # ``|``/``•`` ile bölünmüş satır: kaynak şablonu adı ve özellik listesini
+        # ayırıyor (``ASUS PRO … Anakart | Intel H810 … Control Center Express
+        # Lisansı!``). İLK parça adın tamamıysa satırın tamamı adı mı taşıyor?
+        # Evet — üst satır o adı zaten yazıyor; satır alıntıda tekrar etmemeli.
+        # Parçalardan biri adla BAŞLAMIYORSA satır karışık metindir, dokunma.
+        segments = _segments(raw)
+        if len(segments) > 1 and not _line_tokens_match_title(segments[0], wanted, prefix_only=True):
             continue
         picked.append((index, raw, line_title))
     return picked

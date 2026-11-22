@@ -338,7 +338,12 @@ def quoted_detected_line_spans(
         # (``₺138 — Çiftçi Nohut 1 Kg``) o satır da silinmez: fiyat bilgisi
         # taşıyan tek satır olabilir.
         if price_filter.PRICE_RE.search(line):
-            continue
+            # İstisna (4. parti, Koorui): fiyatlı satır aynı zamanda üst satırdaki
+            # adın MÜKERRERİ ise ve TAŞIDIĞI fiyat üst satırda/diğer satırlarda
+            # zaten yazılıysa satır silinebilir: fiyat kaybı yok, mükerrer ad
+            # gider. Farklı bir fiyat taşıyan satır (indirim/ikinci el) korunur.
+            if reason != "title" or not _price_is_carried(text, match, title_words):
+                continue
         if line in codes and _line_has_link(text, start, end, entities):
             continue   # linkli kod satırı: kodun kendisi tek taşıyıcıdır
         if reason == "cta":
@@ -384,6 +389,48 @@ def quoted_detected_line_spans(
             start -= 1
         cleaned_spans.append((start, end))
     return cleaned_spans
+
+
+def _price_is_carried(text: str, match: re.Match[str],
+                      title_words: Sequence[str]) -> bool:
+    """Fiyatlı ad satırının fiyatı BAŞKA bir satırda da yazılı mı?
+
+    Koorui: ``₺2.997 — Koorui …`` + ``⚡ 2.997 TL - Koorui …``. Alıntıdaki ad
+    satırı mükerrerdir; fiyatı üst satırda (3.000'in üstü değil, 2.997) zaten
+    var. Yalnız bu durumda satır silinebilir; ``💰 12.999 TL`` gibi fiyat
+    TAŞIYAN tek satır her zaman korunur.
+    """
+    line = match.group(0)
+    others = [ln for m in re.finditer(r"[^\n]+", text) if m.start() != match.start()
+              for ln in [m.group(0)]]
+    if not others:
+        return False
+    line_numbers = _price_numbers(line)
+    if not line_numbers:
+        return False
+    for other in others:
+        if not _shares_title_words(other, title_words):
+            continue
+        if line_numbers <= _price_numbers(other):
+            return True
+    return False
+
+
+def _price_numbers(line: str) -> set[str]:
+    """Satırdaki tutarların normalize edilmiş hâli (``2.997`` / ``2997``)."""
+    numbers: set[str] = set()
+    for match in price_filter.PRICE_RE.finditer(line or ""):
+        for token in re.findall(r"\d+(?:[.,]\d+)*", match.group(0)):
+            digits = re.sub(r"[.,]", "", token)
+            if digits:
+                numbers.add(digits.lstrip("0") or "0")
+    return numbers
+
+
+def _shares_title_words(line: str, title_words: Sequence[str]) -> bool:
+    if not title_words:
+        return False
+    return bool(set(_title_words(line)) & set(title_words))
 
 
 def _promo_line_removed(text: str, spans: Sequence[tuple[int, int]]) -> bool:
