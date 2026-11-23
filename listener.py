@@ -71,7 +71,29 @@ def _only_channel_signature(text: str) -> bool:
     # Başlık hiç yoksa (salt medya / boş metin) mevcut davranış korunur: böyle
     # iletiler eskisi gibi iletilir. Yalnızca başlık VARSA ve başlık tek başına
     # kanal imzasıysa içerik sayılmaz.
-    return bool(title) and price_filter._is_channel_signature(title)
+    if title and price_filter._is_channel_signature(title):
+        return True
+    # TANITIM CÜMLESİ + KANAL İMZASI (5. parti): "Parfüm fiyatları çok iyi,
+    # kod hızlı tükenir" (teaser) + "İndirim Kılavuzu" (kanal adı). Ne ürün
+    # adı ne fiyat ne link var; başlık seçicisi teaser'ı elediğinde geriye
+    # yalnızca çöp satır kalıyordu. Kural DAR: metnin TÜM satırları ya tanıtım
+    # cümlesi ya kanal imzası olmalı; tek bir ürün satırı varsa iletilir.
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return False
+    # Yalnız emoji/noktalama içeren satır (``🔥``) BİLİNMEZ içeriktir: afiş ya
+    # da medya açıklaması olabilir. Eskiden olduğu gibi iletilir.
+    if any(not price_filter.norm(price_filter._remove_noise(line)).strip(" ()[]{}.,:;!-?❓")
+           for line in lines):
+        return False
+    for line in lines:
+        plain = price_filter.norm(price_filter._remove_noise(line)).strip(" ()[]{}.,:;!-?❓")
+        if not (price_filter._is_channel_signature(line)
+                or price_filter._is_promo_line(plain)
+                or set(plain.split()) <= {"indirim", "kılavuzu", "kilavuzu", "kadın", "kadin",
+                                          "erkek", "moda"}):
+            return False
+    return True
 
 
 async def process_source_event(rt: Runtime, event: Any) -> None:

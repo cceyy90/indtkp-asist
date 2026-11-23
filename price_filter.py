@@ -183,7 +183,11 @@ _STRONG_BEFORE = frozenset(
     "fiyat fiyatı fiyati price sepette yeni güncel guncel şimdi simdi net son nihai".split()
 )
 _THRESHOLD_DATIVE_RE = re.compile(
-    r"^[’']\s?(?:ye|ya|e|a)\s+\d[\d.,]*\s*(?:tl|₺)?\s*(?:kupon|indirim|iade|hediye)", re.IGNORECASE
+    r"^[’']\s?(?:ye|ya|e|a)\s+\d[\d.,]*\s*(?:tl|₺)?\s*(?:kupon|indirim|iade|hediye)"
+    # Oranla ifade edilen eşik indirim: "450 TL'ye Sepette Ek %15 İndirim".
+    # Tutar ürün fiyatı değil, kampanya eşiğidir; eskiden satır "price"
+    # sayılıp gerçek fiyatla çeliştiği için başlıkta ❓ çıkıyordu.
+    r"|^[’']\s?(?:ye|ya)\s+(?:sepette?\s+)?(?:ek\s+)?%\s*\d+\s*(?:\w+\s+)?indirim", re.IGNORECASE
 )                                                           # "300 TL'ye 50 TL kupon" → 300 eşiktir
 _THRESHOLD_LIK_RE = re.compile(r"^[’']\s*(?:lik|lık|luk|lük)\b", re.IGNORECASE)
 _DATIVE_RE = re.compile(r"^[’']\s?(?:ye|ya|e|a)\b", re.IGNORECASE)
@@ -220,6 +224,11 @@ _CAMPAIGN_BEFORE_RE = re.compile(
     r"(?:\s+(?:fiyat\w*))?\s*[:=\-–]?\s*$"
     r"|\b\d+\s*al\s*\d+\s*\.\s*$"
     r"|\b\d+\s*al(?:ana|ınca|ırsan|ırsanız|arak)\s*[,:]?\s*$"
+    # "🎁 2. Ürüne %50 İle: 477.00 TL (2 Adet Alımda)": oran indirimli İKİNCİ
+    # ürünün tutarı. Eskiden oran (%50) ''condition'' sayıldığı için satır
+    # atlanıyor, tutar da gerçek fiyat sanılıp "iki farklı tutar" üretiyordu
+    # (başlıkta ❓). Oranlı ikinci-ürün cümlesi de kampanya tutarı sayılır.
+    r"|\b\d+\s*\.\s*(?:ürüne|urune)\b.*%\s*\d+\s*(?:ile|İle|ile:)\s*[:=]?\s*$"
 )
 # "Kampanya: 1 TL ek ürün": yalnızca kampanya etiketli satırda ve "fiyat" kelimesi
 # olmadığında tutarın sonrasına bakılır ("Kampanya fiyatı: 49,90 TL ek ürün" gerçek fiyattır).
@@ -1321,11 +1330,22 @@ _GENERIC_TITLE_RE = re.compile(
     r"(?:başlangıç|baslangic|bitiş|bitis|tarih)\s*:|"
     r"(?:amazon|n11|trendyol|hepsiburada)\s+indirim kuponu\s*$|"
     r"sohbet\s+(?:grubumuz|kanalımız)(?:\s+(?:için|icin))?\s*$|"
+    # ÜRÜN ADI OLMAYAN TANITIM CÜMLELERİ (5. parti):
+    #   "Uygun fiyatlı oyuncu kulaklığı" — kategori anlatımı, ürün değil;
+    #     gerçek ad alıntıda ("✅Gamepower Fujin …").
+    #   "Parfüm fiyatları çok iyi, kod hızlı tükenir" — teaser cümlesi.
+    #   "Enes ÖZEN GERÇEK İNDİRİMLER" — kanal imzası.
+    #   "Mavi Sepette %30'a Varan İndirim" — kampanya başlığı (kupon kodu satırı).
+    # Hepsi DAR: satırın tamamı bu kalıba uymalı, içinde marka/model geçen
+    # satır ("Uygun fiyatlı Fujin kulaklık") buraya girmez.
     r"mesajı(?:\s+(?:gör|gor|beğen|begen)\w*)?(?:\s+\d+)?\s*$|"
     # Bildirimin kendi "👉 Ürün Linki 👈" satırı ("Mesajı Gör" gibi) ürün adı değildir:
     # açılış taraması eski bildirimleri okurken bu satırdan tekrar anahtarı kurmamalı.
     r"ürün\s+linki(?:\s+\d+)?\s*$|"
     r"(?:bu\s+)?(?:fiyat\s+)?uzun\s+sürmez|stoklar\s+tükenmeden|aşağıdaki\s+butona|"
+    # "Kaçırılmayacak fırsat!" gibi CTA cümlesi ürün adı değildir; başlık
+    # seçicisi bunu kırpıp "Kaçırılmayacak" diye çöp başlık üretiyordu.
+    r"kaçırılmayacak(?:\s+fırsat)?\s*!?\s*$|kacirilmayacak(?:\s+firsat)?\s*!?\s*$|"
     # Kupon/kod başlığı ürün adı değildir: "indirimi USPA500 koduyla",
     # "Sepet indirimi ➕ USPA500 koduyla". Kalıp satırın BAŞINDAN başlar;
     # "Polar Hırka … koduyla" gibi ürün cümleleri buraya girmez.
@@ -1351,6 +1371,27 @@ _CONDITION_WORDS = frozenset(
 # `is_generic_title` ile öldürüyordu — U.S. Polo hırkası üst başlık yerine
 # "₺519 — indirimi USPA500 koduyla" seçiliyordu (kullanıcı bildirimi).
 # Not her zaman tek başına, kısa bir satırdır (≤6 söz); çentik/emoji serbest.
+# ÜRÜN ADI OLMAYAN TANITIM CÜMLELERİ (5. parti). Hepsi SATIRIN TAMAMINI
+# kapsar; içinde marka/model geçen satır ("Uygun fiyatlı Fujin kulaklık")
+# buraya girmez — o yüzden ayrı bir ``fullmatch`` kalıbı.
+#   "Uygun fiyatlı oyuncu kulaklığı" — kategori anlatımı; gerçek ad alıntıda
+#     ("✅Gamepower Fujin …") ve tavanda kesilmiyor, yani kaybedilmiyor.
+#   "Parfüm fiyatları çok iyi, kod hızlı tükenir" — teaser cümlesi.
+#   "Enes ÖZEN GERÇEK İNDİRİMLER" — kanal imzası.
+_PROMO_LINE_RE = re.compile(
+    r"(?:uygun\s+fiyatli?\s+(?:(?:oyuncu|oyun|ev|mutfak|bebek|kişisel|kisisel)\s+)?"
+    r"(?:kulaklığı|kulakligi|ürün|urun|ürünler|urunler|seçenek|secenek|seçim|secim)?"
+    r"|[a-zçğıöşü]+\s+fiyatlar[ıi]\s+(?:çok|pek)\s+iyi[,;\s].*kod.*tüken\w*"
+    r"|[a-zçğıöşüı]+\s+(?:özen|ozen)\s+.*gerçek\s+indirimler)",
+    re.IGNORECASE,
+)
+
+
+def _is_promo_line(plain: str) -> bool:
+    """Satır TAMAMEN tanıtım/teaser cümlesi mi (ürün adı değil)?"""
+    return bool(_PROMO_LINE_RE.fullmatch((plain or "").strip(" ()[]{}.,:;!-")))
+
+
 _VARIANT_NOTE_RE = re.compile(
     r"^(?:[^\w]*(?:renk|reng|beden|boyut|varyant|seçenek|secenek|option)\w*"
     r"(?:\s+[^\W\d_]\w*){0,3}\s+(?:seçene\w*|secene\w*|mevcut|seçin|secin)"
@@ -1417,6 +1458,8 @@ def is_generic_title(text: str) -> bool:
     if not plain or plain in STORES or _GENERIC_TITLE_RE.search(plain):
         return True
     if _is_variant_note(plain):
+        return True
+    if _is_promo_line(plain):
         return True
     if _ALERT_TITLE_RE.search(plain):
         # "Akakçe Takip Bildirimi": ürün adı değil (başlık olmasın) ama alıntıda
@@ -2207,7 +2250,13 @@ def _line_is_strict_product(raw: str, title: str, *, tolerant: bool = False) -> 
         # "%50 indirim" satırı zaten başlıkla eşleşmez.
         return _line_tokens_match_title(raw, title, prefix_only=False)
     if _PERCENT_RE.search(raw):
-        return False
+        # Yüzde TEK BAŞINA reddetme nedeni DEĞİLDİR: kaynak ürün adına oran
+        # ekleyebiliyor (``… Koltuk Altı,%88 Doğal İçerik …``) ve üst satırda
+        # oran yok. Oran sözleri atıldıktan sonra kalan sözler adla BİREBİR
+        # aynıysa satır yine de üst satırdaki adın kendisidir (bilgi kaybı yok:
+        # ad zaten üst satırda yazılı). Farklı söz varsa reddedilir.
+        return _words_without_yuzde(raw) == _words_without_yuzde(title) \
+            and bool(_words_without_yuzde(raw))
     raw_words = _quote_line_tokens(raw)
     title_words = [norm(word) for word in _TOKEN_RE.findall(title)]
     return bool(raw_words) and raw_words == title_words
@@ -2271,6 +2320,20 @@ def _strip_trailing_ellipsis(text: str) -> str:
     return (text or "").rstrip().rstrip("…").rstrip(" ,.;:-–—|").strip()
 
 
+_YUZDE_TOKEN_RE = re.compile(r"%\s*\d+")
+
+
+def _tokens_without_yuzde(text: str) -> list[str]:
+    """``_compare_tokens`` eşdeğeri, oran sözleri atılmış (``%88``)."""
+    return [token for token in _compare_tokens(_YUZDE_TOKEN_RE.sub(" ", text or ""))
+            if "%" not in token]
+
+
+def _words_without_yuzde(text: str) -> list[str]:
+    """Satır sözlerinden ``%88`` gibi oranları at (konumlu, söz üretmez)."""
+    return [norm(word) for word in _TOKEN_RE.findall(_YUZDE_TOKEN_RE.sub(" ", text or ""))]
+
+
 def _quote_title_fragment(raw: str, line_title: str, product_title: str) -> bool:
     """Satır başlığın KIRPILMIŞ hâli mi (``başlık…``)?
 
@@ -2300,6 +2363,14 @@ def _segments_are_product_text(segments: Sequence[str], line_title: str) -> bool
     first = _quote_line_tokens(segments[0])
     expected = _quote_line_tokens(line_title) or _quote_line_tokens(_strip_quote_prefix(segments[0]))
     if not first or first != expected:
+        return False
+    # İLK parça da KATI ürün süzgecinden geçmeli. Eski hâlde yalnız "satırın
+    # sözleri ``line_title`` ile aynı mı" bakılıyordu; çoklu paylaşım rozeti
+    # ("📌 3 kere paylaşıldı: A | B | C") ``|`` ile bölününce ilk parçası
+    # ``line_title``a eşit çıkıyor ve rozet "ürün adı satırı" sayılıyordu.
+    # Rozet hedef listesine girince ``title_source_lines`` belirsizleşiyor
+    # (2 hedef) ve GERÇEK ad satırı hiç silinmiyordu (Sleepy/Bingo/Molfix6).
+    if not _line_is_strict_product(segments[0], line_title):
         return False
     for part in segments:
         if PRICE_RE.search(part) or _URL_RE.search(part) or _cta_or_meta(part) \
@@ -2347,6 +2418,25 @@ def _line_is_quote_title(raw: str, line_title: str, product_title: str) -> bool:
         return True
     stripped = _strip_quote_prefix(raw)
     if _line_is_strict_product(stripped, line_title):
+        return True
+    # ``line_title`` üst başlık için KIRPILMIŞ olabilir (56 sözlük ad → 55 söz);
+    # katı kural satırın son sözünü ("Adet") tüketemez. Satırın sözleri
+    # ``line_title``ın öneki + ürün son eki ise ("… Paketi 124" → "… 124 Adet")
+    # satır yine de ad kaynağıdır. Yalnız ``line_title`` öneki tutuyorsa ve
+    # satır temiz ürün metniyse (fiyat/URL/CTA/rozet yok) kabul edilir.
+    if (_line_tokens_match_title(stripped, line_title, prefix_only=True)
+            and _line_is_strict_product(stripped, _strip_trailing_ellipsis(stripped))
+            and not _cta_or_meta(stripped)):
+        extra = len(_quote_line_tokens(stripped)) - len(_quote_line_tokens(line_title))
+        if 0 < extra <= 3:
+            return True
+    # Alıntı satırı ``line_title`` ile AYNI sözleri taşıyor ama ARADA bir yüzde/
+    # oran sözü var (``… Koltuk Altı,%88 Doğal İçerik …`` ↔ üst satır ``… Koltuk
+    # Altı, Doğal İçerik …``). Satır üst başlığa söz EKLEMİYOR; yalnız kaynağın
+    # yazdığı oran farkı. Üst satır zaten aynı adı taşıdığı için satır mükerrerdir.
+    if (_line_is_strict_product(stripped, _strip_trailing_ellipsis(stripped))
+            and not _cta_or_meta(stripped)
+            and _words_without_yuzde(stripped) == _words_without_yuzde(line_title)):
         return True
     # Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``): fiyat atılınca satır
     # üst satırdaki adın kendisidir. Satır yine de fiyat taşıdığı için
@@ -2593,7 +2683,13 @@ _CHANNEL_SIGNATURE_WORDS = frozenset(
     "sadece paylaşım paylasim onemli önemli tek grup sıcak sicak firsatlar fırsatlar "
     "fırsatları firsatlari firsatz "
     "indirimalarmi indirim fırsat firsat kanal kanalı kanali kampanya depo platinum "
-    "amazon indirimleri amp tr".split()
+    "amazon indirimleri amp tr "
+    # Kategori/kanal başlıkları: "Kadın Moda İndirimleri", "Erkek Moda
+    # İndirimleri". Bu sözler TEK BAŞINA ürün adı olabilir ("Kadın Çanta");
+    # imza sayılmak için satırın TÜM sözlerinin imza sözü olması gerekir.
+    "kadın kadin erkek moda "
+    # CTA fiilleri: "👉 FIRSATA GİT", "Ürün Linki", "Hemen Bak".
+    "git bak incele tıkla tikla al".split()
 )
 
 
@@ -2613,7 +2709,33 @@ def _is_channel_signature(raw: str) -> bool:
     """
     words = [norm(word) for word in _TOKEN_RE.findall(_SYMBOL_RE.sub(" ", raw or ""))]
     words = [word for word in words if word]
-    return bool(words) and len(words) <= 8 and all(word in _CHANNEL_SIGNATURE_WORDS for word in words)
+    return bool(words) and len(words) <= 8 \
+        and all(_is_signature_word(word) for word in words)
+
+
+# İmza sözlerinin gerçekten gördüğümüz çekim ekleri: "fırsata", "fırsatlar",
+# "indirimleri", "modası". Başka ek kırpılmaz.
+_SIGNATURE_SUFFIXES = ("lar", "ler", "ta", "te", "a", "e", "ı", "i", "u", "ü", "sı", "si")
+
+
+def _is_signature_word(word: str) -> bool:
+    """Söz kanal imzası sözü mü? Türkçe ÇEKİM eklerini de kabul et.
+
+    ``FIRSAT`` imza sözüdür; şablonun CTA'sı ``FIRSATA GİT`` der (yönelme
+    eki). Ekleri kırpıp kökü imza listesinde ararız; böylece "FIRSATA GİT"
+    üst başlık olmaz (eskiden ``FIRSATA`` diye kırpılıyordu). Rastgele
+    eşleşme olmasın diye yalnız 1-3 harflik bilinen ekler denenir.
+    """
+    if word in _CHANNEL_SIGNATURE_WORDS:
+        return True
+    # Yalnız BİLİNEN çekim ekleri kırpılır; "al" → "alarm" gibi rastgele
+    # eşleşmeler olmasın ("alarm", "kadınlar" imza DEĞİLDİR). Ek uzunluğu
+    # kadar kırpılır: "fırsat"+"a" → "fırsat".
+    for suffix in _SIGNATURE_SUFFIXES:
+        if word.endswith(suffix) and len(word) > len(suffix) + 3 \
+                and word[:-len(suffix)] in _CHANNEL_SIGNATURE_WORDS:
+            return True
+    return False
 
 
 def _is_channel_signature_title(raw: str) -> bool:
@@ -2771,7 +2893,12 @@ def _title_pick_sources(
                         # Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``):
                         # fiyat atılınca satırın kendisi üst satırdaki addır.
                         or _line_tokens_match_title(_strip_price_prefix(item[3]), wanted,
-                                                    prefix_only=True)]
+                                                    prefix_only=True)
+                        # Kaynak adına oran eklemiş olabilir (``…,%88 Doğal
+                        # İçerik …`` ↔ üst satır ``…, Doğal İçerik …``); oran
+                        # sözleri atılınca satır adın kendisidir.
+                        or (_tokens_without_yuzde(item[3]) == _tokens_without_yuzde(wanted)
+                            and bool(_tokens_without_yuzde(item[3])))]
             if len(tolerant) > 1:
                 # Birden çok satır fiyat önekini atınca adın kendisi oluyorsa
                 # (``₺2.997 — Koorui …`` üst satırı + ``⚡ 2.997 TL - Koorui …``)
@@ -2811,7 +2938,10 @@ def _title_pick_sources(
             continue
         if not (_line_tokens_match_title(raw, wanted, prefix_only=True)
                 # Fiyat önekli ad satırı (``⚡ 2.997 TL - Koorui …``).
-                or _line_tokens_match_title(_strip_price_prefix(raw), wanted, prefix_only=True)):
+                or _line_tokens_match_title(_strip_price_prefix(raw), wanted, prefix_only=True)
+                # Kaynak adına oran eklemiş (``…,%88 Doğal İçerik …``).
+                or (_tokens_without_yuzde(raw) == _tokens_without_yuzde(wanted)
+                    and bool(_tokens_without_yuzde(raw)))):
             continue
         # ``|``/``•`` ile bölünmüş satır: kaynak şablonu adı ve özellik listesini
         # ayırıyor (``ASUS PRO … Anakart | Intel H810 … Control Center Express
