@@ -2713,6 +2713,11 @@ def _is_channel_signature(raw: str) -> bool:
         and all(_is_signature_word(word) for word in words)
 
 
+# İmza sözlerinin gerçekten gördüğümüz çekim ekleri: "fırsata", "fırsatlar",
+# "indirimleri", "modası". Başka ek kırpılmaz.
+_SIGNATURE_SUFFIXES = ("lar", "ler", "ta", "te", "a", "e", "ı", "i", "u", "ü", "sı", "si")
+
+
 def _is_signature_word(word: str) -> bool:
     """Söz kanal imzası sözü mü? Türkçe ÇEKİM eklerini de kabul et.
 
@@ -2723,8 +2728,12 @@ def _is_signature_word(word: str) -> bool:
     """
     if word in _CHANNEL_SIGNATURE_WORDS:
         return True
-    for suffix_len in (3, 2, 1):
-        if len(word) > suffix_len + 2 and word[:-suffix_len] in _CHANNEL_SIGNATURE_WORDS:
+    # Yalnız BİLİNEN çekim ekleri kırpılır; "al" → "alarm" gibi rastgele
+    # eşleşmeler olmasın ("alarm", "kadınlar" imza DEĞİLDİR). Ek uzunluğu
+    # kadar kırpılır: "fırsat"+"a" → "fırsat".
+    for suffix in _SIGNATURE_SUFFIXES:
+        if word.endswith(suffix) and len(word) > len(suffix) + 3 \
+                and word[:-len(suffix)] in _CHANNEL_SIGNATURE_WORDS:
             return True
     return False
 

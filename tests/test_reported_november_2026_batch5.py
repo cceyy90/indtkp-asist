@@ -267,6 +267,27 @@ class LinklessTeaserIsDroppedTest(unittest.TestCase):
                                  "ürün/fiyat/emoji içeren ileti elenmemeli")
 
 
+class CtasNeverBecomeTitlesTest(unittest.TestCase):
+    """Ek: CTA satırı çekim eki yüzünden başlık oluyordu (``FIRSATA``)."""
+
+    def test_cta_with_dative_suffix_is_signature(self):
+        for text in ('👉 FIRSATA GİT', 'FIRSATA GİT!', 'fırsata'):
+            with self.subTest(text=text):
+                self.assertTrue(price_filter._is_channel_signature(text))
+
+    def test_real_product_words_are_not_signatures(self):
+        for text in ('Kadın Çanta', 'Samsung Galaxy Buds', 'Kettle',
+                     'FIRSAT Kettle', 'alarm'):
+            with self.subTest(text=text):
+                self.assertFalse(price_filter._is_channel_signature(text))
+
+    def test_cropped_cta_never_becomes_the_header(self):
+        # Eskiden başlık "FIRSATA" diye kırpılıyordu.
+        text = ('₺1.199 — Kettle\n\n👉 Ürün Linki 👈\n\n'
+                '🏷 31.866 TL\n\n👉 FIRSATA GİT')
+        self.assertEqual(price_filter.extract_title(text), 'Kettle')
+
+
 class SameProductMergesTest(unittest.TestCase):
     """8. 3a/3b aynı üründür (ikisi de 592 TL'ye iner); 3c ayrı üründür."""
 

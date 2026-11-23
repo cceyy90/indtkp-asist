@@ -129,6 +129,23 @@ Molfix3c (*112'li Kanal Teknolojisi Dev Avantaj/Midi*) farklı ürün → ayrı 
 
 ---
 
+## 10. CTA çekim eki yüzünden başlık oluyordu — `FIRSATA GİT`
+
+**Kök neden.** `_is_channel_signature` sözleri **birebir** `_CHANNEL_SIGNATURE_WORDS`
+ile karşılaştırıyordu; `FIRSAT` listede, `FIRSATA` değil. Şablonun CTA'sı
+`👉 FIRSATA GİT` olduğu için satır imza sayılmıyor, başlık seçicisi onu kırpıp
+**`FIRSATA`** diye çöp bir başlık üretiyordu.
+
+**Düzeltme.** `_is_signature_word`: yalnız **gerçekten görülen** Türkçe çekim
+ekleri (`lar/ler/ta/te/a/e/ı/i/u/ü/sı/si`) kırpılıp kök aranır. `alarm` → `al`
+gibi rastgele eşleşmeler oluşmaz. CTA fiilleri (`git bak incele tıkla al`) da
+imza sözlerine eklendi.
+
+**Güvence.** `Kadın Çanta`, `Samsung Galaxy Buds`, `Kettle`, `FIRSAT Kettle`,
+`alarm` imza **değil**; `Kettle` başlığı korunuyor.
+
+---
+
 ## 9. Sleepy notu — silme ÖNCE, kırpma SONRA
 
 Kullanıcı: *"önce olduğu gibi çıkar → silinmesi gerekenleri sil → sığıyor mu bak;
@@ -143,7 +160,7 @@ devreye girmiyor. Test bunu kilitler.
 
 | Kontrol | Sonuç |
 |---|---|
-| Tam süit | **1417 test, 0 hata** (1400 + 17 yeni) |
+| Tam süit | **1420 test, 0 hata** (1400 + 20 yeni) |
 | Golden | yalnız 1 kayıt: `Kaçırılmayacak` → `Sıcak ÇAY` (çöp kırpma → gerçek ad) |
 | Golden sha | `c2205fefbf3fda7c` (onay `409ef8192c71`) |
 | A/B fiyat farkı | **0** (563 kayıt) |
