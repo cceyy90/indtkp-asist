@@ -15,25 +15,37 @@ from keywords import canonical_match_mode, filter_state_of, match_mode_of
 log = logging.getLogger("telegram-filter")
 
 
+def env_file_hint() -> str:
+    """Sırların nereden geldiğini ortama göre yazar (Actions, VPS veya yerel geliştirme)."""
+    if os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return "Settings → Secrets and variables → Actions → Secrets sekmesine ekle"
+    if os.getenv("DEPLOYMENT_MODE", "").strip().lower() == "server":
+        return "sunucudaki ortam dosyasına ekle (/etc/indtkp.env)"
+    return "çalıştırma ortamına API_ID, API_HASH ve SESSION_STRING ekle"
+
+
 def _check_env_secrets(problems: list[str]) -> None:
-    """API_ID, API_HASH ve SESSION_STRING secret'larını doğrular; sorunları `problems` listesine ekler."""
+    """API_ID, API_HASH ve SESSION_STRING değerlerini doğrular; sorunları `problems` listesine ekler."""
+    hint = env_file_hint()
     api_id = os.getenv("API_ID", "").strip()
     api_hash = os.getenv("API_HASH", "").strip()
     session_string = os.getenv("SESSION_STRING", "").strip()
     if not api_id:
-        problems.append("API_ID secret'ı boş. Settings → Secrets and variables → Actions → Secrets sekmesine ekle.")
+        problems.append(f"API_ID boş. my.telegram.org → API development tools'tan alıp {hint}.")
     else:
         try:
             int(api_id)
         except ValueError:
             problems.append(f"API_ID sayı olmalı, gelen değer okunamadı (uzunluk {len(api_id)}).")
     if not api_hash:
-        problems.append("API_HASH secret'ı boş. my.telegram.org → API development tools'dan alıp secret olarak ekle.")
+        problems.append(f"API_HASH boş. my.telegram.org → API development tools'tan alıp {hint}.")
     elif len(api_hash) != 32:
         problems.append(f"API_HASH 32 karakter olmalı, gelen değer {len(api_hash)} karakter.")
     if not session_string:
-        problems.append("SESSION_STRING secret'ı boş. generate_session.py ile üretip secret olarak ekle.")
-    if not os.getenv("GH_PAT", "").strip():
+        problems.append(f"SESSION_STRING boş. generate_session.py ile üretip {hint}.")
+    if not os.getenv("GH_PAT", "").strip() and os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true":
+        # Yalnızca Actions'ta anlamlı: orada her çalışma 6 saatte biter, zinciri GH_PAT sürdürür.
+        # Sunucuda süreç kalıcıdır; systemd Restart=always devralır ve bu değişken gerekmez.
         log.warning("GH_PAT boş: otomatik yenileme zinciri çalışmaz, workflow'u elle başlatman gerekir.")
 
 
@@ -157,12 +169,18 @@ def check_environment(config: dict | None = None) -> list[str]:
 
 
 def print_report(config: dict, problems: list[str]) -> None:
-    """Actions log'unda okunabilir bir açılış raporu bırak (sır değeri basmaz)."""
+    """Açılışta okunabilir bir yapılandırma raporu bırak (sır değeri basmaz)."""
     def mask(name: str) -> str:
         return "var" if os.getenv(name, "").strip() else "YOK"
 
+    running_on_actions = os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+    running_on_server = os.getenv("DEPLOYMENT_MODE", "").strip().lower() == "server"
     print("=" * 62, flush=True)
     print("Telegram indirim takipçisi - yapılandırma raporu", flush=True)
+    if running_on_server:
+        print("Çalışma ortamı     : sunucu (systemd)", flush=True)
+    elif not running_on_actions:
+        print("Çalışma ortamı     : yerel / manuel", flush=True)
     print("=" * 62, flush=True)
     print(f"Ortam değişkenleri : API_ID={mask('API_ID')} API_HASH={mask('API_HASH')} "
           f"SESSION_STRING={mask('SESSION_STRING')} GH_PAT={mask('GH_PAT')} "
@@ -207,8 +225,13 @@ def print_report(config: dict, problems: list[str]) -> None:
         scan_limit = 100
     print(f"Tekrar birleştirme : {'açık' if config_flag(config.get('dedup_enabled'), True) else 'kapalı'} "
           f"(pencere: {window_hours} sa · açılış taraması: son {scan_limit} mesaj)", flush=True)
-    print(f"Otomatik yenileme  : {config.get('auto_restart', True)} "
-          f"({os.getenv('RESTART_AFTER_MINUTES', '330')} dk sonra)", flush=True)
+    if running_on_actions:
+        print(f"Otomatik yenileme  : {config.get('auto_restart', True)} "
+              f"({os.getenv('RESTART_AFTER_MINUTES', '330')} dk sonra)", flush=True)
+    elif running_on_server:
+        print("Otomatik yenileme  : kapalı (sunucuda süreç kalıcı; systemd Restart=always devralır)", flush=True)
+    else:
+        print(f"Otomatik yenileme  : {config.get('auto_restart', True)} (manuel ortam)", flush=True)
     if problems:
         print("-" * 62, flush=True)
         print("SORUNLAR:", flush=True)

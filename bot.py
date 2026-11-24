@@ -19,6 +19,7 @@ import functools
 import json
 import logging
 import os
+import signal
 from collections.abc import Sequence
 
 from telethon import events, TelegramClient
@@ -111,7 +112,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
     rt.store = ConfigStore(config_path(args.config), config)
 
     rt.gh_pat = os.getenv("GH_PAT", "").strip()
-    auto_restart = bool(config.get("auto_restart", True))
+    # Otomatik yenileme yalnızca Actions içindir: orada her çalışma ~6 saatte kesiliyor
+    # ve yenisini GH_PAT ile tetiklemek gerekiyor. Sunucuda süreç kalıcıdır; ayrıca
+    # Actions API'si artık kullanılmadığı için bu zamanlayıcı devre dışı kalır
+    # (systemd Restart=always sürekliliği sağlar).
+    on_actions = os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+    auto_restart = bool(config.get("auto_restart", True)) and on_actions
     restart_minutes = max(1, int(os.getenv("RESTART_AFTER_MINUTES", "330")))
 
     # Telegram bağlantısı gerektirmeyen ayarlar (filtre, zincir, bayraklar).
@@ -128,7 +134,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     if not await rt.client.is_user_authorized():
         raise SystemExit(
             "SESSION_STRING geçersiz veya oturumun süresi dolmuş. "
-            "generate_session.py ile yeni bir session üretip GitHub secret'ını güncelle."
+            "generate_session.py ile yeni bir session üretip ortam değişkenini güncelle."
         )
 
     me = await rt.client.get_me()
@@ -191,13 +197,32 @@ async def main(argv: Sequence[str] | None = None) -> int:
         private_tasks.append(asyncio.create_task(fast_poll_loop(rt)))
 
     log.info("Dinleniyor... (kaynak=%d, kontrol=%s, hedef=%s)", len(appstate.SOURCE_IDS), sorted(appstate.CONTROL_IDS), appstate.DESTINATION_LABEL)
+
+    # systemd SIGTERM gönderdiğinde Telethon bağlantısını kapat; böylece finally
+    # bloğu çalışır, uçuşta olan teslimatlar boşaltılır ve cursor yerel config'e yazılır.
+    loop = asyncio.get_running_loop()
+    try:
+        loop.add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(rt.client.disconnect()))
+    except (NotImplementedError, RuntimeError):  # Windows/test event loop uyumu
+        pass
     try:
         await rt.client.run_until_disconnected()
     finally:
+        try:
+            saved = await lifecycle.prepare_scheduled_restart(rt)
+            if saved:
+                log.info("Kapanış cursor kaydı tamamlandı.")
+            else:
+                log.error("Kapanış cursor kaydı başarısız; lifecycle logunu kontrol et.")
+        except Exception:  # noqa: BLE001 - temizlik hatası asıl kapanışı engellemesin
+            log.exception("Kapanışta cursor kaydı başarısız.")
         shutdown_tasks = [*private_tasks, *rt.poll_delivery_tasks]
         for task in shutdown_tasks:
             task.cancel()
         await asyncio.gather(*shutdown_tasks, return_exceptions=True)
+        # Keep repeated in-process runs (tests/manual supervisors) independent;
+        # the OS process itself exits immediately after this function returns.
+        appstate.RESTARTING = False
     return 0
 
 

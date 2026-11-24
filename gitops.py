@@ -21,7 +21,7 @@ log = logging.getLogger("telegram-filter")
 
 
 async def dispatch_next_run(pat: str) -> tuple[bool, str]:
-    """Yeni bir Actions çalışması başlatır. GH_PAT yoksa manuel moda düşer."""
+    """Yeni bir Actions çalışması başlatır (yalnızca Actions ortamında anlamlı)."""
     if not pat:
         return False, "GH_PAT tanımlı değil; Actions sayfasından 'Run workflow' ile başlat."
     repository = os.getenv("GITHUB_REPOSITORY", "")
@@ -263,12 +263,22 @@ def _push_via_api(path: Path, message: str) -> tuple[str, str]:
     return "pushed", f"{repository}@{branch} (API)"
 
 
+def is_server_deployment() -> bool:
+    """VPS kurulumunda config/state dosyalarını yerel kalıcı diske yaz."""
+    return os.getenv("DEPLOYMENT_MODE", "").strip().lower() == "server"
+
+
 async def save_config(store: ConfigStore, note: str = "") -> tuple[bool, str]:
-    """config.json'ı atomik yaz ve mümkse repo'ya işle: (yazıldı_mı, rapor)."""
+    """config.json'ı atomik yaz; sunucuda dosya kalıcıdır, Actions'ta ayrıca repo'ya işlenir."""
     try:
         await asyncio.to_thread(atomic_write_json, store.path, store.config)
     except OSError as exc:
         return False, (f"⚠️ Ayar çalışan botta aktif ama config.json yazılamadı "
                        f"({type(exc).__name__}: {exc}) — yeniden başlatınca kaybolur.")
+    if is_server_deployment():
+        # Sunucuda config.json kalıcı diskte durur ve süreç kendiliğinden yeniden
+        # başlamaz; her ayar değişiminde GitHub'a push denemek gereksiz gürültü
+        # (ve token yoksa yanıltıcı uyarı) üretir. Yalnızca yerel dosya yazılır.
+        return True, f"✅ config.json yazıldı ve sunucuda kalıcı ({store.path}) — yeniden başlasa da korunur."
     status, detail = await asyncio.to_thread(commit_and_push, store.path, note)
     return True, SAVE_STATUS_TEXT.get(status, SAVE_STATUS_TEXT["error"]).format(detail=detail)

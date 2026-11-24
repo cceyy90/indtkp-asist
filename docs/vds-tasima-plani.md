@@ -4,7 +4,8 @@
 > Amaç: GitHub Actions bağımlılığını bitirmek (hesap kısıtı riski), üç botu tek bir VPS'te
 > 7/24 çalıştırmak, günlük yedek almak ve yeni sunucuya **2 komutla** geçebilmek.
 >
-> Durum: **PLAN** — henüz hiçbir kod değişikliği yapılmadı.
+> Durum: **AŞAMALI HAZIRLIK** — indtkp VPS kurulum altyapısı bu depoda uygulanıyor; otoXtra ve rlstg ayrı sohbetlerde kendi depolarında hazırlanacak. Üç depo son kez çapraz kontrol edilmeden VDS alınmayacak.
+> **GitHub Actions şu anda kapalı/kullanılamaz; hiçbir aşamada yeniden açma veya çalıştırma yok.** VPS doğrulaması doğrudan VPS'te yapılacak.
 > Tarih: 2026-11-24 · Dal: `arena/859f03ff-indtkp-asist`
 
 ---
@@ -14,7 +15,7 @@
 | Karar | Sonuç |
 |---|---|
 | Nerede çalışacak | Tek VPS — **8 GB / 4 vCPU** (zorunlu değil: 6 GB/3 vCPU da olur; 4 GB sınırda) |
-| GitHub'ın rolü | **Sadece kod + yedek deposu.** Actions **kapatılacak** (ban riskinin kaynağı) |
+| GitHub'ın rolü | **Sadece kod + ayrı şifreli yedek deposu.** Actions şu anda kapalı; kapalı kalacak |
 | `indtkp-asist` | systemd servisi, 7/24 long-polling (~90 MB) |
 | `otoXtra-bot` | cron, günde ~10 tetikleme, **tek seferlik çalışıp çıkar** (~600 MB pik) |
 | `rlstg-asist` | kalıcı listener + FIFO kuyruk, **aynı anda tek video** (~2–2.5 GB pik) |
@@ -168,22 +169,27 @@ git clone https://github.com/cnbrkc/rlstg-asist.git  /opt/rlstg
 
 ## 6. Faz 3 — Sırlar / ortam dosyaları (≈20 dk)
 
-Her bot için `.env`, izin `600`, sahibi `root`.
+Env dosyaları sır içerir; yalnız ilgili servis kullanıcısı okuyabilmeli. indtkp için sahiplik `root:indtkp`, izin `0640` olur. Sırları Git'e **asla** ekleme.
 
-### `/etc/indtkp.env`
+### `/etc/indtkp.env` (bu depodaki kurulum aracı üretir)
 ```dotenv
 API_ID=1234567
 API_HASH=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-SESSION_STRING=1BVtsOK...
-ADMIN_USER_ID=123456789
-CONFIG_FILE=/opt/indtkp/config.json
-# VPS'te GitHub'a config push ETME (tek yazma kaynağı GitHub olsun):
-# GH_PAT ve CONFIG_PUSH_TOKEN bilinçli olarak BOŞ
+SESSION_STRING=...                  # configure-secrets.sh üretir; ekrana basmaz
+NOTIFY_BOT_TOKEN=...                # private_control=true olduğu için gerekli
+CONFIG_FILE=/etc/indtkp/config.json # canlı config checkout dışındadır
+DEPLOYMENT_MODE=server
+AUTO_RESTART=false
+# GH_PAT ve CONFIG_PUSH_TOKEN tanımlanmaz; sunucu GitHub'a config push etmez.
 ```
 
+`sudo bash /opt/indtkp/deploy/configure-secrets.sh` API bilgilerini ve bildirim token'ını
+sorar, Telegram OTP/2FA ile session'ı VPS'te üretir ve root:indtkp 0640 dosyaya yazar.
+Tokenlar terminalde gösterilmez. `ADMIN_USER_ID` ve benzeri uygulama ayarları `config.json`
+dosyasındadır. otoXtra/rlstg sırları kendi env dosyalarında ayrı saklanır.
+
 > `appstate.py`'deki `AUTO_RESTART` değişkeni VPS'te **kullanılmaz**; sürekliliği
-> systemd `Restart=always` sağlar. GitHub Actions zamanlayıcısı kapanacağı için
-> bu mekanizmaya gerek kalmıyor.
+> systemd `Restart=always` sağlar. Actions'a yenileme çağrısı yapılmaz.
 
 ### `/etc/otoxtra.env`
 ```dotenv
@@ -218,38 +224,25 @@ panellerinden alınır. `SESSION_STRING` için repo'daki `session_generator_cola
 
 ## 7. Faz 4 — Üç servisi çalıştır
 
-### 7.1 `indtkp` → systemd (repoda hazır dosya var)
+### 7.1 `indtkp` → systemd (bu depoda hazır)
 
-`deploy/telegram-filter.service` mevcut; VPS yollarına göre güncellenir:
-
-```ini
-[Unit]
-Description=Telegram indirim takipçisi (indtkp-asist)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/indtkp
-EnvironmentFile=/etc/indtkp.env
-ExecStart=/opt/indtkp/.venv/bin/python /opt/indtkp/bot.py
-Restart=always
-RestartSec=15
-# bellek sızıntısına karşı güvenlik ağı (servis yeniden başlar, kuyruk bozulmaz)
-MemoryMax=1G
-
-[Install]
-WantedBy=multi-user.target
-```
+`deploy/telegram-filter.service` artık doğrudan VPS için hazırdır: `indtkp` servis kullanıcısı,
+`/opt/indtkp/.venv`, `/etc/indtkp.env`, `MemoryMax=1G`, güvenlik kısıtları ve SIGTERM ile
+kapanışta cursor kaydı içerir. İlk kurulumdan sonra servis adı `indtkp.service` olur.
 
 ```bash
-systemctl daemon-reload && systemctl enable --now telegram-filter
+sudo systemctl status indtkp
+sudo journalctl -u indtkp -f
 ```
 
-> **Not:** `config.json` repoda takip ediliyor ve bot onu yazabiliyor (`gitops.py`).
-> VPS'te `GH_PAT` boş olduğu için push denenmez; yalnızca yerel dosya güncellenir.
-> Yine de çakışma olmaması için `git update-index --skip-worktree config.json`
-> ve güncelleme script'inde `config.json`'ı koruma (aşağıda Faz 7.2) uygulanır.
+İlk kurulum için [VPS kılavuzundaki](indtkp-vps.md) üç komut kullanılır: public depoyu
+`/opt/indtkp` altına klonla, `sudo bash /opt/indtkp/deploy/install.sh` çalıştır, kurulum
+sorularına VPS terminalinde cevap ver. Kurucu `--check` başarılı olmadan servisi başlatmaz.
+
+> **Canlı config ve durum dosyaları repo dışındadır:** `/etc/indtkp/config.json` ve
+> `/etc/indtkp/product_watches.json`. `CONFIG_FILE` bunu belirler. `gitops.py` sunucu
+> modunda yalnızca bu yerel kalıcı dosyaları yazar; `GH_PAT` gerekmez ve hiçbir
+> `skip-worktree` hilesi kullanılmaz. Update script'i sadece kodu günceller.
 
 ### 7.2 `otoXtra` → cron (tek seferlik çalışır, `main()` çıkıyor)
 
@@ -402,19 +395,23 @@ paylaşımı, istatistik, rapor) aynen kullanılır. Risk düşük, geri alma ko
 
 ---
 
-## 9. Faz 6 — GitHub tarafını sakinleştir (risk azaltma)
+## 9. Faz 6 — GitHub tarafını sakinleştir (Actions zaten kapalı)
 
-| Adım | Ne yapılır | Neden |
+**Önemli güncel durum:** Actions şu anda devre dışı ve çalıştırılamıyor. Hiçbir workflow'u
+tekrar etkinleştirme, dispatch etme veya test amacıyla tetikleme. Bu nedenle eski plandaki
+"bir hafta Actions açık paralel çalışsın, sonra kapat" adımı **iptal edildi**.
+
+| Adım | Ne yapılır | Durum |
 |---|---|---|
-| 6.1 | `telegram-monitor.yml`, `epey-test.yml`, `akakce-probe.yml` **disable** | Actions kotası/deseni = ban riski |
-| 6.2 | `otoXtra-bot/bot.yml` **disable**; Cloudflare Worker **sil** | Aynı sebep; tetikleyici artık cron |
-| 6.3 | Cloudflare'deki webhook'u **kaldır** (`deleteWebhook`) | Long-poll ile çakışır |
-| 6.4 | `indtkp` deposunda `config.json` push'unu kapat (`.env`'de token yok) | Tek yazma kaynağı GitHub olur |
-| 6.5 | Actions **tamamen kapat** (Settings → Actions → Disable) | Ban riski sıfırlanır |
-| 6.6 | (Opsiyonel) Repo'ları private yap | Görünürlük azalır |
+| 6.1 | indtkp Actions workflow'ları kapalı kalır; yeni çalışma tetiklenmez | Şimdi |
+| 6.2 | otoXtra Actions ve Cloudflare tetikleyicileri VPS'e geçince kaldırılır/etkisiz bırakılır | otoXtra sohbetinde hazırlanacak |
+| 6.3 | rlstg webhook intake devre dışı kalır; VPS listener'a geçilir | rlstg sohbetinde hazırlanacak |
+| 6.4 | `indtkp` VPS'i `DEPLOYMENT_MODE=server` ile çalışır; config GitHub'a push edilmez | Bu depodaki kod hazırlandı |
+| 6.5 | Repo visibility yalnızca ayrı güvenlik kararıyla değiştirilir | Opsiyonel; yedek deposu private olmalı |
 
-> ⚠️ **6.5'i en son yap.** Önce VPS'te her şeyin çalıştığını doğrula (Faz 8,
-> "paralel çalışma"), sonra Actions'ı kapat.
+Doğrulama artık Actions log'unda değil, VPS'te `systemctl`, `journalctl`, bot komutları ve
+kabul ölçütleriyle yapılır. Tek Telegram hesabını aynı anda iki listener'a bağlamamak için
+VPS indtkp başlatılmadan önce eski runner'ın gerçekten kapalı olduğuna emin ol.
 
 ---
 
@@ -442,9 +439,9 @@ YEDEK=/opt/yedekler
 KEY=/root/.yedek-anahtar
 mkdir -p "$YEDEK/sirlar" "$YEDEK/veri" "$YEDEK/sistem"
 
-# A) Sırlar + session + config → ŞİFRELİ
+# A) Sırlar + session + config → ŞİFRELİ (indtkp canlı state /etc/indtkp altında)
 tar czf - /etc/indtkp.env /etc/otoxtra.env /etc/rlstg.env \
-          /opt/indtkp/config.json /opt/indtkp/*.session 2>/dev/null \
+          /etc/indtkp /etc/otoxtra /etc/rlstg 2>/dev/null \
   | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:"$KEY" \
   > "$YEDEK/sirlar/sirlar-$VPS_ID-$TARIH.tar.gz.enc"
 
@@ -511,11 +508,11 @@ FIRST=$(ls -t /opt/yedekler-restore/veri/veri-*.tar.gz | head -1)
 tar xzf "$FIRST" -C /
 echo "== 5/6 servisler + cron =="
 cp /opt/yedekler-restore/sistem/cron.d-*/* /etc/cron.d/ 2>/dev/null || true
-cp /opt/indtkp/deploy/telegram-filter.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable --now telegram-filter
+cp /opt/indtkp/deploy/telegram-filter.service /etc/systemd/system/indtkp.service
+systemctl daemon-reload && systemctl enable --now indtkp.service
 echo "== 6/6 güvenlik =="
 ufw allow 22/tcp && ufw --force enable && systemctl enable --now fail2ban
-echo "✅ Hazır. Kontrol: systemctl status telegram-filter; tail -f /var/log/indtkp.log"
+echo "✅ Hazır. Kontrol: systemctl status indtkp; journalctl -u indtkp -f"
 ```
 
 **Yeni sunucuya geçiş = 2 komut:**
@@ -532,19 +529,16 @@ ssh root@YENI_IP 'bash <(curl -fsSL https://raw.githubusercontent.com/cnbrkc/vps
 
 ## 11. Faz 8 — Devreye alma ve doğrulama (kritik)
 
-**Hafta 1 — paralel çalışma**
-- VPS'te her şey çalışsın, GitHub Actions **hâlâ açık** ama **çakışmasın**:
-  - `telegram-monitor.yml` disable (tek Telegram tüketicisi `indtkp` olsun — çift
-    gönderim olmasın).
-  - `otoXtra` **paylaşım yapmayacak** şekilde duraklat (ör. `max_daily_posts=0`)
-    veya yalnızca log modunda çalıştır. İki kaynaktan çift paylaşım riski burada!
-- `rlstg`: Telegram webhook'u kaldır (6.3), listener long-poll başlasın.
+**Aşamalı canlı doğrulama — Actions kullanılmadan**
+- GitHub Actions kapalı kalır; indtkp doğrulaması VPS `systemd` ve Telegram komutlarıyla yapılır.
+- Her bot için tek tüketici kuralı korunur: VPS listener açılmadan önce ilgili eski webhook/runner kapalı olmalı. Actions çalıştırma yok.
+- Önce `indtkp.service`, sonra otoXtra cron, en son rlstg listener + tek-video kuyruğu canlıya alınır.
 
-**Kabul ölçütleri (hepsi ✅ olmadan Faz 6.5 yapılmaz)**
+**VDS alındıktan sonraki kabul ölçütleri:**
 
 | # | Ölçüt | Komut |
 |---|---|---|
-| 1 | indtkp 30 dk kesintisiz, mesaj iletimi doğru | `systemctl status telegram-filter` · `journalctl -u telegram-filter -n 50` |
+| 1 | indtkp 30 dk kesintisiz, mesaj iletimi doğru | `systemctl status indtkp` · `journalctl -u indtkp -n 50` |
 | 2 | rlstg tek video işledi, RAM zirvesi < 3 GB | `systemd-cgtop` veya `/usr/bin/time -v` |
 | 3 | OOM yok | `dmesg \| grep -i 'killed process'` → **boş** |
 | 4 | swap kullanımı düşük | `free -m` · `vmstat 5` |
@@ -553,7 +547,7 @@ ssh root@YENI_IP 'bash <(curl -fsSL https://raw.githubusercontent.com/cnbrkc/vps
 | 7 | yedek deposunda dosya var | `gh repo view cnbrkc/vps-yedek` |
 | 8 | Deneme geri yükleme (ikinci bir test VPS'te) | `kur.sh` → bot ayağa kalktı mı |
 
-**Hafta 2 — GitHub Actions kapat** (Faz 6.5), Cloudflare Worker sil, repoları private yap.
+Actions'ı sonradan kapatma adımı **yok**; kapalı kalır. Cloudflare Worker eski tetikleyici olarak kullanılmaz; rlstg listener devredeyken webhook çakışması kontrol edilir.
 
 ---
 
@@ -567,25 +561,20 @@ ssh root@YENI_IP 'bash <(curl -fsSL https://raw.githubusercontent.com/cnbrkc/vps
 | Aylık | `git pull` + `pip install -r requirements.txt` (kontrollü, `deploy/guncelle.sh` ile) |
 | Uyarı (öneri) | küçük bir script: bot çöktüyse / disk %90 ise Telegram'dan mesaj |
 
-**Kod güncelleme akışı (senin istediğin "GitHub'da düzelt → çek" düzeni):**
+**Kod güncelleme akışı ("GitHub'da düzelt → VPS'te çek"):**
 
 ```bash
-# /opt/bin/guncelle.sh
-#!/bin/bash
-set -euo pipefail
-for d in indtkp otoxtra rlstg; do
-  cd /opt/$d
-  # config.json gibi yerel dosyaları koru
-  git stash -q --include-untracked || true
-  git fetch -q origin && git reset -q --hard origin/main
-  /opt/$d/.venv/bin/pip install -q -r requirements.txt
-done
-systemctl restart telegram-filter rlstg-listener
-echo "✅ Güncellendi: $(date)"
+# indtkp için hazır ve doğrulamalı güncelleme aracı:
+sudo bash /opt/indtkp/deploy/update.sh
 ```
 
-- Ben GitHub'da PR açarım → sen merge edersin → VPS'te **tek komut**: `/opt/bin/guncelle.sh`
-- İstersen Telegram'dan `/guncelle` komutu (Faz 10, opsiyonel)
+Bu araç `main` dalını çeker, önceki commit'i saklar, config/secrets kontrolü yapar ve
+başarısızlıkta kodu geri alır. Canlı config ve ürün verisi checkout dışında kaldığı için
+`stash` veya `skip-worktree` kullanılmaz. otoXtra/rlstg update ve ortak tek-komut kurulum
+aracı, o depolar hazırlandıktan sonra birleştirilecektir.
+
+- Ben GitHub'da PR açarım → sen merge edersin → VPS'te ilgili `update.sh` çalıştırılır.
+- İstersen Telegram'dan `/guncelle` komutu (Faz 10, opsiyonel).
 
 ---
 
@@ -609,25 +598,25 @@ echo "✅ Güncellendi: $(date)"
 | VPS sağlayıcı çöker | Botlar durur | Günlük yedek + `kur.sh` → 10 dk'da taşınır |
 | OOM (RAM yetmez) | Bot/servis ölür | 8 GB + 2 GB swap + `flock` + `MemoryMax` |
 | Çift paylaşım (iki kaynak) | Aynı içerik iki kez | Faz 8: önce tek tüketiciye indir, sonra geçiş |
-| Sırlar sızar | Hesap ele geçer | `.env` 600, repo private, yedek şifreli, `fail2ban` |
+| Sırlar sızar | Hesap ele geçer | env dosyası `root:indtkp 0640`, repo'ya sır koyma, yedek şifreli, `fail2ban` |
 | Yedek parolası kaybı | Yedek açılmaz | Parola sunucu dışında, 2 kopya |
 | Telegram 20 MB limiti | Büyük video işlenemez | Faz 10.3 (Telethon) veya videoyu küçült |
-| `config.json` çakışması | Ayarlar sıfırlanır | `skip-worktree` + `guncelle.sh`'de stash |
+| `config.json` çakışması | Ayarlar sıfırlanır | indtkp canlı config `/etc/indtkp/config.json` altında, repo dışında; update script'i kodu günceller |
 | GitHub Actions tekrar açılır | Ban riski geri gelir | Faz 6.5 kalıcı kapatma + panel kontrolü |
 
 ---
 
 ## 15. Zaman çizelgesi
 
-| Gün | İş | Süre |
+| Sıra | İş | Süre |
 |---|---|---|
-| 1 | Faz 0 + VPS satın al + Faz 1 (kurulum) | 1 saat |
-| 2 | Faz 2 + 3 (kod, venv, sırlar) | 1 saat |
-| 3 | Faz 4 (üç servis) + Faz 5 (kuyruk köprüsü) | 2–3 saat |
-| 4 | Faz 7 (yedek + `kur.sh`) + test geri yükleme | 1,5 saat |
-| 5–11 | Faz 8 paralel çalışma + ölçütler | günde 10 dk kontrol |
-| 12 | Faz 6.5 → Actions kapat | 15 dk |
-| 12+ | Faz 9–10 işletim / iyileştirmeler | sürekli |
+| 1 | indtkp kodu + VPS kurulumu/sır saklama hazırla, PR incele/merge et | bu sohbet |
+| 2 | otoXtra deposunu ayrı sohbette hazırla | sonra |
+| 3 | rlstg deposunu ayrı sohbette hazırla; listener kararını ver | sonra |
+| 4 | Üç depo bağlamı, kuyruk, yedek ve geri alma planını çapraz kontrol et; sadece uygunsa VDS al | VDS öncesi zorunlu |
+| 5 | Ortak VPS kurulumu, secrets girişi, servisleri sırayla başlat | 1–2 saat |
+| 6 | Kabul ölçütleri + şifreli off-site yedek/restore testi | birkaç gün ölçüm |
+| 7 | Actions kapalı kalır; olağan güncelleme `update.sh` ile yapılır | sürekli |
 
 ---
 
@@ -635,14 +624,14 @@ echo "✅ Güncellendi: $(date)"
 
 | # | Dosya | Ne | Risk |
 |---|---|---|---|
-| K1 | `deploy/telegram-filter.service` | VPS yollarına güncelle, `MemoryMax` ekle | Çok düşük |
+| K1 | `deploy/telegram-filter.service` | VPS servisi, `MemoryMax`, güvenlik kısıtları ve SIGTERM kapanışı | ✅ Bu PR'da hazır |
 | K2 | `deploy/rlstg-listener.service` | Yeni (rlstg deposunda) | Düşük |
 | K3 | `rlstg/telegram/telegram_listener.py` | Yeni long-poll listener (~120 satır) | Orta |
 | K4 | `rlstg` worker CLI | `--input/--out-dir` kabul eden sarmalayıcı | Düşük |
 | K5 | `otoxtra/core/orchestrator.py` | `_consume_file_queue_payload()` ekle | Düşük (geri alınabilir) |
 | K6 | `deploy/queue-schema.md` | JSON sözleşmesi (tek kaynak) | Yok |
-| K7 | `deploy/yedekle.sh`, `deploy/kur.sh`, `deploy/guncelle.sh` | Yedek/geçiş/güncelleme | Düşük |
-| K8 | `docs/vds-tasima-plani.md` | **Bu belge** | Yok |
+| K7 | `deploy/install.sh`, `configure-secrets.sh`, `update.sh` + ortak yedek/kur scriptleri | indtkp kurulum, güvenli sır girişi ve kontrollü kod güncellemesi hazır; şifreli off-site yedek ve 3 botluk `kur.sh` diğer depolar bağlanınca tamamlanacak | Kısmi, kalan ortak işler sonra |
+| K8 | `docs/vds-tasima-plani.md` + `docs/indtkp-vps.md` | Üç bot planı + indtkp adım adım VPS kılavuzu | Bu PR'da güncellendi |
 | K9 | (Ops) `indtkp` `/guncelle` komutu | Faz 10.1 | Orta |
 
 > K3 en büyük iş. Alternatif: listener'ı Telethon ile yaz (K3-T) → 20 MB limiti yok,
@@ -661,13 +650,16 @@ echo "✅ Güncellendi: $(date)"
 
 ---
 
-## 18. İlk üç adım (bugün yapılabilir)
+## 18. Sıradaki adımlar (VPS almadan önce)
 
-1. **VPS seç ve al** — 8 GB / 4 vCPU, Ubuntu 24.04, TR lokasyon önerilir.
-2. **`vps-yedek` private deposunu** ayrı bir GitHub hesabında aç + yedek parolasını üret ve sakla.
-3. **Bana "K1 + K5 + K7 + K6"yı hazırla** de → deploy dosyalarını ve kuyruk köprüsünü
-   PR olarak hazırlayayım (hiçbiri çalışan kodu bozmuyor, hepsi geri alınabilir).
-   **K3 (listener)** için karar: Bot API (basit, 20 MB limit) mi, Telethon (2 GB) mi?
+1. Bu depodaki indtkp VPS kurulumunu ve güvenli sır girişini tamamla; PR'ı `main`e al.
+2. Yeni sohbette otoXtra deposunu bağla; aynı mimariye göre VPS hazırlığını yap.
+3. Ardından yeni sohbette rlstg deposunu bağla; K3 listener tercihini (Bot API 20 MB veya Telethon 2 GB) orada netleştir.
+4. Son bir sohbette üç deponun kurulum, sırlar, servisler, dosya kuyruğu, zamanlama, yedek ve geri alma uyumunu birlikte kontrol et.
+5. Ancak çapraz kontrol + şifreli off-site yedek/restore testi tamamlanınca VPS satın al; sonra ortak kurulum komutuyla sırları VPS'te girip servisleri başlat.
+
+**Bu sırada Actions'ı çalıştırma veya yeniden açma yok.** İndtkp için bugün VPS alınması
+istenmiyor; amaç önce üç repo bağlamını tamamlamak ve hiçbir entegrasyon boşluğu bırakmamak.
 
 ---
 

@@ -739,7 +739,13 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
             appstate.RESTARTING = False
             await control_reply(rt, event, "✗ Restart iptal — cursor kalıcılaştırılamadı: " + save_note)
             return
-        # 3) Dispatch yalnızca persist başarıyla bittiyse
+        # VPS'te systemd süreci yönetir; Actions dispatch yok. Önceki durumu kaydet,
+        # Telegram bağlantısını kapat, systemd Restart=always yeni süreci başlatsın.
+        if gitops.is_server_deployment():
+            await control_reply(rt, event, "✅ Cursor kaydedildi. VPS servisi güvenli biçimde yeniden başlatılıyor.")
+            await rt.client.disconnect()
+            return
+        # 3) Actions dispatch yalnızca persist başarıyla bittiyse
         ok, message = await gitops.dispatch_next_run(rt.gh_pat)
         if ok:
             await control_reply(rt, event, "🔄 " + message + "\n" + save_note)
