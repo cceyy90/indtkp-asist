@@ -8,12 +8,13 @@ Ubuntu 22.04 veya 24.04, en az 2 GB RAM (tek başına indtkp için yeterli), SSH
 
 ## İlk kurulum
 
-VPS'in SSH terminalinde aşağıdaki komutları sırayla çalıştır. Depo public olduğu sürece ayrıca GitHub token'ı gerekmez:
+VPS'in SSH terminalinde aşağıdaki komutları sırayla çalıştır. Depo private ise klonlama isteminde GitHub kullanıcı adını ve yalnız bu depoya `Contents: read` yetkili fine-grained PAT'ı gir; PAT'i URL'ye ekleme. Kurulum ayrıca token'ı güvenli güncellemeler için `/etc/indtkp.github.env` dosyasına kaydetmeni ister.
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y git
 sudo git clone https://github.com/cnbrkc/indtkp-asist.git /opt/indtkp
+sudo git -C /opt/indtkp checkout --detach <onaylı-main-SHA>
 sudo bash /opt/indtkp/deploy/install.sh
 ```
 
@@ -26,7 +27,7 @@ Kurulum Ubuntu paketlerini ve Python sanal ortamını yükler, mevcut `config.js
 
 **Telegram kodunu ve parolayı yalnızca kendi VPS terminaline gir. Sohbete, GitHub'a veya birine gönderme.** Oturum değeri `/etc/indtkp.env` dosyasına kaydedilir; dosya `root:indtkp`, `0640` izinlidir.
 
-Kurucu önce `bot.py --check` ile bütün zorunlu sırları ve config'i doğrular; bu geçmeden servisi başlatmaz. Sonra `indtkp.service`'i açılışta başlatılacak şekilde etkinleştirir.
+Kurucu önce token'ı gizli istemde alıp GitHub `main` salt-okunur erişimini doğrular; geçerli token `/etc/indtkp.github.env` içine root:root `0600` ile kaydedilir. Sonra `bot.py --check` ile sır/config doğrulanır. `indtkp.service` Telegram bağlantısını kurup systemd `READY=1` bildirdikten sonra hazır sayılır. Güncellemeler doğrulanmış `main` commit'ini ayrı release dizinine hazırlar, atomik `current` symlink'iyle etkinleştirir ve readiness başarısızsa önceki release'i geri getirir.
 
 ## Çalışma ve komutlar
 
@@ -38,7 +39,7 @@ sudo systemctl stop indtkp          # durdur
 sudo bash /opt/indtkp/deploy/update.sh  # GitHub main'deki son birleştirilmiş kodu güvenli çek
 ```
 
-`update.sh` repo kodunu güncellemeden önce sır/config doğrulaması yapar. Hata varsa eski koda döner; çalışan servis doğrulama başarısızsa yeniden başlatılmaz. Bot ayarları, cursor'lar ve ürün takip listesi Git checkout'unda değil `/etc/indtkp/` altında kalır; dolayısıyla güncelleme veya yeniden kurulum bunları ezmez. Telegram'daki `/restart` komutu cursor'ı kaydedip bağlantıyı kapatır; `systemd Restart=always` servisi yeniden başlatır (Actions çağrısı yapılmaz).
+`/guncelle` yalnızca `admin_user_id` yetkili hesabından çalışır ve kurulu `indtkp-update.path` bir root-owned updater'ı tetikler. Güncelleme sırasında lock alınır; token Git URL'sine/komut satırına/loga yazılmaz ve Telegram servisinin environment'ına verilmez. Eski release, yeni release Telegram'a bağlanıp systemd `READY=1` bildirene kadar saklanır; hata olursa symlink eski release'e çevrilip servis yeniden başlatılır. Sonuç Telegram'a iletilir. SSH yedek yolu: `sudo bash /opt/indtkp/deploy/update.sh`. Telegram'daki `/restart` yalnız cursor'ı kaydedip bağlantıyı kapatır; kod güncellemesi yapmaz.
 
 ## Sır ve ayar yönetimi
 
@@ -47,9 +48,9 @@ sudo bash /opt/indtkp/deploy/update.sh  # GitHub main'deki son birleştirilmiş 
 - Ürün takibi: `/etc/indtkp/product_watches.json`.
 - Bot içi ayar komutları config'i bu yerel kalıcı dosyalara yazar; sunucudan GitHub'a push/token gerekmez.
 - Telegram hesabı oturumu yenilenecekse: `sudo bash /opt/indtkp/deploy/configure-secrets.sh --replace`.
-- Config'i elle değiştirdiysen önce kontrol: `sudo systemd-run --wait --pipe --collect --property=User=indtkp --property=Group=indtkp --property=WorkingDirectory=/opt/indtkp --property=EnvironmentFile=/etc/indtkp.env --property=Environment=DEPLOYMENT_MODE=server /opt/indtkp/.venv/bin/python /opt/indtkp/bot.py --check`.
+- Config'i elle değiştirdiysen önce kontrol: `sudo systemd-run --wait --pipe --collect --property=User=indtkp --property=Group=indtkp --property=WorkingDirectory=/opt/indtkp/current --property=EnvironmentFile=/etc/indtkp.env --property=Environment=DEPLOYMENT_MODE=server /opt/indtkp/current/.venv/bin/python /opt/indtkp/current/bot.py --check`.
 
-**GH_PAT, GitHub Actions token'ı veya deploy key istenmez.** VPS, public GitHub deposundan kodu okur; sırlar yalnızca VPS'te saklanır. `config.json` depodaki başlangıç kopyasıdır; VPS'te botun yazdığı canlı config ayrı `/etc/indtkp/config.json` dosyasındadır.
+GitHub token'ı yalnız özel depodaki `main` kodunu okumak içindir; fine-grained ve repo kapsamlı `Contents: read` izniyle oluştur. `/etc/indtkp.github.env` root:root `0600` korunur ve `/guncelle` bu dosya/token geçerliyse etkinleşir. Token rotasyonu: `sudo bash /opt/indtkp/deploy/configure-github-token.sh --replace`; eski token geçerliliğini yitirmiş olsa bile yeni token onaylanana kadar eski dosya korunur. `config.json` depodaki başlangıç kopyasıdır; canlı config `/etc/indtkp/config.json` dosyasındadır.
 
 ## Güvenli güncelleme ve geri alma
 

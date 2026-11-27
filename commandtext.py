@@ -43,6 +43,7 @@ COMMAND_ANALYZE = "/analiz"
 COMMAND_TEST = "/test"
 COMMAND_ID = "/id"
 COMMAND_RESTART = "/restart"
+COMMAND_UPDATE = "/guncelle"
 COMMAND_WEB_TRACK = "/webtakip"
 
 # Bu katalog tek kaynak olduğu için /komutlar, README tablosu ve BotFather
@@ -89,7 +90,8 @@ COMMAND_DESCRIPTIONS = (
     (COMMAND_TEST, "Hedef gruba deneme mesajı gönderir; sonucu komut sohbetinde bildirir."),
     (COMMAND_ID, "Bulunduğun sohbetin ve kullanıcının kimliğini gösterir."),
     # --- 7) Yönetim ---
-    (COMMAND_RESTART, "Yeni takipçi çalışması başlatır; GH_PAT gerekir."),
+    (COMMAND_RESTART, "Takipçiyi güvenli biçimde yeniden başlatır; VPS'te kodu güncellemez."),
+    (COMMAND_UPDATE, "Birleşmiş main sürümünü VPS'ye güvenli biçimde alır ve sonucu bildirir."),
 )
 _HELP_CATEGORIES = (
     ("**📋 Temel komutlar**", {COMMAND_HELP, COMMAND_START, COMMAND_STATUS, COMMAND_SETTINGS_MENU}),
@@ -98,7 +100,7 @@ _HELP_CATEGORIES = (
     ("**📩 Kişisel bildirim filtreleri (DM)**", {COMMAND_DM_STATUS, COMMAND_DM_FILTER_OPEN, COMMAND_DM_FILTER_CLOSE}),
     ("**🌐 Web ürün takibi**", {COMMAND_WEB_TRACK, "/webtakipac", "/webtakipkapat", "/webtakipler", "/webtakipsil", "/webtakipiptal", "/webtakipyardim"}),
     ("**🛠️ Gelişmiş araçlar**", {COMMAND_SOURCES, COMMAND_SOURCE_TEST, COMMAND_ANALYZE, COMMAND_TEST, COMMAND_ID}),
-    ("**⚙️ Yönetim**", {COMMAND_RESTART}),
+    ("**⚙️ Yönetim**", {COMMAND_RESTART, COMMAND_UPDATE}),
 )
 
 _HELP_LINES: list[str] = []

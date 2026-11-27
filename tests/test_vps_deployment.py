@@ -17,10 +17,28 @@ import commandtext  # noqa: E402
 import gitops  # noqa: E402
 import preflight  # noqa: E402
 import startup  # noqa: E402
+import systemd_notify  # noqa: E402
 from generate_session import write_session_to_env  # noqa: E402
 
 
 class VpsDeploymentTest(unittest.TestCase):
+    def test_notify_ready_requires_telegram_connection(self):
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@indtkp-test"}, clear=False):
+            self.assertFalse(systemd_notify.mark_ready(connected=False))
+            channel = mock.MagicMock()
+            channel.__enter__.return_value = channel
+            with mock.patch.object(systemd_notify.socket, "socket", return_value=channel):
+                self.assertTrue(systemd_notify.mark_ready(connected=True))
+            channel.connect.assert_called_once_with("\0indtkp-test")
+            channel.sendall.assert_called_once_with(
+                b"READY=1\nSTATUS=Telegram connected; listeners initialized",
+            )
+
+    def test_notify_is_noop_without_systemd_socket(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            self.assertFalse(systemd_notify.mark_ready(connected=True))
+
     def test_preflight_points_to_vps_secret_file(self):
         with mock.patch.dict(os.environ, {"DEPLOYMENT_MODE": "server", "GITHUB_ACTIONS": ""}, clear=False):
             self.assertIn("/etc/indtkp.env", preflight.env_file_hint())

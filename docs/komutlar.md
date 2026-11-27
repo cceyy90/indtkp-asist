@@ -16,12 +16,13 @@ Kaynak mesajlarını hedef gruba iletir.
 /kaydet, /iptal — taslağı kaydet / iptal et.
 /analiz — Geçmiş başlıklarını tarar; en çok geçen kelimeleri istatistik olarak verir.
 /kaynaktest — Kaynaklardan son mesajı okuyarak erişimi sınar.
-/durum, /kaynaklar, /test, /id, /restart, /komutlar — durum ve araçlar.
+/durum, /kaynaklar, /test, /id, /restart, /guncelle, /komutlar — durum ve araçlar.
 ```
 
 `/tgfiltreac` ve `/tgfiltrekapat` anında uygulanır ve kaydedilir; tüm liste düzenlemeleri (DM dahil/hariç
-dahil) `/kaydet` seçilene kadar taslakta kalır. `/restart` için
-`GH_PAT` gerekir. Türkçe `I`/`İ` büyük harf yazımları (`/ANALİZ`, `/Iptal` gibi) otomatik eşleşir.
+dahil) `/kaydet` seçilene kadar taslakta kalır. VPS'te `/restart` yalnız yeniden başlatır;
+`/guncelle` yetkili admin için birleştirilmiş `main` kodunu alır (salt-okunur token ve
+rollback ile). Türkçe `I`/`İ` büyük harf yazımları (`/ANALİZ`, `/Iptal` gibi) otomatik eşleşir.
 
 ### Komut temizliği (ekranda yalnızca son mesaj)
 
@@ -69,13 +70,14 @@ dahil) `/kaydet` seçilene kadar taslakta kalır. `/restart` için
 | `/analiz` | Kaynak geçmişindeki başlıkları analiz eder; örnek: /analiz 100 tümü veya /analiz 1000 tcl 65 (eşleşen ürünleri 'ürün adı - fiyat' olarak listeler). |
 | `/test` | Hedef gruba deneme mesajı gönderir; sonucu komut sohbetinde bildirir. |
 | `/id` | Bulunduğun sohbetin ve kullanıcının kimliğini gösterir. |
-| `/restart` | Yeni takipçi çalışması başlatır; GH_PAT gerekir. |
+| `/restart` | Takipçiyi güvenli biçimde yeniden başlatır; kod güncellemesi yapmaz. |
+| `/guncelle` | VPS'te birleştirilmiş `main` sürümünü güvenli uygular; sonucu bildirir. |
 
 **Tamamı virgülle ayrılmış hâli** (BotFather açıklamasına, sabitlenmiş mesaja ya da
 grubun komut menüsüne doğrudan yapıştırabilirsin):
 
 ```text
-/komutlar, /start, /durum, /ayar, /ekle, /cikar, /kaydet, /iptal, /tgfiltreac, /tgfiltrekapat, /dmfiltre, /dmfiltreac, /dmfiltrekapat, /webtakip, /webtakipac, /webtakipkapat, /webtakipler, /webtakipsil, /webtakipiptal, /webtakipyardim, /kaynaklar, /kaynaktest, /analiz, /test, /id, /restart
+/komutlar, /start, /durum, /ayar, /ekle, /cikar, /kaydet, /iptal, /tgfiltreac, /tgfiltrekapat, /dmfiltre, /dmfiltreac, /dmfiltrekapat, /webtakip, /webtakipac, /webtakipkapat, /webtakipler, /webtakipsil, /webtakipiptal, /webtakipyardim, /kaynaklar, /kaynaktest, /analiz, /test, /id, /restart, /guncelle
 ```
 
 #### Kaynak mesaj erişimini test etme

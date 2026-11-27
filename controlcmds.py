@@ -21,6 +21,7 @@ import pollcursor
 import runtimecfg
 import statusreport
 import timefmt
+import updateflow
 from analysis import (
     ANALYSIS_QUERY_MAX_LINES,
     analysis_query_pattern,
@@ -54,6 +55,7 @@ from commandtext import (
     COMMAND_HELP,
     COMMAND_ID,
     COMMAND_RESTART,
+    COMMAND_UPDATE,
     COMMAND_SETTINGS_SAVE,
     COMMAND_SOURCES,
     COMMAND_START,
@@ -724,6 +726,18 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
             f'  "control_chat": {event.chat_id},\n'
             f'  "admin_user_id": {event.sender_id}'
         )
+    elif command == COMMAND_UPDATE:
+        if not gitops.is_server_deployment():
+            await control_reply(rt, event, "ℹ️ /guncelle yalnızca VPS servisinde kullanılabilir.")
+            return
+        queued, message, request_id = updateflow.enqueue_update(event.chat_id, event.sender_id)
+        if queued:
+            await control_reply(
+                rt, event,
+                f"⏳ {message}\nİstek: {request_id[:12]} — sonuç güncelleme tamamlanınca Telegram'dan bildirilecek.",
+            )
+        else:
+            await control_reply(rt, event, "⚠️ " + message)
     elif command == COMMAND_RESTART:
         if gitops.is_server_deployment():
             ok_save = await lifecycle.request_user_restart(

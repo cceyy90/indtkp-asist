@@ -1,0 +1,206 @@
+"""Unprivileged Telegram side of the root-owned, path-triggered updater."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+STATE_DIR = Path(os.environ.get("INDTKP_STATE_DIR", "/etc/indtkp"))
+REQUEST_FILE = STATE_DIR / "update-request.json"
+STATUS_FILE = STATE_DIR / "update-status.json"
+LOCK_FILE = STATE_DIR / "update.lock"
+NOTIFY_LOCK = STATE_DIR / "update-notify.lock"
+GITHUB_SECRET_FILE = Path(os.environ.get("INDTKP_GITHUB_SECRET_FILE", "/etc/indtkp.github.env"))
+UPDATE_PATH_UNIT = Path(os.environ.get("INDTKP_UPDATE_PATH_UNIT", "/etc/systemd/system/indtkp-update.path"))
+TERMINAL_STATES = {"succeeded", "failed"}
+
+
+def _atomic_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_name, 0o640)
+        if os.geteuid() == 0:
+            try:
+                import grp
+                group = grp.getgrnam("indtkp")
+                os.chown(temp_name, 0, group.gr_gid)
+            except (KeyError, OSError):
+                pass
+        os.replace(temp_name, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+def read_status() -> dict[str, Any] | None:
+    try:
+        value = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]:
+    """Queue one fixed update request; no shell command or ref comes from Telegram."""
+    if not GITHUB_SECRET_FILE.is_file():
+        return False, "GitHub erişim sırrı ayarlı değil. SSH ile configure-github-token.sh çalıştırılmalı.", None
+    try:
+        secret_stat = GITHUB_SECRET_FILE.stat()
+    except OSError:
+        return False, "GitHub erişim sırrı okunamıyor; root dosya izinlerini kontrol edin.", None
+    if secret_stat.st_mode & 0o077:
+        return False, "GitHub token dosya izinleri güvenli değil; SSH ile configure-github-token.sh --replace çalıştırın.", None
+    if not UPDATE_PATH_UNIT.is_file():
+        return False, "VPS güncelleme servisi kurulu değil; install.sh kurulumu tamamlanmalı.", None
+    try:
+        chat = int(chat_id)
+        sender = int(sender_id)
+    except (TypeError, ValueError):
+        return False, "Komut sohbeti doğrulanamadı; güncelleme isteği oluşturulmadı.", None
+    if chat == 0 or sender == 0:
+        return False, "Komut sohbeti doğrulanamadı; güncelleme isteği oluşturulmadı.", None
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o660)
+    except OSError:
+        return False, "Güncelleme kilidine erişilemiyor; VPS yapılandırmasını kontrol edin.", None
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, "Başka bir güncelleme zaten çalışıyor. Tamamlanmasını bekleyin.", None
+        if REQUEST_FILE.exists():
+            return False, "Bir güncelleme isteği zaten sırada. Lütfen bekleyin.", None
+        previous = read_status() or {}
+        if previous.get("status") in {"queued", "running"}:
+            return False, "Başka bir güncelleme zaten çalışıyor. Tamamlanmasını bekleyin.", None
+        request_id = uuid.uuid4().hex
+        payload = {
+            "request_id": request_id,
+            "chat_id": chat,
+            "requested_by": sender,
+            "created_at": int(time.time()),
+        }
+        _atomic_json(STATUS_FILE, {**payload, "status": "queued", "message": "İstek alındı.", "notified": False})
+        try:
+            _atomic_json(REQUEST_FILE, payload)
+        except OSError:
+            _atomic_json(STATUS_FILE, {**payload, "status": "failed", "message": "Güncelleme isteği kuyruğa yazılamadı.", "notified": True})
+            raise
+        return True, "Güncelleme isteği güvenli şekilde kuyruğa alındı.", request_id
+    except OSError:
+        return False, "Güncelleme isteği güvenli şekilde yazılamadı.", None
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def update_status_from_cli() -> int:
+    """Small, argument-safe state writer for the privileged updater script."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("status", choices=("running", "succeeded", "failed"))
+    parser.add_argument("--message", required=True)
+    parser.add_argument("--old-rev", default="")
+    parser.add_argument("--new-rev", default="")
+    parser.add_argument("--request-id", default="")
+    args = parser.parse_args()
+    previous = read_status() or {}
+    if not args.request_id or previous.get("request_id") != args.request_id:
+        # Manual SSH updates do not alter Telegram notification state.
+        return 0
+    if args.status == "running" and previous.get("status") not in {"queued", "running"}:
+        return 0
+    updated = dict(previous)
+    updated.update({
+        "status": args.status,
+        "message": args.message[:500],
+        "updated_at": int(time.time()),
+        "old_rev": args.old_rev[:40],
+        "new_rev": args.new_rev[:40],
+    })
+    try:
+        _atomic_json(STATUS_FILE, updated)
+    except OSError:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(update_status_from_cli())
+
+
+async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
+    """Send a terminal update result after Telegram is connected, including after restart."""
+    import asyncio
+
+    while True:
+        status = read_status()
+        if status and status.get("status") in TERMINAL_STATES and not status.get("notified"):
+            lock_fd = None
+            try:
+                lock_fd = os.open(NOTIFY_LOCK, os.O_CREAT | os.O_RDWR, 0o660)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    await asyncio.sleep(interval)
+                    continue
+                # Re-read after claiming the notifier lock; another process may have sent it.
+                status = read_status()
+                if not status or status.get("status") not in TERMINAL_STATES or status.get("notified"):
+                    await asyncio.sleep(interval)
+                    continue
+                chat_id = int(status.get("chat_id") or status.get("requested_by") or 0)
+                if not chat_id:
+                    status["notified"] = True
+                    _atomic_json(STATUS_FILE, status)
+                    continue
+                icon = "✅" if status["status"] == "succeeded" else "❌"
+                revision = str(status.get("new_rev") or "")[:12]
+                detail = str(status.get("message") or "Güncelleme tamamlandı.")[:500]
+                text = f"{icon} indtkp güncellemesi: {detail}"
+                if revision and status["status"] == "succeeded":
+                    text += f"\nSürüm: {revision}"
+                try:
+                    await client.send_message(chat_id, text)
+                except Exception:
+                    # Keep it pending; the next pass/restart retries without logging secrets.
+                    await asyncio.sleep(interval)
+                    continue
+                status["notified"] = True
+                _atomic_json(STATUS_FILE, status)
+            except OSError:
+                await asyncio.sleep(interval)
+            finally:
+                if lock_fd is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lock_fd)
+        await asyncio.sleep(interval)

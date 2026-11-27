@@ -1,0 +1,22 @@
+[Unit]
+Description=Apply a validated indtkp update requested by an authorized Telegram admin
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/opt/indtkp/.git
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+WorkingDirectory=/opt/indtkp
+EnvironmentFile=/etc/indtkp.github.env
+Environment=PYTHONUNBUFFERED=1
+Environment=INDTKP_STATE_DIR=/etc/indtkp
+ExecStart=/opt/indtkp/deploy/update.sh --telegram
+TimeoutStartSec=40min
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/indtkp /etc/indtkp /run/lock
