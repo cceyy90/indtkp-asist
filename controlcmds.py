@@ -16,6 +16,7 @@ import botapi
 import chatresolve
 import dm_filters
 import gitops
+import lifecycle
 import pollcursor
 import runtimecfg
 import statusreport
@@ -724,34 +725,30 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
             f'  "admin_user_id": {event.sender_id}'
         )
     elif command == COMMAND_RESTART:
-        # Yalnızca bilinçli /restart’ta cursor yedeği — otomatik restart değil
-        appstate.RESTARTING = True
-        # 1) Uçuş drain — yeni mesajlar RESTARTING bayrağıyla zaten bekletiliyor
-        drain_deadline = time.time() + 6
-        while time.time() < drain_deadline and (appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks):
-            await asyncio.sleep(0.2)
-        if appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks:
-            log.warning("Restart drain %ss doldu — %s uçuş + %s poll görevi kaldı; mevcut ardışık cursor ile yedek alınıyor.",
-                        6, len(appstate.SOURCE_IN_FLIGHT), len(rt.poll_delivery_tasks))
-        # 2) Tek toplu persist (mevcut atomic_write_json + GIT_WRITE_LOCK yolunu kullan)
-        ok_save, save_note = await pollcursor.cursor_persist_for_restart(rt.store)
-        if not ok_save:
-            appstate.RESTARTING = False
-            await control_reply(rt, event, "✗ Restart iptal — cursor kalıcılaştırılamadı: " + save_note)
-            return
-        # VPS'te systemd süreci yönetir; Actions dispatch yok. Önceki durumu kaydet,
-        # Telegram bağlantısını kapat, systemd Restart=always yeni süreci başlatsın.
         if gitops.is_server_deployment():
-            await control_reply(rt, event, "✅ Cursor kaydedildi. VPS servisi güvenli biçimde yeniden başlatılıyor.")
-            await rt.client.disconnect()
+            ok_save = await lifecycle.request_user_restart(
+                rt,
+                lambda: control_reply(
+                    rt, event,
+                    "✅ Cursor kaydedildi. VPS servisi güvenli biçimde yeniden başlatılıyor.",
+                ),
+            )
+            if not ok_save:
+                await control_reply(rt, event, "✗ Restart iptal — cursor kalıcılaştırılamadı; mevcut bot çalışmaya devam ediyor.")
             return
-        # 3) Actions dispatch yalnızca persist başarıyla bittiyse
+
+        # Actions handoff continues to use the same serialized cursor preparation.
+        ok_save = await lifecycle.prepare_scheduled_restart(rt)
+        if not ok_save:
+            await control_reply(rt, event, "✗ Restart iptal — cursor kalıcılaştırılamadı; mevcut bot çalışmaya devam ediyor.")
+            return
         ok, message = await gitops.dispatch_next_run(rt.gh_pat)
         if ok:
-            await control_reply(rt, event, "🔄 " + message + "\n" + save_note)
+            await control_reply(rt, event, "🔄 " + message + "\n" + getattr(rt, "shutdown_note", "Cursor yedeği alındı."))
         else:
+            rt.shutdown_prepared = False
             appstate.RESTARTING = False
-            await control_reply(rt, event, "⚠️ " + message + "\n" + save_note + "\nCursor yedeği alındı ama yeni çalışma başlatılamadı; mevcut süreç çalışmaya devam ediyor.")
+            await control_reply(rt, event, "⚠️ " + message + "\n" + getattr(rt, "shutdown_note", "Cursor yedeği alındı.") + "\nCursor yedeği alındı ama yeni çalışma başlatılamadı; mevcut süreç çalışmaya devam ediyor.")
     elif command == COMMAND_HELP:
         await control_reply(rt, event, HELP_TEXT)
     elif command == COMMAND_WEB_TRACK:

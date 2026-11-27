@@ -48,27 +48,89 @@ async def private_status_changed(rt: Runtime, status: str, detail: str) -> None:
         log.warning("Özel komut durum uyarısı gruba gönderilemedi: %s", type(exc).__name__)
 
 
-async def prepare_scheduled_restart(rt: Runtime) -> bool:
-    """Planlı yenilemeden önce yeni mesaj almayı durdurur (RESTARTING), uçuştaki işleri kısa süre bekler ve imleçleri kaydeder."""
-    appstate.RESTARTING = True
-    drain_deadline = time.time() + 6
-    while time.time() < drain_deadline and (appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks):
-        await asyncio.sleep(0.2)
-    if appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks:
-        log.warning("Otomatik restart drain %ss doldu — %s uçuş + %s poll görevi kaldı; güvenli cursor kaydedilip yenileme sürüyor.",
-                    6, len(appstate.SOURCE_IN_FLIGHT), len(rt.poll_delivery_tasks))
-    ok_save, save_note = await pollcursor.cursor_persist_for_restart(rt.store)
-    if not ok_save:
-        appstate.RESTARTING = False
-        log.error("Otomatik restart cursor kaydı başarısız; mevcut süreç dinlemeye devam edecek: %s", save_note)
+async def prepare_scheduled_restart(rt: Runtime, *, drain_timeout: float = 6.0) -> bool:
+    """Stop intake, drain bounded in-flight work, then persist one conservative cursor snapshot."""
+    lock = getattr(rt, "shutdown_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        rt.shutdown_lock = lock
+    async with lock:
+        if getattr(rt, "shutdown_prepared", False):
+            return True
+        appstate.RESTARTING = True
+        deadline = time.monotonic() + max(0.0, drain_timeout)
+        while time.monotonic() < deadline and (appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks):
+            await asyncio.sleep(0.2)
+        in_flight = len(appstate.SOURCE_IN_FLIGHT)
+        poll_tasks = len(rt.poll_delivery_tasks)
+        if in_flight or poll_tasks:
+            log.warning("Restart drain %.0fs doldu — %s uçuş + %s poll görevi kaldı; muhafazakâr cursor kaydediliyor.",
+                        drain_timeout, in_flight, poll_tasks)
+        try:
+            ok_save, save_note = await pollcursor.cursor_persist_for_restart(rt.store)
+        except Exception as exc:  # noqa: BLE001 - don't disconnect after a failed cursor write
+            ok_save, save_note = False, f"{type(exc).__name__}: {exc}"
+        rt.shutdown_note = save_note
+        if not ok_save:
+            # Once systemd has requested termination, keep intake stopped even if
+            # a concurrent /restart attempt also fails to persist the cursor.
+            if not getattr(rt, "sigterm_requested", False):
+                appstate.RESTARTING = False
+            log.error("Restart cursor kaydı başarısız; mevcut süreç çalışmaya devam edecek: %s", save_note)
+            return False
+        rt.shutdown_prepared = True
+        log.info("Restart cursor kaydedildi: %s", save_note)
+        return True
+
+
+async def _disconnect_and_signal_restart(rt: Runtime) -> None:
+    """Attempt one Telegram disconnect and always wake main to exit for systemd restart."""
+    try:
+        client = rt.client
+        is_connected = getattr(client, "is_connected", None)
+        if not callable(is_connected) or is_connected():
+            await client.disconnect()
+    except Exception as exc:  # noqa: BLE001 - main exits so systemd can restart
+        log.error("Telegram disconnect failed after cursor persistence: %s: %s",
+                  type(exc).__name__, exc)
+    finally:
+        event = getattr(rt, "restart_exit_event", None)
+        if event is None:
+            event = asyncio.Event()
+            rt.restart_exit_event = event
+        event.set()
+
+
+async def disconnect_after_scheduled_restart(rt: Runtime) -> None:
+    """SIGTERM and /restart share one disconnect attempt after successful preparation."""
+    if not getattr(rt, "shutdown_prepared", False):
+        raise RuntimeError("restart exit requested before cursor preparation succeeded")
+    task = getattr(rt, "restart_disconnect_task", None)
+    if task is None:
+        task = asyncio.create_task(_disconnect_and_signal_restart(rt))
+        rt.restart_disconnect_task = task
+    await asyncio.shield(task)
+
+
+async def request_user_restart(rt: Runtime, confirmation: Callable[[], Any] | None = None,
+                               *, confirmation_timeout: float = 5.0) -> bool:
+    """Best-effort confirmation; if cursor preparation succeeded, process exit follows."""
+    if not await prepare_scheduled_restart(rt):
         return False
-    log.info("Otomatik restart cursor'ı kaydedildi: %s", save_note)
+    if confirmation is not None:
+        try:
+            await asyncio.wait_for(confirmation(), timeout=max(0.0, confirmation_timeout))
+        except Exception as exc:  # noqa: BLE001 - confirmation isn't a shutdown prerequisite
+            log.warning("Restart confirmation could not be delivered (%s): %s", type(exc).__name__, exc)
+    await disconnect_after_scheduled_restart(rt)
     return True
 
 
 async def resume_after_scheduled_restart_failure(rt: Runtime) -> None:
     """Yeni çalışma başlatılamazsa mevcut süreçte dinlemeye devam eder (RESTARTING kapatılır)."""
-    appstate.RESTARTING = False
+    rt.shutdown_prepared = False
+    if not getattr(rt, "sigterm_requested", False):
+        appstate.RESTARTING = False
     log.warning("Yeni çalışma başlatılamadı; mevcut süreç kaynakları dinlemeye devam edecek.")
 
 
