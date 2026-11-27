@@ -25,7 +25,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends git python3 python3-venv python3-pip ca-certificates
+apt-get install -y --no-install-recommends git python3 python3-venv python3-pip ca-certificates sudo
 
 if ! getent group "$SERVICE_USER" >/dev/null; then groupadd --system "$SERVICE_USER"; fi
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -44,9 +44,10 @@ fi
 chown "$SERVICE_USER":"$SERVICE_USER" "$STATE_DIR"
 find "$STATE_DIR" -maxdepth 1 -type f -exec chown "$SERVICE_USER":"$SERVICE_USER" {} +
 find "$STATE_DIR" -maxdepth 1 -type f -exec chmod 0640 {} +
-if [[ ! -e "$STATE_DIR/update.lock" ]]; then
-  install -o root -g "$SERVICE_USER" -m 0660 /dev/null "$STATE_DIR/update.lock"
-fi
+# Runtime lock lives outside the bot-writable state directory. tmpfiles recreates
+# its root-owned parent/file on every boot; the bot can flock but not replace them.
+install -o root -g root -m 0644 "$APP_DIR/deploy/indtkp-tmpfiles.conf" /etc/tmpfiles.d/indtkp.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/indtkp.conf
 if [[ ! -e "$STATE_DIR/update-notify.lock" ]]; then
   install -o root -g "$SERVICE_USER" -m 0660 /dev/null "$STATE_DIR/update-notify.lock"
 fi
@@ -87,6 +88,25 @@ fi
 # Kept separate from the Telegram service environment: root updater only; token is
 # read-only, never stored in the remote URL, and never passed to the bot process.
 bash "$APP_DIR/deploy/configure-github-token.sh"
+
+# Narrow sudo bridge: indtkp may invoke only this root helper with no arguments.
+ROTATE_HELPER="$APP_DIR/current/deploy/rotate-github-token.sh"
+ROTATE_LAUNCHER="$APP_DIR/deploy/indtkp-rotate-github-token"
+if [[ ! -f "$ROTATE_HELPER" || ! -f "$ROTATE_LAUNCHER" ]]; then
+  echo "Missing token rotation helper: $ROTATE_HELPER" >&2
+  exit 1
+fi
+chown root:root "$ROTATE_HELPER"
+chmod 0755 "$ROTATE_HELPER"
+install -o root -g root -m 0755 "$ROTATE_LAUNCHER" /usr/local/sbin/indtkp-rotate-github-token
+sudoers_tmp=$(mktemp /etc/sudoers.d/.indtkp-token-rotate.XXXXXX)
+trap 'rm -f -- "$sudoers_tmp"' EXIT
+printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/indtkp-rotate-github-token ""\n' "$SERVICE_USER" > "$sudoers_tmp"
+chown root:root "$sudoers_tmp"
+chmod 0440 "$sudoers_tmp"
+visudo -cf "$sudoers_tmp" >/dev/null
+mv -f -- "$sudoers_tmp" /etc/sudoers.d/indtkp-token-rotate
+trap - EXIT
 
 install -o root -g root -m 0644 "$APP_DIR/deploy/telegram-filter.service" /etc/systemd/system/indtkp.service
 install -o root -g root -m 0644 "$APP_DIR/deploy/indtkp-update.service" /etc/systemd/system/indtkp-update.service

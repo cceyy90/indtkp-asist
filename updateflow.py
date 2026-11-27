@@ -1,6 +1,7 @@
 """Unprivileged Telegram side of the root-owned, path-triggered updater."""
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import os
@@ -12,12 +13,15 @@ from typing import Any
 
 STATE_DIR = Path(os.environ.get("INDTKP_STATE_DIR", "/etc/indtkp"))
 REQUEST_FILE = STATE_DIR / "update-request.json"
+PROCESSING_FILE = STATE_DIR / "update-request.processing.json"
+TRANSACTION_FILE = STATE_DIR / "update-transaction.json"
 STATUS_FILE = STATE_DIR / "update-status.json"
-LOCK_FILE = STATE_DIR / "update.lock"
+LOCK_FILE = Path(os.environ.get("INDTKP_UPDATE_LOCK_FILE", "/run/lock/indtkp/update.lock"))
 NOTIFY_LOCK = STATE_DIR / "update-notify.lock"
 GITHUB_SECRET_FILE = Path(os.environ.get("INDTKP_GITHUB_SECRET_FILE", "/etc/indtkp.github.env"))
 UPDATE_PATH_UNIT = Path(os.environ.get("INDTKP_UPDATE_PATH_UNIT", "/etc/systemd/system/indtkp-update.path"))
 TERMINAL_STATES = {"succeeded", "failed"}
+_REAL_ASYNC_SLEEP = asyncio.sleep
 
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:
@@ -61,6 +65,41 @@ def read_status() -> dict[str, Any] | None:
         return None
 
 
+def try_acquire_maintenance_lock() -> tuple[int | None, str | None]:
+    """Claim the shared update/restart/token-rotation lock without waiting."""
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o660)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            os.close(lock_fd)
+        except (UnboundLocalError, OSError):
+            pass
+        return None, "Başka bir bakım işlemi (güncelleme, yeniden başlatma veya token yenileme) çalışıyor."
+    except OSError:
+        return None, "Bakım kilidine erişilemiyor; VPS izinlerini kontrol edin."
+    if REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists():
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        return None, "Güncelleme isteği sırada veya kurtarma bekliyor. Önce tamamlanmasını bekleyin."
+    status = read_status() or {}
+    if status.get("status") in {"queued", "running"}:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        return None, "Güncelleme zaten sırada veya çalışıyor. Önce tamamlanmasını bekleyin."
+    return lock_fd, None
+
+
+def release_maintenance_lock(lock_fd: int | None) -> None:
+    if lock_fd is None:
+        return
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
 def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]:
     """Queue one fixed update request; no shell command or ref comes from Telegram."""
     if not GITHUB_SECRET_FILE.is_file():
@@ -91,8 +130,8 @@ def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False, "Başka bir güncelleme zaten çalışıyor. Tamamlanmasını bekleyin.", None
-        if REQUEST_FILE.exists():
-            return False, "Bir güncelleme isteği zaten sırada. Lütfen bekleyin.", None
+        if REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists():
+            return False, "Bir güncelleme isteği zaten sırada veya kurtarma bekliyor. Lütfen bekleyin.", None
         previous = read_status() or {}
         if previous.get("status") in {"queued", "running"}:
             return False, "Başka bir güncelleme zaten çalışıyor. Tamamlanmasını bekleyin.", None
@@ -157,8 +196,6 @@ if __name__ == "__main__":
 
 async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
     """Send a terminal update result after Telegram is connected, including after restart."""
-    import asyncio
-
     while True:
         status = read_status()
         if status and status.get("status") in TERMINAL_STATES and not status.get("notified"):
@@ -168,12 +205,12 @@ async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    await asyncio.sleep(interval)
+                    await _REAL_ASYNC_SLEEP(interval)
                     continue
                 # Re-read after claiming the notifier lock; another process may have sent it.
                 status = read_status()
                 if not status or status.get("status") not in TERMINAL_STATES or status.get("notified"):
-                    await asyncio.sleep(interval)
+                    await _REAL_ASYNC_SLEEP(interval)
                     continue
                 chat_id = int(status.get("chat_id") or status.get("requested_by") or 0)
                 if not chat_id:
@@ -190,12 +227,12 @@ async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
                     await client.send_message(chat_id, text)
                 except Exception:
                     # Keep it pending; the next pass/restart retries without logging secrets.
-                    await asyncio.sleep(interval)
+                    await _REAL_ASYNC_SLEEP(interval)
                     continue
                 status["notified"] = True
                 _atomic_json(STATUS_FILE, status)
             except OSError:
-                await asyncio.sleep(interval)
+                await _REAL_ASYNC_SLEEP(interval)
             finally:
                 if lock_fd is not None:
                     try:
@@ -203,4 +240,4 @@ async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
                     except OSError:
                         pass
                     os.close(lock_fd)
-        await asyncio.sleep(interval)
+        await _REAL_ASYNC_SLEEP(interval)

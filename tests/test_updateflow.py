@@ -29,6 +29,8 @@ class UpdateFlowTest(unittest.TestCase):
         self.patches = [
             mock.patch.object(updateflow, "STATE_DIR", self.state),
             mock.patch.object(updateflow, "REQUEST_FILE", self.state / "update-request.json"),
+            mock.patch.object(updateflow, "PROCESSING_FILE", self.state / "update-request.processing.json"),
+            mock.patch.object(updateflow, "TRANSACTION_FILE", self.state / "update-transaction.json"),
             mock.patch.object(updateflow, "STATUS_FILE", self.state / "update-status.json"),
             mock.patch.object(updateflow, "LOCK_FILE", self.state / "update.lock"),
             mock.patch.object(updateflow, "NOTIFY_LOCK", self.state / "update-notify.lock"),

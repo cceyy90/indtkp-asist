@@ -18,9 +18,25 @@ log = logging.getLogger("telegram-filter")
 
 
 def is_control_event(rt: Runtime, event: events.NewMessage.Event) -> bool:
-    """Komut yalnızca kontrol sohbetinden gelirse işlenir."""
+    """Komut yalnızca kontrol sohbetinden gelir; token yenileme admin DM'i de kabul edilir."""
     if isinstance(event, PrivateControlEvent):
         return config_flag(rt.store.config.get("private_control"), False)
+    try:
+        direct_private_admin = (
+            int(event.chat_id) == int(event.sender_id)
+            and int(event.sender_id) in (appstate.ADMIN_IDS | {appstate.SELF_ID})
+        )
+    except (AttributeError, TypeError, ValueError):
+        direct_private_admin = False
+    if direct_private_admin:
+        raw = str(getattr(event, "raw_text", "") or "").strip()
+        command = raw.split(maxsplit=1)[0].casefold() if raw else ""
+        pending = getattr(rt, "token_rotation_state", None)
+        if command == "/tokenyenile" or (
+            pending and pending.get("admin_id") == int(event.sender_id)
+            and pending.get("chat_id") == int(event.chat_id)
+        ):
+            return True
     if config_flag(rt.store.config.get("private_control"), False):
         return event.chat_id == appstate.SELF_ID  # emergency fallback, not the offer group
     return event.chat_id in appstate.CONTROL_IDS

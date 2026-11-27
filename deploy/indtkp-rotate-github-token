@@ -1,0 +1,6 @@
+#!/bin/sh
+# Fixed, root-owned sudoers entry; token rotation implementation comes from
+# the currently activated root-owned release. No arguments are accepted.
+set -eu
+[ "$#" -eq 0 ] || exit 4
+exec /bin/bash /opt/indtkp/current/deploy/rotate-github-token.sh

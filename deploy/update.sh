@@ -2,6 +2,7 @@
 # Stage a release, validate it, atomically activate it, and restore the previous
 # release if the systemd service does not report Telegram-ready.
 set -euo pipefail
+unset GH_READ_TOKEN GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_CURL_VERBOSE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF GIT_TRACE_SETUP GIT_TRACE_SHALLOW
 APP_DIR=/opt/indtkp
 STATE_DIR=/etc/indtkp
 ENV_FILE=/etc/indtkp.env
@@ -12,8 +13,9 @@ RELEASES="$APP_DIR/releases"
 CURRENT="$APP_DIR/current"
 REQUEST="$STATE_DIR/update-request.json"
 PROCESSING="$STATE_DIR/update-request.processing.json"
-STATE_WRITER="$APP_DIR/updateflow.py"
-ASKPASS="$APP_DIR/deploy/git-askpass.sh"
+TRANSACTION_FILE="$STATE_DIR/update-transaction.json"
+STATE_WRITER="$APP_DIR/current/updateflow.py"
+ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 MODE=${1:-manual}
 if [[ "$MODE" != manual && "$MODE" != --telegram ]]; then
   echo "Usage: bash $APP_DIR/deploy/update.sh [--telegram]" >&2
@@ -26,12 +28,8 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   echo "Run with sudo: sudo bash $APP_DIR/deploy/update.sh" >&2
   exit 1
 fi
-if [[ ! -d "$APP_DIR/.git" || ! -s "$ENV_FILE" || ! -s "$TOKEN_FILE" || -L "$TOKEN_FILE" || ! -x "$ASKPASS" ]]; then
-  echo "Update prerequisites missing (Git checkout, Telegram env, GitHub read token, or askpass helper)." >&2
-  exit 1
-fi
-if [[ $(stat -c '%u:%g:%a' "$TOKEN_FILE") != "0:0:600" ]]; then
-  echo "Refusing unsafe GitHub token file; expected root:root 0600." >&2
+if [[ ! -d "$APP_DIR/.git" || ! -s "$ENV_FILE" || ! -x "$ASKPASS" ]]; then
+  echo "Update prerequisites missing (Git checkout, Telegram env, or askpass helper)." >&2
   exit 1
 fi
 if [[ ! -L "$CURRENT" || ! -d "$RELEASES" ]]; then
@@ -49,28 +47,54 @@ if [[ -n "$(git -C "$APP_DIR" status --porcelain)" ]]; then
 fi
 
 mkdir -p "$STATE_DIR" "$RELEASES"
-exec 9>"$STATE_DIR/update.lock"
+LOCK_FILE=/run/lock/indtkp/update.lock
+if [[ -L /run/lock/indtkp || ! -d /run/lock/indtkp || -L "$LOCK_FILE" || ! -f "$LOCK_FILE" ]]; then
+  echo "Refusing unsafe/missing shared maintenance lock: $LOCK_FILE" >&2
+  exit 1
+fi
+if [[ $(stat -c '%u:%g:%a' "$LOCK_FILE") != "0:$(getent group indtkp | cut -d: -f3):660" ]]; then
+  echo "Refusing maintenance lock with unexpected owner or mode." >&2
+  exit 1
+fi
+exec 9>>"$LOCK_FILE"
 if ! flock -w 1800 9; then
   echo "Another deployment is still running; update lock timed out." >&2
   exit 1
 fi
+# The shared lock makes any leftover staging directories stale (e.g. power loss).
+find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -name '.stage-*' -exec rm -rf -- {} +
 
 request_id=""
 request_chat=""
+ACTIVE_REQUEST=""
 old_rev=$(git -C "$APP_DIR" rev-parse HEAD)
 new_rev=""
 old_target=$(readlink -f "$CURRENT")
+if [[ "$old_target" == "$RELEASES"/* ]]; then
+  old_rev=$(basename "$old_target")
+fi
 new_target=""
 stage=""
 switched=0
 candidate_created=0
 
+remove_active_request() {
+  if [[ -n "$ACTIVE_REQUEST" ]]; then
+    rm -f -- "$ACTIVE_REQUEST"
+  fi
+}
+
 if [[ "$telegram" == true ]]; then
-  if [[ ! -s "$REQUEST" ]]; then
-    echo "No Telegram update request is queued." >&2
+  if [[ -s "$REQUEST" && ! -e "$PROCESSING" ]]; then
+    ACTIVE_REQUEST="$REQUEST"
+  elif [[ ! -e "$REQUEST" && -s "$PROCESSING" ]]; then
+    # Recover a request left by an older updater version after reboot.
+    ACTIVE_REQUEST="$PROCESSING"
+  else
+    echo "No unique queued Telegram request exists; refusing ambiguous recovery." >&2
     exit 1
   fi
-  readarray -t request_fields < <(python3 - "$REQUEST" <<'PY'
+  readarray -t request_fields < <(python3 - "$ACTIVE_REQUEST" <<'PY'
 import json, re, sys
 try:
     data = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -90,7 +114,21 @@ PY
   fi
   request_id=${request_fields[0]}
   request_chat=${request_fields[1]}
-  mv -- "$REQUEST" "$PROCESSING"
+  if python3 - "$STATE_DIR/update-status.json" "$request_id" <<'PY'
+import json, sys
+try:
+    status = json.load(open(sys.argv[1], encoding="utf-8"))
+    raise SystemExit(0 if status.get("request_id") == sys.argv[2] and status.get("status") in {"succeeded", "failed"} else 1)
+except (OSError, ValueError, TypeError):
+    raise SystemExit(1)
+PY
+  then
+    if [[ ! -e "$TRANSACTION_FILE" ]]; then
+      remove_active_request
+      echo "Completed Telegram request cleanup recovered."
+      exit 0
+    fi
+  fi
   python3 "$STATE_WRITER" running --request-id "$request_id" --old-rev "$old_rev" \
     --message "Güncelleme başladı; etkin sürüm korunuyor." || true
 fi
@@ -129,8 +167,9 @@ rollback_and_fail() {
     rm -rf -- "$new_target"
     candidate_created=0
   fi
+  rm -f -- "$TRANSACTION_FILE"
   set_result failed "$message"
-  rm -f -- "$PROCESSING"
+  remove_active_request
   echo "$message" >&2
   if [[ "$rollback_ok" != true ]]; then
     systemctl --no-pager --full status "$SERVICE" || true
@@ -138,6 +177,93 @@ rollback_and_fail() {
   exit 1
 }
 
+recover_interrupted_switch() {
+  [[ -s "$TRANSACTION_FILE" ]] || return 0
+  mapfile -t txn_fields < <(python3 - "$TRANSACTION_FILE" <<'PY'
+import json, re, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    fields = [str(data.get(key, "")) for key in ("request_id", "old_target", "new_target", "new_rev")]
+    rid, old, new, rev = fields
+    if (not re.fullmatch(r"[0-9a-f]{32}", rid) or
+        not re.fullmatch(r"[0-9a-f]{40}", rev) or
+        new != "/opt/indtkp/releases/" + rev or
+        not old.startswith("/opt/indtkp/releases/") or
+        not re.fullmatch(r"[0-9a-f]{40}", old.rsplit("/", 1)[-1])):
+        raise ValueError
+    print("\n".join(fields))
+except Exception:
+    raise SystemExit(1)
+PY
+  )
+  if (( ${#txn_fields[@]} != 4 )) || [[ "${txn_fields[0]}" != "$request_id" ]]; then
+    set_result failed "Önceki güncelleme işleminin journal'ı okunamadı; otomatik release değişikliği yapılmadı. SSH ile kurtarma kontrolü gerekli."
+    remove_active_request
+    echo "Invalid update transaction journal; active release left untouched." >&2
+    exit 1
+  fi
+  local txn_old=${txn_fields[1]} txn_new=${txn_fields[2]} txn_rev=${txn_fields[3]}
+  local active
+  active=$(readlink -f "$CURRENT")
+  if [[ "$active" == "$txn_new" ]]; then
+    if ! systemctl is-active --quiet "$SERVICE"; then
+      systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+      if ! systemctl restart "$SERVICE"; then
+        local restore_link="$APP_DIR/.current.recover.$$"
+        ln -s "$txn_old" "$restore_link"
+        mv -Tf -- "$restore_link" "$CURRENT"
+        systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+        local msg="Kesinti sonrası yeni sürüm Telegram-ready olmadı; eski release geri seçildi."
+        if ! systemctl restart "$SERVICE"; then
+          msg="$msg Eski release seçildi ancak servis hazır değil; journalctl -u indtkp kontrol edin."
+        fi
+        rm -rf -- "$txn_new"
+        rm -f -- "$TRANSACTION_FILE"
+        new_rev=$txn_rev
+        set_result failed "$msg"
+        remove_active_request
+        echo "$msg" >&2
+        exit 1
+      fi
+    fi
+    new_rev=$txn_rev
+    rm -f -- "$TRANSACTION_FILE"
+    set_result succeeded "Kesinti sonrası etkin release yeniden doğrulandı; Telegram bağlantısı ve systemd readiness hazır."
+    remove_active_request
+    echo "Recovered successful update to $new_rev."
+    exit 0
+  fi
+  if [[ "$active" == "$txn_old" ]]; then
+    local msg="VPS kesintisi release geçişini yarıda bıraktı; önceki sürüm etkin bırakıldı. /guncelle ile yeniden deneyin."
+    if ! systemctl is-active --quiet "$SERVICE"; then
+      systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+      if ! systemctl restart "$SERVICE"; then
+        msg="$msg Önceki sürüm seçildi ancak Telegram-ready değil; journalctl -u indtkp kontrol edin."
+      fi
+    fi
+    [[ "$txn_new" != "$txn_old" ]] && rm -rf -- "$txn_new"
+    new_rev=$txn_rev
+    rm -f -- "$TRANSACTION_FILE"
+    set_result failed "$msg"
+    remove_active_request
+    echo "$msg" >&2
+    exit 1
+  fi
+  set_result failed "Güncelleme journal'ı ile etkin release uyuşmuyor; otomatik değişiklik yapılmadı. SSH ile kontrol gerekli."
+  remove_active_request
+  echo "Current release does not match update journal; no automatic switch was attempted." >&2
+  exit 1
+}
+
+if [[ "$telegram" == true ]]; then
+  recover_interrupted_switch
+fi
+if [[ ! -s "$TOKEN_FILE" || -L "$TOKEN_FILE" || $(stat -c '%u:%g:%a' "$TOKEN_FILE" 2>/dev/null || true) != "0:0:600" ]]; then
+  set_result failed "GitHub token dosyası eksik veya güvenli izinlerde değil; etkin release değişmedi. SSH ya da Telegram /tokenyenile ile düzeltin."
+  remove_active_request
+  echo "GitHub token file is missing or has unsafe ownership/permissions." >&2
+  exit 1
+fi
 # The PAT is only exposed to this Git process through an askpass helper. It is
 # neither put in origin nor passed as a command-line argument; suppress Git's
 # raw transport error so no server-supplied text can leak into Telegram/logs.
@@ -145,7 +271,7 @@ rollback_and_fail() {
 source "$TOKEN_FILE"
 if [[ -z "${GH_READ_TOKEN:-}" ]]; then
   set_result failed "GitHub erişim token'ı boş; root token dosyasını yenileyin."
-  rm -f -- "$PROCESSING"
+  remove_active_request
   echo "GitHub read token is empty." >&2
   exit 1
 fi
@@ -153,7 +279,7 @@ if ! GH_READ_TOKEN="$GH_READ_TOKEN" GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
   git -C "$APP_DIR" -c credential.helper= fetch --prune origin main >/dev/null 2>/dev/null; then
   unset GH_READ_TOKEN
   set_result failed "GitHub erişimi başarısız (token süresi, repo salt-okunur yetkisi veya ağ kontrol edilmeli). Etkin sürüm değişmedi."
-  rm -f -- "$PROCESSING"
+  remove_active_request
   echo "GitHub fetch failed; active release was not changed." >&2
   exit 1
 fi
@@ -164,7 +290,7 @@ old_release_rev=$(basename "$old_target")
 if [[ "$old_release_rev" == "$new_rev" ]]; then
   new_rev=$old_release_rev
   set_result succeeded "Zaten main'in güncel sürümünde; değişiklik uygulanmadı."
-  rm -f -- "$PROCESSING"
+  remove_active_request
   echo "Already up to date ($new_rev)."
   exit 0
 fi
@@ -174,18 +300,29 @@ fi
 
 stage="$RELEASES/.stage-$new_rev-$$"
 new_target="$RELEASES/$new_rev"
+reuse_candidate=false
 if [[ -e "$new_target" ]]; then
-  rollback_and_fail "Aynı commit için bozuk/eski release dizini bulundu; etkin sürüm korunuyor."
+  if [[ -d "$new_target" && -x "$new_target/.venv/bin/python" && -f "$new_target/bot.py" ]]; then
+    # Power loss after stage promotion but before the journal: reuse this inactive,
+    # root-owned release and rerun the checks before any symlink switch.
+    stage="$new_target"
+    reuse_candidate=true
+    candidate_created=1
+  else
+    rm -rf -- "$new_target"
+  fi
 fi
-mkdir -m 0755 "$stage"
-if ! git -C "$APP_DIR" archive "$new_rev" | tar -x -C "$stage"; then
-  rollback_and_fail "Yeni kod release dizinine çıkarılamadı; etkin sürüm korunuyor."
-fi
-if ! python3 -m venv "$stage/.venv"; then
-  rollback_and_fail "Yeni release için Python ortamı oluşturulamadı; etkin sürüm korunuyor."
-fi
-if ! "$stage/.venv/bin/python" -m pip install --disable-pip-version-check -r "$stage/requirements.txt" >/dev/null; then
-  rollback_and_fail "Yeni sürüm bağımlılıkları yüklenemedi; etkin sürüm korunuyor."
+if [[ "$reuse_candidate" != true ]]; then
+  mkdir -m 0755 "$stage"
+  if ! git -C "$APP_DIR" archive "$new_rev" | tar -x -C "$stage"; then
+    rollback_and_fail "Yeni kod release dizinine çıkarılamadı; etkin sürüm korunuyor."
+  fi
+  if ! python3 -m venv "$stage/.venv"; then
+    rollback_and_fail "Yeni release için Python ortamı oluşturulamadı; etkin sürüm korunuyor."
+  fi
+  if ! "$stage/.venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r "$stage/requirements.txt" >/dev/null; then
+    rollback_and_fail "Yeni sürüm bağımlılıkları yüklenemedi; etkin sürüm korunuyor."
+  fi
 fi
 if ! systemd-run --quiet --wait --pipe --collect \
   --property=Type=oneshot \
@@ -199,9 +336,27 @@ if ! systemd-run --quiet --wait --pipe --collect \
   rollback_and_fail "Yeni sürüm config/secrets ön kontrolünü geçemedi; etkin sürüm korunuyor."
 fi
 
-mv -- "$stage" "$new_target"
+if [[ "$reuse_candidate" != true ]]; then
+  mv -- "$stage" "$new_target"
+fi
 stage=""
 candidate_created=1
+if [[ "$telegram" == true ]]; then
+  if ! python3 - "$TRANSACTION_FILE" "$request_id" "$old_target" "$new_target" "$new_rev" <<'PY'
+import sys
+from pathlib import Path
+from updateflow import _atomic_json
+_atomic_json(Path(sys.argv[1]), {
+    "request_id": sys.argv[2],
+    "old_target": sys.argv[3],
+    "new_target": sys.argv[4],
+    "new_rev": sys.argv[5],
+})
+PY
+  then
+    rollback_and_fail "Güncelleme recovery journal'ı güvenli yazılamadı; etkin sürüm korunuyor."
+  fi
+fi
 next_link="$APP_DIR/.current.next.$$"
 ln -s "$new_target" "$next_link"
 mv -Tf -- "$next_link" "$CURRENT"
@@ -209,12 +364,9 @@ switched=1
 if ! systemctl restart "$SERVICE" || ! systemctl is-active --quiet "$SERVICE"; then
   rollback_and_fail "Yeni sürüm Telegram-ready durumuna ulaşamadı; eski sürüme dönülüyor."
 fi
-# Advance the control checkout only after the new service reported READY=1.
-if ! git -C "$APP_DIR" reset --hard "$new_rev" >/dev/null 2>&1; then
-  rollback_and_fail "Yeni servis hazırlandı ancak kontrol checkout'u güncellenemedi; eski sürüme dönülüyor."
-fi
 switched=0
+rm -f -- "$TRANSACTION_FILE"
 set_result succeeded "Güncelleme tamamlandı; Telegram bağlantısı ve servis readiness doğrulandı."
-rm -f -- "$PROCESSING"
+remove_active_request
 echo "Updated indtkp: $old_release_rev -> $new_rev (systemd READY=1)."
 systemctl --no-pager --full status "$SERVICE"

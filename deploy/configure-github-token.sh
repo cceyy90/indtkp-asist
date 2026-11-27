@@ -1,16 +1,43 @@
 #!/usr/bin/env bash
 # Store and validate a repo-scoped, read-only GitHub token without exposing it.
 set -euo pipefail
+unset GH_READ_TOKEN GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_CURL_VERBOSE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF GIT_TRACE_SETUP GIT_TRACE_SHALLOW
 APP_DIR=/opt/indtkp
+STATE_DIR=/etc/indtkp
 SECRET_FILE=/etc/indtkp.github.env
-ASKPASS="$APP_DIR/deploy/git-askpass.sh"
+LOCK_FILE=/run/lock/indtkp/update.lock
+REQUEST_FILE="$STATE_DIR/update-request.json"
+PROCESSING_FILE="$STATE_DIR/update-request.processing.json"
+TRANSACTION_FILE="$STATE_DIR/update-transaction.json"
+ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 replace=false
 if [[ ${1:-} == --replace ]]; then replace=true; elif [[ $# -gt 0 ]]; then
   echo "Usage: bash $0 [--replace]" >&2
   exit 2
 fi
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  echo "Run as root: sudo bash $APP_DIR/deploy/configure-github-token.sh [--replace]" >&2
+  echo "Run as root: sudo bash $APP_DIR/current/deploy/configure-github-token.sh [--replace]" >&2
+  exit 1
+fi
+if [[ ! -d "$STATE_DIR" ]]; then
+  echo "State directory is not installed; run deploy/install.sh first." >&2
+  exit 1
+fi
+if [[ -L /run/lock/indtkp || ! -d /run/lock/indtkp || -L "$LOCK_FILE" || ! -f "$LOCK_FILE" ]]; then
+  echo "Shared maintenance lock is missing or unsafe; run the installer to repair it." >&2
+  exit 1
+fi
+if [[ $(stat -c '%u:%g:%a' "$LOCK_FILE") != "0:$(getent group indtkp | cut -d: -f3):660" ]]; then
+  echo "Shared maintenance lock must be root:indtkp 0660." >&2
+  exit 1
+fi
+exec 9>>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "Update, restart, or token rotation is already in progress." >&2
+  exit 1
+fi
+if [[ -e "$REQUEST_FILE" || -e "$PROCESSING_FILE" || -e "$TRANSACTION_FILE" ]]; then
+  echo "A pending update/recovery exists; wait for it before rotating the token." >&2
   exit 1
 fi
 if [[ ! -x "$ASKPASS" || ! -d "$APP_DIR/.git" ]]; then
@@ -58,6 +85,11 @@ fi
 
 read -r -s -p "Fine-grained GitHub token (Contents: read-only): " token
 printf '\n'
+if [[ ! "$token" =~ ^github_pat_[A-Za-z0-9_]{29,245}$ ]]; then
+  unset token
+  echo "Token format rejected. Use a GitHub fine-grained PAT beginning with github_pat_; existing token was not changed." >&2
+  exit 1
+fi
 if ! validate_token "$token"; then
   unset token
   echo "GitHub read access check failed. Verify repo access, token expiry, and Contents: read permission; existing token was not changed." >&2

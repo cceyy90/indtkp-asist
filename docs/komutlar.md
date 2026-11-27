@@ -16,13 +16,16 @@ Kaynak mesajlarını hedef gruba iletir.
 /kaydet, /iptal — taslağı kaydet / iptal et.
 /analiz — Geçmiş başlıklarını tarar; en çok geçen kelimeleri istatistik olarak verir.
 /kaynaktest — Kaynaklardan son mesajı okuyarak erişimi sınar.
-/durum, /kaynaklar, /test, /id, /restart, /guncelle, /komutlar — durum ve araçlar.
+/durum, /kaynaklar, /test, /id, /restart, /guncelle, /tokenyenile, /komutlar — durum ve araçlar.
 ```
 
 `/tgfiltreac` ve `/tgfiltrekapat` anında uygulanır ve kaydedilir; tüm liste düzenlemeleri (DM dahil/hariç
 dahil) `/kaydet` seçilene kadar taslakta kalır. VPS'te `/restart` yalnız yeniden başlatır;
 `/guncelle` yetkili admin için birleştirilmiş `main` kodunu alır (salt-okunur token ve
-rollback ile). Türkçe `I`/`İ` büyük harf yazımları (`/ANALİZ`, `/Iptal` gibi) otomatik eşleşir.
+rollback ile). `/tokenyenile` yalnız yetkili adminin **özel sohbetinde** bekleme açar;
+5 dakika içinde ayrı mesajda verilen Fine-grained PAT doğrulanır, mesaj silinmeye çalışılır
+ve eski token yalnız başarıdan sonra değiştirilir. Güncelleme, yeniden başlatma ve token
+yenileme aynı bakım kilidiyle çakışmaz. Türkçe `I`/`İ` büyük harf yazımları otomatik eşleşir.
 
 ### Komut temizliği (ekranda yalnızca son mesaj)
 
@@ -72,12 +75,13 @@ rollback ile). Türkçe `I`/`İ` büyük harf yazımları (`/ANALİZ`, `/Iptal` 
 | `/id` | Bulunduğun sohbetin ve kullanıcının kimliğini gösterir. |
 | `/restart` | Takipçiyi güvenli biçimde yeniden başlatır; kod güncellemesi yapmaz. |
 | `/guncelle` | VPS'te birleştirilmiş `main` sürümünü güvenli uygular; sonucu bildirir. |
+| `/tokenyenile` | Yetkili adminin özel sohbetinde fine-grained GitHub token'ını doğrulayarak yeniler. |
 
 **Tamamı virgülle ayrılmış hâli** (BotFather açıklamasına, sabitlenmiş mesaja ya da
 grubun komut menüsüne doğrudan yapıştırabilirsin):
 
 ```text
-/komutlar, /start, /durum, /ayar, /ekle, /cikar, /kaydet, /iptal, /tgfiltreac, /tgfiltrekapat, /dmfiltre, /dmfiltreac, /dmfiltrekapat, /webtakip, /webtakipac, /webtakipkapat, /webtakipler, /webtakipsil, /webtakipiptal, /webtakipyardim, /kaynaklar, /kaynaktest, /analiz, /test, /id, /restart, /guncelle
+/komutlar, /start, /durum, /ayar, /ekle, /cikar, /kaydet, /iptal, /tgfiltreac, /tgfiltrekapat, /dmfiltre, /dmfiltreac, /dmfiltrekapat, /webtakip, /webtakipac, /webtakipkapat, /webtakipler, /webtakipsil, /webtakipiptal, /webtakipyardim, /kaynaklar, /kaynaktest, /analiz, /test, /id, /restart, /guncelle, /tokenyenile
 ```
 
 #### Kaynak mesaj erişimini test etme

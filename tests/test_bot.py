@@ -284,13 +284,14 @@ class StatusTextTest(unittest.TestCase):
             "/webtakip", "/webtakipac", "/webtakipkapat",
             "/webtakipler", "/webtakipsil", "/webtakipiptal", "/webtakipyardim",
             "/kaynaklar", "/kaynaktest", "/analiz", "/test", "/id",
-            "/restart", "/guncelle",
+            "/restart", "/guncelle", "/tokenyenile",
         ))
 
     def test_dispatch_paths_and_help_catalog_share_the_same_commands(self):
         routed = {
             commandtext.COMMAND_HELP, commandtext.COMMAND_START, commandtext.COMMAND_STATUS,
-            commandtext.COMMAND_TEST, commandtext.COMMAND_ID, commandtext.COMMAND_RESTART, commandtext.COMMAND_UPDATE,
+            commandtext.COMMAND_TEST, commandtext.COMMAND_ID, commandtext.COMMAND_RESTART,
+            commandtext.COMMAND_UPDATE, commandtext.COMMAND_TOKEN_RENEW,
             commandtext.COMMAND_SOURCES, commandtext.COMMAND_WEB_TRACK,
         }
         routed.update(commandtext.CMD_DM_COMMANDS)

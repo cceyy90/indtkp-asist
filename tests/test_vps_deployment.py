@@ -13,7 +13,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import appstate  # noqa: E402
 import commandtext  # noqa: E402
+import controlbase  # noqa: E402
 import gitops  # noqa: E402
 import preflight  # noqa: E402
 import startup  # noqa: E402
@@ -22,6 +24,42 @@ from generate_session import write_session_to_env  # noqa: E402
 
 
 class VpsDeploymentTest(unittest.TestCase):
+    def test_authorized_admin_dm_is_admitted_only_for_token_flow(self):
+        runtime = SimpleNamespace(store=SimpleNamespace(config={"private_control": False}), token_rotation_state=None)
+        event = SimpleNamespace(chat_id=77, sender_id=77, raw_text="/tokenyenile")
+        with mock.patch.object(appstate, "ADMIN_IDS", {77}), mock.patch.object(appstate, "SELF_ID", 999):
+            self.assertTrue(controlbase.is_control_event(runtime, event))
+            event.raw_text = "github_pat_redacted"
+            self.assertFalse(controlbase.is_control_event(runtime, event))
+            runtime.token_rotation_state = {"admin_id": 77, "chat_id": 77}
+            self.assertTrue(controlbase.is_control_event(runtime, event))
+            event.sender_id = 78
+            event.chat_id = 78
+            self.assertFalse(controlbase.is_control_event(runtime, event))
+
+    def test_updater_unit_does_not_inherit_the_pat_as_environment(self):
+        root = Path(__file__).resolve().parents[1]
+        service = (root / "deploy" / "indtkp-update.service").read_text(encoding="utf-8")
+        self.assertNotIn("EnvironmentFile=/etc/indtkp.github.env", service)
+        self.assertIn("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE", service)
+        self.assertIn("NoNewPrivileges=true", service)
+        self.assertIn("ReadWritePaths=/opt/indtkp /etc/indtkp /run/lock/indtkp", service)
+        bot_service = (root / "deploy" / "telegram-filter.service").read_text(encoding="utf-8")
+        self.assertIn("ReadWritePaths=/etc/indtkp /run/lock/indtkp", bot_service)
+        tmpfiles = (root / "deploy" / "indtkp-tmpfiles.conf").read_text(encoding="utf-8")
+        self.assertIn("d /run/lock/indtkp 0750 root indtkp -", tmpfiles)
+        self.assertIn("f /run/lock/indtkp/update.lock 0660 root indtkp -", tmpfiles)
+
+    def test_update_is_credential_helper_free_and_journal_precedes_switch(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        unit = (root / "deploy" / "indtkp-update.path").read_text(encoding="utf-8")
+        self.assertIn("-c credential.helper= fetch", script)
+        self.assertIn("GIT_ASKPASS=\"$ASKPASS\"", script)
+        self.assertIn("origin must be the clean HTTPS repository URL", script)
+        self.assertLess(script.index("_atomic_json(Path(sys.argv[1])"), script.index("mv -Tf -- \"$next_link\" \"$CURRENT\""))
+        self.assertIn("PathExists=/etc/indtkp/update-request.json", unit)
+
     def test_notify_ready_requires_telegram_connection(self):
         with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@indtkp-test"}, clear=False):
             self.assertFalse(systemd_notify.mark_ready(connected=False))
