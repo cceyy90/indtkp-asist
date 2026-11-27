@@ -162,13 +162,14 @@ rollback_and_fail() {
     fi
     switched=0
   fi
+  rm -f -- "$TRANSACTION_FILE"
+  # Write the terminal status before deleting the staged/candidate writer.
+  set_result failed "$message"
   cleanup_stage
   if (( candidate_created )) && [[ -n "$new_target" && "$new_target" == "$RELEASES"/* && "$new_target" != "$old_target" ]]; then
     rm -rf -- "$new_target"
     candidate_created=0
   fi
-  rm -f -- "$TRANSACTION_FILE"
-  set_result failed "$message"
   remove_active_request
   echo "$message" >&2
   if [[ "$rollback_ok" != true ]]; then
@@ -324,7 +325,11 @@ if [[ "$reuse_candidate" != true ]]; then
     rollback_and_fail "Yeni sürüm bağımlılıkları yüklenemedi; etkin sürüm korunuyor."
   fi
 fi
-if ! systemd-run --quiet --wait --pipe --collect \
+# Use the staged writer for longer, detailed failures; the active release stays untouched.
+STATE_WRITER="$stage/updateflow.py"
+preflight_log=$(mktemp "$STATE_DIR/.update-preflight.XXXXXX")
+chmod 0600 "$preflight_log"
+if systemd-run --quiet --wait --pipe --collect \
   --property=Type=oneshot \
   --property=User="$SERVICE_USER" \
   --property=Group="$SERVICE_USER" \
@@ -332,8 +337,19 @@ if ! systemd-run --quiet --wait --pipe --collect \
   --property=EnvironmentFile="$ENV_FILE" \
   --property=Environment=DEPLOYMENT_MODE=server \
   --property=Environment=PYTHONDONTWRITEBYTECODE=1 \
-  "$stage/.venv/bin/python" "$stage/bot.py" --check >/dev/null; then
-  rollback_and_fail "Yeni sürüm config/secrets ön kontrolünü geçemedi; etkin sürüm korunuyor."
+  "$stage/.venv/bin/python" "$stage/bot.py" --check >"$preflight_log" 2>&1; then
+  rm -f -- "$preflight_log"
+else
+  preflight_details=$("$stage/.venv/bin/python" - "$preflight_log" "$stage" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+from updateflow import preflight_failure_details
+print(preflight_failure_details(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))
+PY
+  ) || preflight_details="Ön kontrol başarısız oldu; ayrıntı için journalctl -u indtkp-update.service çıktısını kontrol edin."
+  rm -f -- "$preflight_log"
+  rollback_and_fail $'Yeni sürüm config/secrets ön kontrolünü geçemedi; etkin sürüm korunuyor.\n'"$preflight_details"
 fi
 
 if [[ "$reuse_candidate" != true ]]; then
@@ -341,6 +357,7 @@ if [[ "$reuse_candidate" != true ]]; then
 fi
 stage=""
 candidate_created=1
+STATE_WRITER="$new_target/updateflow.py"
 if [[ "$telegram" == true ]]; then
   if ! python3 - "$TRANSACTION_FILE" "$request_id" "$old_target" "$new_target" "$new_rev" <<'PY'
 import sys

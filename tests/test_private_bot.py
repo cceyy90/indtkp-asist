@@ -21,6 +21,7 @@ import commandtext
 import commandmenu
 import price_filter
 import private_bot as private
+import updateflow
 from test_integration import (
     MainHarness, FakeClient, FakeEvent, FakeMessage, BASE_ENV,
     ADMIN_ID, GROUP_ID, reset_state,
@@ -522,6 +523,19 @@ class PrivateIntegrationTests(MainHarness, unittest.IsolatedAsyncioTestCase):
 
     def replies(self):
         return "\n".join(p.get("text", "") for _, p in self.api.calls)
+
+    async def test_private_update_completion_targets_the_private_bot_chat(self):
+        async def scenario():
+            with (
+                mock.patch.object(gitops, "is_server_deployment", return_value=True),
+                mock.patch.object(updateflow, "enqueue_update", return_value=(True, "queued", "a" * 32)) as enqueue,
+            ):
+                await self.command("/guncelle")
+            enqueue.assert_called_once_with(
+                ADMIN_ID, ADMIN_ID, notify_via_bot_api=True,
+            )
+
+        await self.run_scenario(scenario)
 
     async def test_private_help_shows_inline_menu_and_callback_handler_is_wired(self):
         async def scenario():
