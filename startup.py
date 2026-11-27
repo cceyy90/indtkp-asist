@@ -76,7 +76,8 @@ async def resolve_chats(rt: Runtime, config: dict) -> None:
             log.info("Kaynak ID'leri kalıcılaştırıldı: %s/%s", len(_new_ids), len(chat_values(rt.store.config.get("source_chats"))))
             # GitHub kalıcılığı: bir sonraki runner aynı ID'leri görsün; sessiz, hatası startup'ı öldürmez
             # Yalnızca gerçek repo checkout'unda push et — testteki /tmp dosyası repo dışı
-            if gitops.push_token() and gitops.git_repo_root(rt.store.path.parent) is not None:
+            if (not gitops.is_server_deployment() and gitops.push_token()
+                    and gitops.git_repo_root(rt.store.path.parent) is not None):
                 _st, _dt = await asyncio.to_thread(gitops.commit_and_push, rt.store.path, "kaynak ID'leri güncellendi")
                 log.info("Kaynak ID push: %s %s", _st, _dt)
         except Exception as exc:  # noqa: BLE001 - kalıcılık hatası bot'u durdurmasın
@@ -107,8 +108,17 @@ def start_product_tracker(rt: Runtime) -> None:
             from product_tracker import ProductTracker
 
             def persist_products(path, data):
-                # Contents API avoids dirtying the shared checkout while config
-                # commits/rebases use it. The next runner checks out this snapshot.
+                # VPS state lives outside the checkout and is durable locally;
+                # do not require GitHub credentials or call the Contents API there.
+                if gitops.is_server_deployment():
+                    try:
+                        gitops.atomic_write_json(path, data)
+                    except OSError as exc:
+                        return False, f"Sunucu ürün takip dosyası yazılamadı: {type(exc).__name__}."
+                    return True, f"Ürün takibi sunucuda kalıcı: {path}"
+
+                # Actions/local workflow persists through Contents API so a later
+                # ephemeral runner receives the latest product-watch state.
                 with gitops.GIT_WRITE_LOCK:
                     repository = os.getenv("GITHUB_REPOSITORY", "").strip()
                     token = gitops.push_token()

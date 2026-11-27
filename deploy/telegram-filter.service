@@ -1,15 +1,28 @@
 [Unit]
-Description=Telegram indirim takipçisi
+Description=Telegram indirim takipçisi (indtkp)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/telegram-bot
-EnvironmentFile=/etc/telegram-filter.env
-ExecStart=/usr/bin/python3 /opt/telegram-bot/bot.py
+User=indtkp
+Group=indtkp
+WorkingDirectory=/opt/indtkp
+EnvironmentFile=/etc/indtkp.env
+Environment=PYTHONUNBUFFERED=1
+Environment=DEPLOYMENT_MODE=server
+ExecStart=/opt/indtkp/.venv/bin/python /opt/indtkp/bot.py
 Restart=always
 RestartSec=15
+KillSignal=SIGTERM
+TimeoutStopSec=30
+MemoryMax=1G
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/indtkp
 
 [Install]
 WantedBy=multi-user.target

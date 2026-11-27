@@ -19,6 +19,7 @@ import functools
 import json
 import logging
 import os
+import signal
 from collections.abc import Sequence
 
 from telethon import events, TelegramClient
@@ -88,12 +89,50 @@ def run_check(config_path: str | None) -> int:
     return 1 if problems else 0
 
 
+async def graceful_sigterm_shutdown(rt: Runtime) -> bool:
+    """Persist before closing the client; on failure let systemd enforce its stop timeout."""
+    try:
+        if not await lifecycle.prepare_scheduled_restart(rt):
+            appstate.RESTARTING = True
+            log.critical("SIGTERM cursor write failed; keeping client up until systemd hard stop.")
+            return False
+    except Exception:  # noqa: BLE001 - don't disconnect with an unpersisted cursor
+        appstate.RESTARTING = True
+        log.exception("Graceful SIGTERM drain failed; retain the previous disk cursor.")
+        return False
+    await lifecycle.disconnect_after_scheduled_restart(rt)
+    return True
+
+
+async def wait_for_disconnect_or_restart(client, restart_exit_event: asyncio.Event) -> None:
+    """Return on Telethon disconnect or explicit restart, including disconnect exceptions."""
+    connection_task = asyncio.create_task(client.run_until_disconnected())
+    restart_task = asyncio.create_task(restart_exit_event.wait())
+    try:
+        done, _ = await asyncio.wait({connection_task, restart_task}, return_when=asyncio.FIRST_COMPLETED)
+        if restart_task not in done:
+            await connection_task
+        else:
+            if not connection_task.done():
+                connection_task.cancel()
+            await asyncio.gather(connection_task, return_exceptions=True)
+    finally:
+        if not restart_task.done():
+            restart_task.cancel()
+        await asyncio.gather(restart_task, return_exceptions=True)
+
+
 async def main(argv: Sequence[str] | None = None) -> int:
     """Botu kurar ve çalıştırır: ayarları yükle → Telegram'a bağlan → sohbetleri çöz → servisleri,
     teslim yollarını ve dinleyicileri kur → bağlantı kopana kadar dinle. Ayrıntılar ``startup`` ve akış modüllerinde."""
     # Filtre/link bayraklarını apply_runtime_config yazar; burada yalnızca
     # kimlik atanır (diğer adlar yalnızca okunur, `global` gerekmez).
     rt = Runtime()
+    rt.shutdown_prepared = False
+    rt.shutdown_lock = asyncio.Lock()
+    rt.restart_exit_event = asyncio.Event()
+    rt.restart_disconnect_task = None
+    rt.sigterm_requested = False
 
     args = build_parser().parse_args(argv)
     if args.check:
@@ -111,7 +150,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
     rt.store = ConfigStore(config_path(args.config), config)
 
     rt.gh_pat = os.getenv("GH_PAT", "").strip()
-    auto_restart = bool(config.get("auto_restart", True))
+    # Otomatik yenileme yalnızca Actions içindir: orada her çalışma ~6 saatte kesiliyor
+    # ve yenisini GH_PAT ile tetiklemek gerekiyor. Sunucuda süreç kalıcıdır; ayrıca
+    # Actions API'si artık kullanılmadığı için bu zamanlayıcı devre dışı kalır
+    # (systemd Restart=always sürekliliği sağlar).
+    on_actions = os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true"
+    auto_restart = bool(config.get("auto_restart", True)) and on_actions
     restart_minutes = max(1, int(os.getenv("RESTART_AFTER_MINUTES", "330")))
 
     # Telegram bağlantısı gerektirmeyen ayarlar (filtre, zincir, bayraklar).
@@ -128,7 +172,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     if not await rt.client.is_user_authorized():
         raise SystemExit(
             "SESSION_STRING geçersiz veya oturumun süresi dolmuş. "
-            "generate_session.py ile yeni bir session üretip GitHub secret'ını güncelle."
+            "generate_session.py ile yeni bir session üretip ortam değişkenini güncelle."
         )
 
     me = await rt.client.get_me()
@@ -191,13 +235,42 @@ async def main(argv: Sequence[str] | None = None) -> int:
         private_tasks.append(asyncio.create_task(fast_poll_loop(rt)))
 
     log.info("Dinleniyor... (kaynak=%d, kontrol=%s, hedef=%s)", len(appstate.SOURCE_IDS), sorted(appstate.CONTROL_IDS), appstate.DESTINATION_LABEL)
+
+    # SIGTERM uses the same prepare-before-disconnect protocol as /restart.
+    loop = asyncio.get_running_loop()
+    shutdown_task: asyncio.Task | None = None
+
+    def request_sigterm_shutdown() -> None:
+        nonlocal shutdown_task
+        rt.sigterm_requested = True
+        if shutdown_task is None or shutdown_task.done():
+            shutdown_task = asyncio.create_task(graceful_sigterm_shutdown(rt))
+
     try:
-        await rt.client.run_until_disconnected()
+        loop.add_signal_handler(signal.SIGTERM, request_sigterm_shutdown)
+    except (NotImplementedError, RuntimeError):  # Windows/test event loop uyumu
+        pass
+    try:
+        await wait_for_disconnect_or_restart(rt.client, rt.restart_exit_event)
     finally:
+        if shutdown_task is not None:
+            await asyncio.gather(shutdown_task, return_exceptions=True)
+        # An unexpected transport disconnect still gets one conservative snapshot.
+        try:
+            saved = await lifecycle.prepare_scheduled_restart(rt)
+            if saved:
+                log.info("Kapanış cursor kaydı tamamlandı.")
+            else:
+                log.error("Kapanış cursor kaydı başarısız; lifecycle logunu kontrol et.")
+        except Exception:  # noqa: BLE001 - temizlik hatası asıl kapanışı engellemesin
+            log.exception("Kapanışta cursor kaydı başarısız.")
         shutdown_tasks = [*private_tasks, *rt.poll_delivery_tasks]
         for task in shutdown_tasks:
             task.cancel()
         await asyncio.gather(*shutdown_tasks, return_exceptions=True)
+        appstate.RESTARTING = False
+        rt.shutdown_prepared = False
+        rt.sigterm_requested = False
     return 0
 
 
