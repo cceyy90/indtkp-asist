@@ -59,7 +59,7 @@ COMMAND_WEB_TRACK = "/webtakip"
 #   7) Yönetim komutu
 COMMAND_DESCRIPTIONS = (
     # --- 1) Temel komutlar ---
-    (COMMAND_HELP, "Tüm desteklenen komutları ve açıklamalarını kategoriler halinde listeler."),
+    (COMMAND_HELP, "Komutları kategori menüsünde bulup açar."),
     (COMMAND_START, "Özel sohbet kullanımını açıklar; fırsat hedefini değiştirmez."),
     (COMMAND_STATUS, "Takipçinin dinleme durumunu, hedefini, sayaçlarını ve filtre durumunu gösterir."),
     (COMMAND_SETTINGS_MENU, "Bot yönetim merkezi: liste, TG filtre, DM filtre ve web ürün takibi bölümlerini gösterir."),

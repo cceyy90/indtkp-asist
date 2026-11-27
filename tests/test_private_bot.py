@@ -18,6 +18,7 @@ import gitops
 import botapi
 import appstate
 import commandtext
+import commandmenu
 import price_filter
 import private_bot as private
 from test_integration import (
@@ -231,6 +232,51 @@ class PrivateAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health["status"], "running")
         self.assertEqual(health["bot"], {"id": 424242, "username": "takipci_bot"})
 
+    async def test_private_callback_updates_are_authorized_and_dispatched(self):
+        reset_poll_state()
+        calls, received = [], []
+        callback = {
+            "id": "cb-ok",
+            "from": {"id": ADMIN_ID},
+            "message": {"message_id": 77, "chat": {"id": ADMIN_ID, "type": "private"}},
+            "data": "cmdmenu:page:lists",
+        }
+        unauthorized = {
+            **callback,
+            "id": "cb-no",
+            "from": {"id": 1},
+            "message": {"message_id": 78, "chat": {"id": 1, "type": "private"}},
+        }
+
+        class API:
+            async def call(self, method, payload):
+                calls.append((method, payload))
+                if method == "getMe":
+                    return {"id": 424242, "username": "takipci_bot"}
+                if method == "getWebhookInfo":
+                    return {"url": ""}
+                if method == "getUpdates" and payload.get("offset") == -1:
+                    return []
+                if method == "getUpdates" and payload.get("offset") is None:
+                    return [{"update_id": 10, "callback_query": callback},
+                            {"update_id": 11, "callback_query": unauthorized}]
+                if method == "getUpdates":
+                    raise asyncio.CancelledError
+                return {"ok": True}
+
+        async def handle_callback(update):
+            received.append(update["id"])
+
+        with self.assertRaises(asyncio.CancelledError):
+            await private.poll_private_commands(
+                API(), lambda: {ADMIN_ID}, mock.AsyncMock(),
+                callback_handler=handle_callback,
+            )
+        self.assertEqual(received, ["cb-ok"])
+        acknowledgements = [payload for method, payload in calls if method == "answerCallbackQuery"]
+        self.assertEqual([item["callback_query_id"] for item in acknowledgements], ["cb-ok", "cb-no"])
+        self.assertTrue(acknowledgements[-1]["show_alert"])
+
     async def test_fresh_backlog_command_gets_resend_notice_but_is_not_run(self):
         reset_poll_state()
         calls = []
@@ -443,6 +489,7 @@ class PrivateIntegrationTests(MainHarness, unittest.IsolatedAsyncioTestCase):
         async def poll(api, allowed, handler, on_status=None, **kwargs):
             # Gerçek poller gibi: hazır olduğunu bildirir, sonra bekler.
             self.poll_on_status = on_status
+            self.poll_callback_handler = kwargs.get("callback_handler")
             private.POLL_STATE.update({"status": self.poll_status,
                                        "bot": {"id": 424242, "username": "takipci_bot"}})
             if on_status is not None:
@@ -475,6 +522,17 @@ class PrivateIntegrationTests(MainHarness, unittest.IsolatedAsyncioTestCase):
 
     def replies(self):
         return "\n".join(p.get("text", "") for _, p in self.api.calls)
+
+    async def test_private_help_shows_inline_menu_and_callback_handler_is_wired(self):
+        async def scenario():
+            await self.command("/komutlar")
+            message = next(payload for method, payload in self.api.calls
+                           if method == "sendMessage" and "reply_markup" in payload)
+            self.assertIn("Liste ve filtreler", message["text"])
+            self.assertEqual(len(message["reply_markup"]["inline_keyboard"]), 3)
+            self.assertIsNotNone(self.poll_callback_handler)
+
+        await self.run_scenario(scenario)
 
     async def test_stage_one_private_commands_group_unchanged(self):
         async def scenario():
@@ -1165,18 +1223,14 @@ class PrivateIntegrationTests(MainHarness, unittest.IsolatedAsyncioTestCase):
         prepare.assert_awaited_once()
         dispatch.assert_not_awaited()
 
-    async def test_master_command_lists_all_canonical_commands(self):
+    async def test_master_command_opens_compact_menu_with_full_leaf_coverage(self):
         async def scenario():
             await self.command("/komutlar")
-            self.assertEqual(self.api.calls[-1][1]["text"], commandtext.HELP_TEXT)
-            help_lines = [line for line in commandtext.HELP_TEXT.splitlines() if " - " in line]
-            for line in help_lines:
-                self.assertRegex(line, r"^/\S+ - \S.*$")
-            self.assertLess(len(commandtext.HELP_TEXT), 3500)
-            commands = [line.split(" - ", 1)[0] for line in help_lines]
-            self.assertEqual(commands, [name for name, _ in commandtext.COMMAND_DESCRIPTIONS])
-            self.assertIn("/kaynaktest", commands)
-            self.assertIn("/start", commands)
+            payload = self.api.calls[-1][1]
+            self.assertIn("Liste ve filtreler", payload["text"])
+            self.assertIn("Yardım ve araçlar", payload["text"])
+            self.assertEqual(len(payload["reply_markup"]["inline_keyboard"]), 3)
+            self.assertEqual(commandmenu.leaf_command_coverage(), set(dict(commandtext.COMMAND_DESCRIPTIONS)))
         await self.run_scenario(scenario)
 
     async def test_dmdurum_removed_from_dispatch_and_help(self):

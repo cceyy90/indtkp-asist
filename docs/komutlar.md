@@ -48,7 +48,7 @@ yenileme aynı bakım kilidiyle çakışmaz. Türkçe `I`/`İ` büyük harf yaz�
 
 | Komut | Açıklama |
 |---|---|
-| `/komutlar` | Tüm desteklenen komutları ve açıklamalarını kategoriler halinde listeler. |
+| `/komutlar` | Kategorili, düğmeli komut menüsünü açar; komut adları metin olarak da kullanılabilir. |
 | `/start` | Özel sohbet kullanımını açıklar; fırsat hedefini değiştirmez. |
 | `/durum` | Takipçinin dinleme durumunu, hedefini, sayaçlarını ve filtre durumunu gösterir. |
 | `/ayar` | Bot yönetim merkezi: liste, TG filtre, DM filtre ve web ürün takibi bölümlerini gösterir. |
