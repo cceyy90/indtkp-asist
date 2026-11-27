@@ -23,7 +23,7 @@ Bu, GitHub hesabının parolası değildir.
    ```bash
    sudo apt-get update
    sudo apt-get install -y git sudo
-   sudo git -c credential.helper= clone --branch main --single-branch https://github.com/cnbrkc/indtkp-asist.git /opt/indtkp
+   sudo git -c credential.helper= clone --branch main --single-branch https://github.com/cceyy90/indtkp-asist.git /opt/indtkp
    sudo bash /opt/indtkp/deploy/install.sh
    ```
 

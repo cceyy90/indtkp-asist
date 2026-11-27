@@ -37,7 +37,7 @@ if [[ ! -L "$CURRENT" || ! -d "$RELEASES" ]]; then
   exit 1
 fi
 remote=$(git -C "$APP_DIR" remote get-url origin)
-if [[ "$remote" != "https://github.com/cnbrkc/indtkp-asist.git" && "$remote" != "https://github.com/cnbrkc/indtkp-asist" ]]; then
+if [[ "$remote" != "https://github.com/cceyy90/indtkp-asist.git" && "$remote" != "https://github.com/cceyy90/indtkp-asist" ]]; then
   echo "Refusing update: origin must be the clean HTTPS repository URL (no embedded credentials)." >&2
   exit 1
 fi

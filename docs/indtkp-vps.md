@@ -13,7 +13,7 @@ Ubuntu 22.04 veya 24.04, en az 2 GB RAM (tek başına indtkp için yeterli), SSH
 ```bash
 sudo apt-get update
 sudo apt-get install -y git sudo
-sudo git -c credential.helper= clone --branch main --single-branch https://github.com/cnbrkc/indtkp-asist.git /opt/indtkp
+sudo git -c credential.helper= clone --branch main --single-branch https://github.com/cceyy90/indtkp-asist.git /opt/indtkp
 sudo bash /opt/indtkp/deploy/install.sh
 ```
 

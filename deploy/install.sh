@@ -6,7 +6,7 @@ APP_DIR=/opt/indtkp
 STATE_DIR=/etc/indtkp
 ENV_FILE=/etc/indtkp.env
 SERVICE_USER=indtkp
-REPO_URL=https://github.com/cnbrkc/indtkp-asist.git
+REPO_URL=https://github.com/cceyy90/indtkp-asist.git
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   echo "Run as root: sudo bash $APP_DIR/deploy/install.sh" >&2

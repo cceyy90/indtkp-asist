@@ -152,7 +152,7 @@ mkdir -p /opt/{indtkp,otoxtra,rlstg,shared/queue/{incoming,processed,scheduled,d
 # Her bot kendi venv'inde (bağımlılık çakışması olmasın)
 for d in indtkp otoxtra rlstg; do python3 -m venv /opt/$d/.venv; done
 
-git clone https://github.com/cnbrkc/indtkp-asist.git /opt/indtkp
+git clone https://github.com/cceyy90/indtkp-asist.git /opt/indtkp
 git clone https://github.com/cnbrkc/otoXtra-bot.git  /opt/otoxtra
 git clone https://github.com/cnbrkc/rlstg-asist.git  /opt/rlstg
 
@@ -492,7 +492,7 @@ echo '/swapfile none swap sw 0 0' >> /etc/fstab
 timedatectl set-timezone Europe/Istanbul
 echo "== 3/6 kod =="
 mkdir -p /opt/{shared/queue/{incoming,processed,scheduled,done,failed},bin}
-git clone https://github.com/cnbrkc/indtkp-asist.git /opt/indtkp
+git clone https://github.com/cceyy90/indtkp-asist.git /opt/indtkp
 git clone https://github.com/cnbrkc/otoXtra-bot.git  /opt/otoxtra
 git clone https://github.com/cnbrkc/rlstg-asist.git  /opt/rlstg
 for d in indtkp otoxtra rlstg; do

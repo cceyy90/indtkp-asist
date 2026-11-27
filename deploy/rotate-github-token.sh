@@ -15,7 +15,7 @@ TRANSACTION_FILE=/etc/indtkp/update-transaction.json
 [[ ! -L /run/lock/indtkp && -d /run/lock/indtkp && ! -L "$LOCK_FILE" && -f "$LOCK_FILE" ]] || exit 4
 [[ $(stat -c '%u:%g:%a' "$LOCK_FILE") == "0:$(getent group indtkp | cut -d: -f3):660" ]] || exit 4
 remote=$(git -C "$APP_DIR" remote get-url origin 2>/dev/null || true)
-[[ "$remote" == "https://github.com/cnbrkc/indtkp-asist.git" || "$remote" == "https://github.com/cnbrkc/indtkp-asist" ]] || exit 4
+[[ "$remote" == "https://github.com/cceyy90/indtkp-asist.git" || "$remote" == "https://github.com/cceyy90/indtkp-asist" ]] || exit 4
 
 IFS= read -r token || [[ -n ${token:-} ]]
 if [[ ! ${token:-} =~ ^github_pat_[A-Za-z0-9_]{29,245}$ ]]; then

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Store and validate a repo-scoped, read-only GitHub token without exposing it.
+# Store and validate a repo-scoped GitHub token without exposing it.
 set -euo pipefail
 unset GH_READ_TOKEN GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_CURL_VERBOSE GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF GIT_TRACE_SETUP GIT_TRACE_SHALLOW
 APP_DIR=/opt/indtkp
@@ -58,7 +58,7 @@ if [[ -e "$SECRET_FILE" ]]; then
 fi
 remote=$(git -C "$APP_DIR" remote get-url origin)
 case "$remote" in
-  https://github.com/cnbrkc/indtkp-asist.git|https://github.com/cnbrkc/indtkp-asist) ;;
+  https://github.com/cceyy90/indtkp-asist.git|https://github.com/cceyy90/indtkp-asist) ;;
   *) echo "Refusing unexpected origin URL; configure the repository's clean HTTPS URL first." >&2; exit 1 ;;
 esac
 
@@ -74,7 +74,7 @@ if [[ -s "$SECRET_FILE" && "$replace" != true ]]; then
   # shellcheck disable=SC1090
   source "$SECRET_FILE"
   if validate_token "${GH_READ_TOKEN:-}"; then
-    echo "Existing GitHub read token is valid for origin/main; it was preserved."
+    echo "Existing GitHub token is valid for origin/main; it was preserved."
     unset GH_READ_TOKEN
     exit 0
   fi
@@ -83,7 +83,7 @@ if [[ -s "$SECRET_FILE" && "$replace" != true ]]; then
   exit 1
 fi
 
-read -r -s -p "Fine-grained GitHub token (Contents: read-only): " token
+read -r -s -p "Fine-grained GitHub token: " token
 printf '\n'
 if [[ ! "$token" =~ ^github_pat_[A-Za-z0-9_]{29,245}$ ]]; then
   unset token
@@ -92,7 +92,7 @@ if [[ ! "$token" =~ ^github_pat_[A-Za-z0-9_]{29,245}$ ]]; then
 fi
 if ! validate_token "$token"; then
   unset token
-  echo "GitHub read access check failed. Verify repo access, token expiry, and Contents: read permission; existing token was not changed." >&2
+  echo "GitHub access check failed. Verify repo access, token expiry, and repository access permission; existing token was not changed." >&2
   exit 1
 fi
 umask 077
@@ -104,4 +104,4 @@ chmod 0600 "$tmp_file"
 mv -f "$tmp_file" "$SECRET_FILE"
 trap - EXIT
 unset token GH_READ_TOKEN
-echo "GitHub read token validated and stored as root:root 0600 in $SECRET_FILE. Token value was not displayed."
+echo "GitHub token validated and stored as root:root 0600 in $SECRET_FILE. Token value was not displayed."
