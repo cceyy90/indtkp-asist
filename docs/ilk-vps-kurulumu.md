@@ -9,12 +9,12 @@ Bu, GitHub hesabının parolası değildir.
 1. GitHub'da **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token** sayfasını aç.
 2. Repository owner olarak depoyu seç; **Only select repositories** altında yalnız `indtkp-asist` seç.
 3. Repository permissions bölümünde yalnız **Contents: Read-only** ver. Başka izin ekleme.
-4. Mümkünse süreli bir bitiş tarihi seç. GitHub veya kurum politikası izin veriyorsa süresiz seçenek de olabilir; politika bunu reddedebilir. Bitiş tarihinden önce `/tokenyenile` ile yeni token üret.
+4. GitHub izin veriyorsa **süresiz (No expiration)** seçeneğini tercih et. Hesap, organizasyon veya enterprise politikası süresiz token'ı yasaklıyorsa sunulan **en uzun süreli** seçeneği kullan. Token'ı gerektiğinde çalışan bot üzerinden `/tokenyenile` ile değiştirebilirsin.
 5. Token'ı oluşturduğunda GitHub bir kez gösterir. Güvenli bir yerde geçici olarak tut; terminal dışında kimseyle paylaşma.
 
-## İlk kurulum
+## İlk kurulum — sağlayıcı paneli ve SSH (bir defaya mahsus)
 
-İlk kurulumda bot henüz çalışmadığından Telegram'dan `/tokenyenile` gönderemezsin. İlk token ve Telegram oturum kurulumu için bir defaya mahsus VPS terminaline ihtiyaç vardır.
+İlk kurulumda bot henüz çalışmadığından Telegram'dan `/tokenyenile` gönderemezsin. VPS'yi oluşturmak için sağlayıcı paneli; ilk GitHub klonlaması ve Telegram oturumu için güvenilir SSH/web konsol oturumu gerekir. Bu adımlar tamamlanıp bot çalışınca olağan yönetimi Telegram'dan yapabilirsin; panel/SSH'ye günlük güncelleme veya token rotasyonu için gerekmez.
 
 1. Sağlayıcının panelinde Ubuntu 22.04 veya 24.04 VPS oluştur (en az 2 GB RAM önerilir). Kendi bilgisayarının **public SSH key**'ini ekle; parola ile root SSH açma. Daha önce SSH key oluşturmadıysan bilgisayarında Terminal/PowerShell açıp `ssh-keygen -t ed25519 -C "indtkp-vps"` çalıştır; oluşturulan `.pub` dosyası public key'dir. Panel yalnız public key'i ister. Özel key dosyanı kimseye gönderme. Panelde gösterilen IP adresini not et.
 2. SSH ile `ssh KULLANICI_ADI@VPS_IP_ADRESI` komutunu kullanarak bağlan. Kullanıcı adı ve IP'yi sağlayıcı panelinden al. Terminal uygulaması bilmiyorsan sağlayıcının web konsolunu kullanabilirsin. İstenen ilk GitHub PAT'ını komut satırına değil, Git'in gizli parola istemine yaz.
@@ -33,7 +33,7 @@ Bu, GitHub hesabının parolası değildir.
 
 > İlk klonlama sırasında private depoya erişilemiyorsa token'ın yalnız bu depoya eriştiğini, **Contents: Read-only** izni olduğunu ve süresinin dolmadığını kontrol et. Token'ı komuta yazma.
 
-## Günlük komutlar
+## Kurulum sonrası — Telegram'dan yönetim
 
 - **`/guncelle`** — Yetkili admin olarak botun kontrol sohbetinde gönder. Yalnız GitHub `main` sürümünü indirir; yeni sürüm önce kontrol edilir. Başarılı başlangıç doğrulanamazsa önceki sürüme geri döner ve sonucu Telegram'dan bildirir. Config, Telegram sırları ve ürün takipleri release kodundan ayrıdır.
 - **`/restart`** — Yetkili admin olarak kontrol sohbetinde gönder. Yalnız çalışan servisi yeniden başlatır; kod indirmez veya güncellemez.
