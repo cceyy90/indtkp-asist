@@ -100,8 +100,11 @@ class PrivateControlEvent:
         self.id = message["message_id"]
         self.raw_text = message.get("text", "")
 
-    async def reply(self, text):
-        result = await self.api.call("sendMessage", {"chat_id": self.chat_id, "text": text})
+    async def reply(self, text, buttons=None):
+        payload = {"chat_id": self.chat_id, "text": text}
+        if buttons is not None:
+            payload["reply_markup"] = buttons
+        result = await self.api.call("sendMessage", payload)
         return PrivateReply(self.api, self.chat_id, result["message_id"])
 
     async def get_chat(self):
@@ -116,6 +119,24 @@ def authorized_private_message(message, allowed_ids):
         and message.get("chat", {}).get("id") == message.get("from", {}).get("id")
         and not message.get("from", {}).get("is_bot", False)
         and isinstance(message.get("text"), str)
+    )
+
+
+def authorized_private_callback(callback, allowed_ids):
+    if not isinstance(callback, dict):
+        return False
+    message = callback.get("message")
+    sender = callback.get("from")
+    chat = message.get("chat") if isinstance(message, dict) else None
+    return (
+        isinstance(sender, dict)
+        and isinstance(chat, dict)
+        and sender.get("id") in allowed_ids
+        and not sender.get("is_bot", False)
+        and chat.get("type") == "private"
+        and chat.get("id") == sender.get("id")
+        and isinstance(callback.get("data"), str)
+        and isinstance(callback.get("id"), str)
     )
 
 
@@ -155,7 +176,8 @@ async def _notify_skipped_backlog(api, old, allowed_ids, now, max_age):
 
 
 async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
-                                backlog_notice_seconds=900, clock=None):
+                                backlog_notice_seconds=900, clock=None,
+                                callback_handler=None):
     """One consumer per token. Never delete an existing webhook implicitly.
 
     Updates queued before startup are intentionally skipped, so an old /restart
@@ -190,7 +212,7 @@ async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
                     return
                 old = await api.call("getUpdates", {
                     "offset": -1, "limit": 1, "timeout": 0,
-                    "allowed_updates": ["message"],
+                    "allowed_updates": ["message", "callback_query"],
                 })
                 if old:
                     offset = old[-1]["update_id"] + 1
@@ -201,7 +223,7 @@ async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
                 _poll_state("running")
                 log.info("Bot özel komutları hazır; özel sohbetten /start gönder.")
                 await _report(on_status, "running", me.get("username") or "")
-            payload = {"timeout": 20, "allowed_updates": ["message"]}
+            payload = {"timeout": 20, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 payload["offset"] = offset
             updates = await api.call("getUpdates", payload)
@@ -212,6 +234,35 @@ async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
             _poll_state("running", last_error="")
             for update in updates:
                 offset = update["update_id"] + 1
+                callback = update.get("callback_query")
+                if callback is not None:
+                    if not authorized_private_callback(callback, allowed_ids()):
+                        try:
+                            await api.call("answerCallbackQuery", {
+                                "callback_query_id": callback.get("id", ""),
+                                "text": "Bu menüyü kullanmaya yetkin yok.",
+                                "show_alert": True,
+                            })
+                        except Exception:
+                            pass
+                        continue
+                    try:
+                        await api.call("answerCallbackQuery", {
+                            "callback_query_id": callback["id"],
+                        })
+                        if callback_handler is not None:
+                            await callback_handler(callback)
+                    except Exception as exc:
+                        log.error("Özel menü düğmesi işlenemedi: %s", type(exc).__name__)
+                        try:
+                            await api.call("sendMessage", {
+                                "chat_id": callback["message"]["chat"]["id"],
+                                "text": "⚠️ Menü işlemi tamamlanamadı. /komutlar ile yeniden aç.",
+                            })
+                        except Exception:
+                            pass
+                    continue
+
                 message = update.get("message")
                 if not authorized_private_message(message, allowed_ids()):
                     continue

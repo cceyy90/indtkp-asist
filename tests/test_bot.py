@@ -36,6 +36,7 @@ import appstate  # noqa: E402
 import analysis as analysis_mod  # noqa: E402
 import botentities  # noqa: E402
 import commandtext  # noqa: E402
+import commandmenu  # noqa: E402
 import confutil  # noqa: E402
 import dedupbadge  # noqa: E402
 import dedupmatch  # noqa: E402
@@ -450,6 +451,32 @@ class MatchModeTest(unittest.TestCase):
             problems = preflight.check_environment(config)
         self.assertTrue(any("match_mode" in p for p in problems), problems)
         self.assertTrue(any("forward_all" in p for p in problems), problems)
+
+
+class CommandMenuTest(unittest.TestCase):
+    def test_every_canonical_command_is_in_a_leaf_page(self):
+        canonical = set(dict(commandtext.COMMAND_DESCRIPTIONS))
+        self.assertTrue(canonical <= commandmenu.leaf_command_coverage())
+        self.assertFalse(commandmenu.leaf_command_coverage() - canonical)
+
+    def test_home_and_subpage_breadcrumb_navigation(self):
+        home, home_buttons = commandmenu.render_page(commandmenu.HOME_PAGE)
+        self.assertIn("Liste ve filtreler", home)
+        self.assertIn("Yardım ve araçlar", home)
+        self.assertEqual(sum(map(len, home_buttons)), 6)
+
+        page, buttons = commandmenu.render_page("telegram-filters")
+        self.assertIn("Komutlar > Liste ve filtreler > Telegram filtreleri", page)
+        self.assertIn("/tgfiltreac", page)
+        actions = [item.action for row in buttons for item in row]
+        self.assertIn("page:lists", actions)
+        self.assertIn("page:home", actions)
+
+    def test_callback_parser_rejects_unknown_routes_and_commands(self):
+        self.assertEqual(commandmenu.parse_callback_data(b"cmdmenu:page:home"), ("page", "home"))
+        self.assertIsNone(commandmenu.parse_callback_data(b"cmdmenu:page:missing"))
+        self.assertIsNone(commandmenu.parse_callback_data(b"cmdmenu:command:/legacy"))
+        self.assertIsNone(commandmenu.parse_callback_data(b"unrelated"))
 
 
 class TelegramCommandTest(unittest.TestCase):

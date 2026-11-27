@@ -212,6 +212,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
     async def on_new_message(event: events.NewMessage.Event) -> None:
         return await listener.on_new_message(rt, event)
 
+    @rt.client.on(events.CallbackQuery(pattern=rb"^cmdmenu:"))
+    async def on_command_menu_callback(event) -> None:
+        return await controlcmds.handle_command_menu_callback(rt, event)
+
     rt.poll_delivery_tasks = set()
 
     # Özel komutlar ve fırsat kuyruğu ayrı görevlerde çalışır; açılış mesajı gönderilmez.
@@ -224,6 +228,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             private_tasks.append(asyncio.create_task(poll_private_commands(
                 rt.private_api, lambda: appstate.ADMIN_IDS | {appstate.SELF_ID}, on_control_message,
                 functools.partial(private_status_changed, rt),
+                callback_handler=functools.partial(controlcmds.handle_private_command_menu_callback, rt),
             )))
             await asyncio.sleep(0)  # poller görevi ilk adımını atsın
             for _ in range(40):  # poller başlangıcına en fazla ~10 sn tanı

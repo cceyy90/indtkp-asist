@@ -13,6 +13,7 @@ from telethon import events
 
 import appstate
 import botapi
+import commandmenu
 import chatresolve
 import dm_filters
 import gitops
@@ -598,6 +599,89 @@ async def handle_pending_message(rt: Runtime, event: events.NewMessage.Event,
     return False
 
 
+class _MenuCallbackCommandEvent:
+    """Adapt an authorized Telethon menu tap to the existing text-command handler."""
+    def __init__(self, rt: Runtime, callback_event: Any, raw_text: str):
+        self.rt = rt
+        self.callback_event = callback_event
+        self.chat_id = int(callback_event.chat_id)
+        self.sender_id = int(callback_event.sender_id)
+        self.id = int(getattr(callback_event, "message_id", 0) or
+                      getattr(getattr(callback_event, "message", None), "id", 0) or 0)
+        self.raw_text = raw_text
+
+    async def reply(self, text: str, buttons=None):
+        return await self.rt.client.send_message(self.chat_id, text, buttons=buttons)
+
+    async def get_chat(self):
+        return await self.rt.client.get_entity(self.chat_id)
+
+
+async def handle_command_menu_callback(rt: Runtime, event: Any) -> None:
+    """Authorize and route inline-menu callbacks from Telethon control chats."""
+    try:
+        sender_id = int(event.sender_id)
+        chat_id = int(event.chat_id)
+    except (AttributeError, TypeError, ValueError):
+        await event.answer("Menü işlemi okunamadı.", alert=True)
+        return
+    allowed_senders = appstate.ADMIN_IDS | {appstate.SELF_ID}
+    private_control = config_flag(rt.store.config.get("private_control"), False)
+    allowed_chats = set(appstate.CONTROL_IDS)
+    if private_control:
+        allowed_chats.add(appstate.SELF_ID)
+    if sender_id not in allowed_senders or chat_id not in allowed_chats:
+        await event.answer("Bu menüyü kullanmaya yetkin yok.", alert=True)
+        return
+
+    action = commandmenu.parse_callback_data(getattr(event, "data", None))
+    if action is None:
+        await event.answer("Bu menü geçersiz veya süresi dolmuş.", alert=True)
+        return
+    kind, value = action
+    if kind == "page":
+        text, _ = commandmenu.render_page(value)
+        await event.answer()
+        try:
+            await event.edit(text, buttons=commandmenu.telethon_buttons(value))
+        except Exception as exc:  # noqa: BLE001 - stale callbacks must not break bot
+            log.warning("Komut menüsü güncellenemedi (%s).", type(exc).__name__)
+        return
+
+    await event.answer("Komut çalıştırılıyor…")
+    await on_control_message(rt, _MenuCallbackCommandEvent(rt, event, value))
+
+
+async def handle_private_command_menu_callback(rt: Runtime, callback: dict) -> None:
+    """Bot API callback adapter for the authorized admin's direct private chat."""
+    action = commandmenu.parse_callback_data(callback.get("data"))
+    if action is None:
+        return
+    kind, value = action
+    message = callback["message"]
+    if kind == "page":
+        text, _ = commandmenu.render_page(value)
+        try:
+            await rt.private_api.call("editMessageText", {
+                "chat_id": message["chat"]["id"],
+                "message_id": message["message_id"],
+                "text": text,
+                "reply_markup": commandmenu.bot_api_markup(value),
+            })
+        except Exception as exc:  # noqa: BLE001 - repeated tap on same page is harmless
+            if getattr(exc, "code", None) != 400:
+                log.warning("Özel komut menüsü güncellenemedi (%s).", type(exc).__name__)
+        return
+
+    event_message = {
+        "chat": message["chat"],
+        "from": callback["from"],
+        "message_id": message["message_id"],
+        "text": value,
+    }
+    await on_control_message(rt, PrivateControlEvent(rt.private_api, event_message))
+
+
 async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> None:
     """Kontrol sohbetine ve özel sohbete gelen her mesajı yorumlar: komutları (/durum, /ekle, /kaydet, /analiz, /kaynaktest ...) ve taslak yanıtlarını ilgili işleyiciye dağıtır."""
     if not is_control_event(rt, event):
@@ -793,7 +877,13 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
             appstate.RESTARTING = False
             await control_reply(rt, event, "⚠️ " + message + "\n" + getattr(rt, "shutdown_note", "Cursor yedeği alındı.") + "\nCursor yedeği alındı ama yeni çalışma başlatılamadı; mevcut süreç çalışmaya devam ediyor.")
     elif command == COMMAND_HELP:
-        await control_reply(rt, event, HELP_TEXT)
+        menu_text, _ = commandmenu.render_page(commandmenu.HOME_PAGE)
+        buttons = (
+            commandmenu.bot_api_markup(commandmenu.HOME_PAGE)
+            if isinstance(event, PrivateControlEvent)
+            else commandmenu.telethon_buttons(commandmenu.HOME_PAGE)
+        )
+        await control_reply(rt, event, menu_text, buttons=buttons)
     elif command == COMMAND_WEB_TRACK:
         await control_reply(rt, event, "Ürün takip menüsü için bildirim botunun özel sohbetinde /webtakip yaz.")
     elif command in CMD_ANALYZE:

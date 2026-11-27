@@ -30,6 +30,7 @@ import botapi  # noqa: E402
 import appstate  # noqa: E402
 import analysis  # noqa: E402
 import commandtext  # noqa: E402
+import commandmenu  # noqa: E402
 import constants  # noqa: E402
 import dedupbadge  # noqa: E402
 import producttitle  # noqa: E402
@@ -120,6 +121,23 @@ class FakeMessage:
         return f"<mesaj:{self.id}>"
 
 
+class FakeMenuCallback:
+    def __init__(self, data, chat_id=GROUP_ID, sender_id=ADMIN_ID, message_id=900):
+        self.data = data
+        self.chat_id = chat_id
+        self.sender_id = sender_id
+        self.message_id = message_id
+        self.answers = []
+        self.edits = []
+
+    async def answer(self, text=None, alert=False):
+        self.answers.append((text, alert))
+
+    async def edit(self, text, buttons=None):
+        self.edits.append((text, buttons))
+        return self
+
+
 class FakeEvent:
     _next_reply_id = 500
 
@@ -134,8 +152,9 @@ class FakeEvent:
         self.replies: list[str] = []
         self.sent_replies: list[FakeSent] = []
 
-    async def reply(self, text):
+    async def reply(self, text, buttons=None):
         self.replies.append(text)
+        self.reply_buttons = buttons
         FakeEvent._next_reply_id += 1
         sent = FakeSent(FakeEvent._next_reply_id, text)
         self.sent_replies.append(sent)
@@ -395,9 +414,10 @@ class IntegrationTest(MainHarness, unittest.TestCase):
     def test_handlers_are_registered_without_chats_filter(self):
         """chats= filtresi Telethon tarafından ilk mesajda çözülür ve hata verirse tüm
         update akışını öldürür; bu yüzden hiç kullanılmamalı."""
-        self.assertEqual(len(self.client.handlers), 2)
-        for builder, _ in self.client.handlers:
-            self.assertIsNone(builder.chats)
+        self.assertEqual(len(self.client.handlers), 3)
+        self.assertIsNone(self.client.handlers[0][0].chats)
+        self.assertIsNone(self.client.handlers[1][0].chats)
+        self.assertIsInstance(self.client.handlers[2][0], bot.events.CallbackQuery)
 
     def test_startup_does_not_crash_on_string_ids(self):
         """Eski hata: control_chat/destination string verilince ValueError."""
@@ -460,9 +480,61 @@ class IntegrationTest(MainHarness, unittest.TestCase):
                 )
                 self.assertIn(f"Bilinmeyen komut: {command}", "\n".join(event.replies))
 
-    def test_help_command_works(self):
+    def test_help_command_opens_hierarchical_menu_instead_of_full_dump(self):
         event = self._call(self.client.handlers[0][1], FakeEvent(GROUP_ID, ADMIN_ID, "/komutlar"))
-        self.assertIn("/kaynaktest", event.replies[0])
+        self.assertIn("🧭 Komutlar", event.replies[0])
+        self.assertIn("Liste ve filtreler", event.replies[0])
+        self.assertNotIn("/kaynaktest", event.replies[0])
+        self.assertTrue(event.reply_buttons)
+
+    def test_inline_menu_navigation_keeps_breadcrumb_and_back_routes(self):
+        from types import SimpleNamespace
+
+        rt = SimpleNamespace(
+            store=SimpleNamespace(config={"private_control": False}),
+            client=self.client,
+            tracker=None,
+            token_rotation_state=None,
+        )
+        category = FakeMenuCallback(b"cmdmenu:page:lists")
+        self._call(lambda event: bot.controlcmds.handle_command_menu_callback(rt, event), category)
+        self.assertIn("Komutlar > Liste ve filtreler", category.edits[-1][0])
+        self.assertIn("Liste düzenleme", category.edits[-1][0])
+        self.assertEqual(category.answers[-1][1], False)
+
+        subcategory = FakeMenuCallback(b"cmdmenu:page:telegram-filters")
+        self._call(lambda event: bot.controlcmds.handle_command_menu_callback(rt, event), subcategory)
+        self.assertIn("Komutlar > Liste ve filtreler > Telegram filtreleri", subcategory.edits[-1][0])
+        nav_actions = [item.action for row in commandmenu.page_buttons("telegram-filters") for item in row]
+        self.assertIn("page:lists", nav_actions)
+        self.assertIn("page:home", nav_actions)
+
+    def test_inline_menu_command_button_uses_existing_dispatch(self):
+        from types import SimpleNamespace
+
+        rt = SimpleNamespace(
+            store=SimpleNamespace(config={"private_control": False}),
+            client=self.client,
+            tracker=None,
+            token_rotation_state=None,
+        )
+        event = FakeMenuCallback(b"cmdmenu:command:/kaynaklar")
+        self._call(lambda callback: bot.controlcmds.handle_command_menu_callback(rt, callback), event)
+        self.assertIn("İzlenen", self.client.sent[-1][1])
+        self.assertEqual(event.edits, [], "komut çalıştırılır, menü mevcut konumunda kalır")
+
+    def test_unauthorized_inline_menu_callback_is_rejected(self):
+        from types import SimpleNamespace
+
+        rt = SimpleNamespace(
+            store=SimpleNamespace(config={"private_control": False}),
+            client=self.client,
+            tracker=None,
+        )
+        event = FakeMenuCallback(b"cmdmenu:page:management", sender_id=424242)
+        self._call(lambda callback: bot.controlcmds.handle_command_menu_callback(rt, callback), event)
+        self.assertEqual(event.edits, [])
+        self.assertTrue(event.answers[-1][1])
 
     def test_source_command_lists_failures(self):
         event = self._call(self.client.handlers[0][1], FakeEvent(GROUP_ID, ADMIN_ID, "/kaynaklar"))

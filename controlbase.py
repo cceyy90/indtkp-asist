@@ -73,7 +73,8 @@ async def delete_command_messages(rt: Runtime, chat_id: int, message_ids: Sequen
 
 async def control_reply(rt: Runtime, event: events.NewMessage.Event, text: str, *,
                         limit: int = 3500,
-                        stale: Sequence[int] = ()) -> list[int]:
+                        stale: Sequence[int] = (),
+                        buttons=None) -> list[int]:
     """Komut yanıtını gönder ve önceki komut alışverişini sil.
 
     ``stale``: bu alışveriş sırasında oluşup sonradan silinmesi gereken ek
@@ -81,8 +82,16 @@ async def control_reply(rt: Runtime, event: events.NewMessage.Event, text: str, 
     silinmez; temizlik yalnızca komut diyaloğuyla sınırlıdır.
     """
     sent_ids: list[int] = []
-    for chunk in chunk_text(text, limit):
-        sent_ids += sent_message_ids(await event.reply(chunk))
+    chunks = chunk_text(text, limit)
+    for index, chunk in enumerate(chunks):
+        # Attach the menu keyboard only to the final chunk if an unusual long
+        # page ever needs splitting.
+        markup = buttons if index == len(chunks) - 1 else None
+        if markup is None:
+            sent = await event.reply(chunk)
+        else:
+            sent = await event.reply(chunk, buttons=markup)
+        sent_ids += sent_message_ids(sent)
     # Keep private dialogue history; never let the user-client cleanup
     # delete a DM offer or a bot message with a colliding numeric ID.
     if isinstance(event, PrivateControlEvent) or not appstate.CLEAN_COMMANDS:
