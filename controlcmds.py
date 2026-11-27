@@ -21,6 +21,8 @@ import pollcursor
 import runtimecfg
 import statusreport
 import timefmt
+import updateflow
+import tokenrotation
 from analysis import (
     ANALYSIS_QUERY_MAX_LINES,
     analysis_query_pattern,
@@ -54,6 +56,8 @@ from commandtext import (
     COMMAND_HELP,
     COMMAND_ID,
     COMMAND_RESTART,
+    COMMAND_UPDATE,
+    COMMAND_TOKEN_RENEW,
     COMMAND_SETTINGS_SAVE,
     COMMAND_SOURCES,
     COMMAND_START,
@@ -621,6 +625,12 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
         )
         return
 
+    if await tokenrotation.handle_pending(
+        rt, event, raw, command,
+        lambda text: control_reply(rt, event, text),
+    ):
+        return
+
     # Owner-only optional feature. Existing config drafts always retain priority.
     if rt.tracker and isinstance(event, PrivateControlEvent) and event.sender_id == appstate.SELF_ID:
         handled = await rt.tracker.handle(event, raw, existing_pending=peek_pending(pending_key(event)) is not None)
@@ -724,15 +734,48 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
             f'  "control_chat": {event.chat_id},\n'
             f'  "admin_user_id": {event.sender_id}'
         )
+    elif command == COMMAND_TOKEN_RENEW:
+        if rest:
+            deleted = await tokenrotation.delete_sensitive_message(rt, event)
+            suffix = " Token mesajı silindi." if deleted else " Token içeren bu mesaj sohbet geçmişinde kalmış olabilir; gerektiğinde token'ı iptal edin."
+            await control_reply(rt, event, "Token'ı komut argümanı olarak değil, /tokenyenile akışı başladıktan sonra ayrı mesajda gönderin." + suffix)
+            return
+        started, message = await tokenrotation.begin(rt, event)
+        if not started:
+            await control_reply(rt, event, "⚠️ " + message)
+        else:
+            await control_reply(rt, event, message)
+    elif command == COMMAND_UPDATE:
+        if not gitops.is_server_deployment():
+            await control_reply(rt, event, "ℹ️ /guncelle yalnızca VPS servisinde kullanılabilir.")
+            return
+        queued, message, request_id = updateflow.enqueue_update(event.chat_id, event.sender_id)
+        if queued:
+            await control_reply(
+                rt, event,
+                f"⏳ {message}\nİstek: {request_id[:12]} — sonuç güncelleme tamamlanınca Telegram'dan bildirilecek.",
+            )
+        else:
+            await control_reply(rt, event, "⚠️ " + message)
     elif command == COMMAND_RESTART:
         if gitops.is_server_deployment():
-            ok_save = await lifecycle.request_user_restart(
-                rt,
-                lambda: control_reply(
-                    rt, event,
-                    "✅ Cursor kaydedildi. VPS servisi güvenli biçimde yeniden başlatılıyor.",
-                ),
-            )
+            if getattr(rt, "token_rotation_state", None):
+                await control_reply(rt, event, "⏳ Token yenileme oturumu açık; bakım çakışmasını önlemek için önce özel sohbette /iptal gönderin.")
+                return
+            maintenance_fd, lock_error = updateflow.try_acquire_maintenance_lock()
+            if maintenance_fd is None:
+                await control_reply(rt, event, "⏳ " + (lock_error or "Başka bir bakım işlemi sürüyor."))
+                return
+            try:
+                ok_save = await lifecycle.request_user_restart(
+                    rt,
+                    lambda: control_reply(
+                        rt, event,
+                        "✅ Cursor kaydedildi. VPS servisi güvenli biçimde yeniden başlatılıyor.",
+                    ),
+                )
+            finally:
+                updateflow.release_maintenance_lock(maintenance_fd)
             if not ok_save:
                 await control_reply(rt, event, "✗ Restart iptal — cursor kalıcılaştırılamadı; mevcut bot çalışmaya devam ediyor.")
             return

@@ -40,6 +40,8 @@ from dmcontrol import prepare_private_offer
 from lifecycle import private_status_changed
 from listener import fast_poll_loop
 from private_bot import BotAPI, poll_health, poll_private_commands, PrivateOfferQueue
+import systemd_notify
+import updateflow
 from runtime import Runtime
 from textutil import display_name
 
@@ -213,7 +215,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     rt.poll_delivery_tasks = set()
 
     # Özel komutlar ve fırsat kuyruğu ayrı görevlerde çalışır; açılış mesajı gönderilmez.
-    private_tasks = []
+    private_tasks = [asyncio.create_task(updateflow.report_update_result(rt.client))]
     if rt.tracker:
         private_tasks.append(asyncio.create_task(rt.tracker.run()))
     if rt.private_api:
@@ -235,6 +237,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
         private_tasks.append(asyncio.create_task(fast_poll_loop(rt)))
 
     log.info("Dinleniyor... (kaynak=%d, kontrol=%s, hedef=%s)", len(appstate.SOURCE_IDS), sorted(appstate.CONTROL_IDS), appstate.DESTINATION_LABEL)
+    if not rt.client.is_connected():
+        raise RuntimeError("Telegram bağlantısı hazır olmadan systemd READY bildirilmeyecek.")
+    if os.getenv("NOTIFY_SOCKET") and not systemd_notify.mark_ready(connected=True):
+        raise RuntimeError("systemd READY bildirimi gönderilemedi.")
 
     # SIGTERM uses the same prepare-before-disconnect protocol as /restart.
     loop = asyncio.get_running_loop()

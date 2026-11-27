@@ -234,6 +234,8 @@ class RestartFlowTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(controlcmds, "is_control_event", return_value=True),
             mock.patch.object(controlcmds, "is_admin_event", return_value=True),
             mock.patch.object(controlcmds.gitops, "is_server_deployment", return_value=True),
+            mock.patch.object(controlcmds.updateflow, "try_acquire_maintenance_lock", return_value=(123, None)),
+            mock.patch.object(controlcmds.updateflow, "release_maintenance_lock"),
             mock.patch.object(controlcmds, "control_reply", side_effect=fail_reply),
             mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
                               side_effect=self._persist_once),

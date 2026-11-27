@@ -2,19 +2,24 @@
 Description=Telegram indirim takipçisi (indtkp)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=indtkp
 Group=indtkp
-WorkingDirectory=/opt/indtkp
+WorkingDirectory=/opt/indtkp/current
 EnvironmentFile=/etc/indtkp.env
 Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=DEPLOYMENT_MODE=server
-ExecStart=/opt/indtkp/.venv/bin/python /opt/indtkp/bot.py
+ExecStart=/opt/indtkp/current/.venv/bin/python /opt/indtkp/current/bot.py
 Restart=always
 RestartSec=15
 KillSignal=SIGTERM
+TimeoutStartSec=120
 TimeoutStopSec=30
 MemoryMax=1G
 UMask=0027
@@ -22,7 +27,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/etc/indtkp
+ReadWritePaths=/etc/indtkp /run/lock/indtkp
 
 [Install]
 WantedBy=multi-user.target

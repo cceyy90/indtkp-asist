@@ -504,6 +504,16 @@ class IntegrationTest(MainHarness, unittest.TestCase):
         self.assertIn("424242", reply, "kullanıcı kendi ID'sini görebilmeli")
         self.assertIn("admin_user_id", reply, "yetki config üzerinden verilmeli")
 
+    def test_update_command_is_admin_only_and_server_only(self):
+        stranger = self._call(
+            self.client.handlers[0][1], FakeEvent(GROUP_ID, 424242, "/guncelle"),
+        )
+        self.assertIn("yetkin yok", stranger.replies[0])
+        admin = self._call(
+            self.client.handlers[0][1], FakeEvent(GROUP_ID, ADMIN_ID, "/guncelle"),
+        )
+        self.assertIn("yalnızca VPS", admin.replies[0])
+
     def test_command_from_unrelated_chat_is_ignored(self):
         event = self._call(self.client.handlers[0][1], FakeEvent(-1009999999999, ADMIN_ID, "/durum"))
         self.assertEqual(event.replies, [])
