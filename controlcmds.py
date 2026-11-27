@@ -833,7 +833,11 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
         if not gitops.is_server_deployment():
             await control_reply(rt, event, "ℹ️ /guncelle yalnızca VPS servisinde kullanılabilir.")
             return
-        queued, message, request_id = updateflow.enqueue_update(event.chat_id, event.sender_id)
+        queued, message, request_id = updateflow.enqueue_update(
+            event.chat_id,
+            event.sender_id,
+            notify_via_bot_api=isinstance(event, PrivateControlEvent),
+        )
         if queued:
             await control_reply(
                 rt, event,

@@ -59,6 +59,12 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("origin must be the clean HTTPS repository URL", script)
         self.assertLess(script.index("_atomic_json(Path(sys.argv[1])"), script.index("mv -Tf -- \"$next_link\" \"$CURRENT\""))
         self.assertIn("PathExists=/etc/indtkp/update-request.json", unit)
+        self.assertIn('>"$preflight_log" 2>&1', script)
+        self.assertIn("preflight_failure_details", script)
+        self.assertIn('STATE_WRITER="$stage/updateflow.py"', script)
+        self.assertIn('STATE_WRITER="$new_target/updateflow.py"', script)
+        self.assertLess(script.index('set_result failed "$message"'), script.index('cleanup_stage', script.index('rollback_and_fail()')))
+        self.assertNotIn('--check >/dev/null', script)
 
     def test_notify_ready_requires_telegram_connection(self):
         with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@indtkp-test"}, clear=False):

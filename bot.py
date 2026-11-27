@@ -219,7 +219,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
     rt.poll_delivery_tasks = set()
 
     # Özel komutlar ve fırsat kuyruğu ayrı görevlerde çalışır; açılış mesajı gönderilmez.
-    private_tasks = [asyncio.create_task(updateflow.report_update_result(rt.client))]
+    private_tasks = [asyncio.create_task(
+        updateflow.report_update_result(rt.client, private_api=rt.private_api),
+    )]
     if rt.tracker:
         private_tasks.append(asyncio.create_task(rt.tracker.run()))
     if rt.private_api:

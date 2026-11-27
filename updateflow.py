@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import logging
 import os
 import tempfile
 import time
@@ -21,7 +22,27 @@ NOTIFY_LOCK = STATE_DIR / "update-notify.lock"
 GITHUB_SECRET_FILE = Path(os.environ.get("INDTKP_GITHUB_SECRET_FILE", "/etc/indtkp.github.env"))
 UPDATE_PATH_UNIT = Path(os.environ.get("INDTKP_UPDATE_PATH_UNIT", "/etc/systemd/system/indtkp-update.path"))
 TERMINAL_STATES = {"succeeded", "failed"}
+MAX_STATUS_MESSAGE = 3400
+log = logging.getLogger(__name__)
 _REAL_ASYNC_SLEEP = asyncio.sleep
+
+
+def preflight_failure_details(output: str) -> str:
+    """Extract only explicit validation errors, not the config summary or secrets."""
+    problems: list[str] = []
+    for line in str(output or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("✗ "):
+            problem = stripped[2:].strip()
+            if problem and problem not in problems:
+                problems.append(problem)
+    if not problems:
+        return (
+            "Ön kontrol hata koduyla sonlandı ancak doğrulama hatası satırı üretmedi. "
+            "Ayrıntı için VPS'te `journalctl -u indtkp-update.service` çıktısını kontrol edin."
+        )
+    detail = "Ön kontrol sorunları:\n" + "\n".join(f"• {item}" for item in problems)
+    return detail[:MAX_STATUS_MESSAGE]
 
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:
@@ -100,8 +121,10 @@ def release_maintenance_lock(lock_fd: int | None) -> None:
         os.close(lock_fd)
 
 
-def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]:
-    """Queue one fixed update request; no shell command or ref comes from Telegram."""
+def enqueue_update(
+    chat_id: int, sender_id: int, *, notify_via_bot_api: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Queue a fixed update and remember the reply transport for its final result."""
     if not GITHUB_SECRET_FILE.is_file():
         return False, "GitHub erişim sırrı ayarlı değil. SSH ile configure-github-token.sh çalıştırılmalı.", None
     try:
@@ -142,11 +165,23 @@ def enqueue_update(chat_id: int, sender_id: int) -> tuple[bool, str, str | None]
             "requested_by": sender,
             "created_at": int(time.time()),
         }
-        _atomic_json(STATUS_FILE, {**payload, "status": "queued", "message": "İstek alındı.", "notified": False})
+        status_payload = {
+            **payload,
+            "status": "queued",
+            "message": "İstek alındı.",
+            "notified": False,
+            "notify_via_bot_api": bool(notify_via_bot_api),
+        }
+        _atomic_json(STATUS_FILE, status_payload)
         try:
             _atomic_json(REQUEST_FILE, payload)
         except OSError:
-            _atomic_json(STATUS_FILE, {**payload, "status": "failed", "message": "Güncelleme isteği kuyruğa yazılamadı.", "notified": True})
+            _atomic_json(STATUS_FILE, {
+                **status_payload,
+                "status": "failed",
+                "message": "Güncelleme isteği kuyruğa yazılamadı.",
+                "notified": True,
+            })
             raise
         return True, "Güncelleme isteği güvenli şekilde kuyruğa alındı.", request_id
     except OSError:
@@ -178,7 +213,7 @@ def update_status_from_cli() -> int:
     updated = dict(previous)
     updated.update({
         "status": args.status,
-        "message": args.message[:500],
+        "message": args.message[:MAX_STATUS_MESSAGE],
         "updated_at": int(time.time()),
         "old_rev": args.old_rev[:40],
         "new_rev": args.new_rev[:40],
@@ -194,8 +229,8 @@ if __name__ == "__main__":
     raise SystemExit(update_status_from_cli())
 
 
-async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
-    """Send a terminal update result after Telegram is connected, including after restart."""
+async def report_update_result(client: Any, *, private_api: Any = None, interval: float = 2.0) -> None:
+    """Deliver terminal status to the originating chat and retry until accepted."""
     while True:
         status = read_status()
         if status and status.get("status") in TERMINAL_STATES and not status.get("notified"):
@@ -219,14 +254,30 @@ async def report_update_result(client: Any, *, interval: float = 2.0) -> None:
                     continue
                 icon = "✅" if status["status"] == "succeeded" else "❌"
                 revision = str(status.get("new_rev") or "")[:12]
-                detail = str(status.get("message") or "Güncelleme tamamlandı.")[:500]
+                detail = str(status.get("message") or "Güncelleme tamamlandı.")[:MAX_STATUS_MESSAGE]
                 text = f"{icon} indtkp güncellemesi: {detail}"
-                if revision and status["status"] == "succeeded":
+                request_id = str(status.get("request_id") or "")[:12]
+                if request_id:
+                    text += f"\nİstek: {request_id}"
+                if revision:
                     text += f"\nSürüm: {revision}"
-                try:
-                    await client.send_message(chat_id, text)
-                except Exception:
-                    # Keep it pending; the next pass/restart retries without logging secrets.
+
+                delivered = False
+                if status.get("notify_via_bot_api") and private_api is not None:
+                    try:
+                        await private_api.call("sendMessage", {"chat_id": chat_id, "text": text})
+                        delivered = True
+                    except Exception as exc:
+                        log.warning("Güncelleme sonucu özel botla gönderilemedi (%s); kullanıcı hesabına yedeklenecek.",
+                                    type(exc).__name__)
+                if not delivered:
+                    try:
+                        await client.send_message(chat_id, text)
+                        delivered = True
+                    except Exception as exc:
+                        log.warning("Güncelleme sonucu Telegram'a gönderilemedi (%s); tekrar denenecek.",
+                                    type(exc).__name__)
+                if not delivered:
                     await _REAL_ASYNC_SLEEP(interval)
                     continue
                 status["notified"] = True
