@@ -63,6 +63,22 @@ if [[ $(stat -c '%U:%G %a' "$DIAGNOSTIC_DIR") != "root:root 700" ]]; then
   echo "Refusing insecure diagnostics directory: $DIAGNOSTIC_DIR" >&2
   exit 1
 fi
+# The unit that is still running during an upgrade may predate LogsDirectory and
+# keep /var/log read-only. Its first update then falls back to this equivalent
+# root:root 0700 directory inside the release tree, which that unit can write
+# and the bot user cannot. Create it here so the first update never fails.
+FALLBACK_DIAGNOSTIC_DIR="$APP_DIR/.git/indtkp-update-diagnostics"
+if [[ -L "$FALLBACK_DIAGNOSTIC_DIR" || ( -e "$FALLBACK_DIAGNOSTIC_DIR" && ! -d "$FALLBACK_DIAGNOSTIC_DIR" ) ]]; then
+  echo "Refusing insecure fallback diagnostics path: $FALLBACK_DIAGNOSTIC_DIR" >&2
+  exit 1
+fi
+install -d -o root -g root -m 0700 "$FALLBACK_DIAGNOSTIC_DIR"
+chown root:root "$FALLBACK_DIAGNOSTIC_DIR"
+chmod 0700 "$FALLBACK_DIAGNOSTIC_DIR"
+if [[ $(stat -c '%U:%G %a' "$FALLBACK_DIAGNOSTIC_DIR") != "root:root 700" ]]; then
+  echo "Refusing insecure fallback diagnostics directory: $FALLBACK_DIAGNOSTIC_DIR" >&2
+  exit 1
+fi
 if [[ ! -e "$STATE_DIR/update-notify.lock" ]]; then
   install -o root -g "$SERVICE_USER" -m 0660 /dev/null "$STATE_DIR/update-notify.lock"
 fi

@@ -67,9 +67,11 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("DIAGNOSTIC_DIR=/var/log/indtkp-update", script)
         # Diagnostics must stay outside every bot-writable path so the service
         # user can neither read, delete nor replace root-owned captures.
-        self.assertNotIn("DIAGNOSTIC_DIR=\"$APP_DIR", script)
-        self.assertNotIn("DIAGNOSTIC_DIR=\"$STATE_DIR", script)
-        self.assertIn("ensure_preflight_diagnostic_dir", script)
+        # The active diagnostics directory must never be a bot-writable path
+        # (the release-tree fallback is a separate, explicitly named variable).
+        self.assertNotIn(chr(10) + 'DIAGNOSTIC_DIR="$APP_DIR', script)
+        self.assertNotIn(chr(10) + 'DIAGNOSTIC_DIR="$STATE_DIR', script)
+        self.assertIn("ensure_writable_preflight_diagnostic_dir", script)
         self.assertIn("retain_preflight_log", script)
         self.assertIn('preflight_log=$(mktemp "$DIAGNOSTIC_DIR/.update-preflight.XXXXXX")', script)
         self.assertIn('chmod 0600 "$preflight_log"', script)
@@ -110,6 +112,28 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn('!= "root:root 700"', script)
         self.assertIn("DIAGNOSTIC_DIR=/var/log/indtkp-update", updater)
 
+        # The unit that is installed while an update runs can predate
+        # LogsDirectory, so the updater must also have a location the currently
+        # running sandbox can write, with the same root-only policy. The bot
+        # user cannot write /opt/indtkp, so neither location is bot reachable.
+        self.assertIn(
+            'FALLBACK_DIAGNOSTIC_DIR="$APP_DIR/.git/indtkp-update-diagnostics"', updater,
+        )
+        self.assertIn(
+            'FALLBACK_DIAGNOSTIC_DIR="$APP_DIR/.git/indtkp-update-diagnostics"', script,
+        )
+        self.assertIn("ensure_writable_preflight_diagnostic_dir", updater)
+        # Ownership and mode alone are not proof: a pre-LogsDirectory unit mounts
+        # /var/log read-only, so a real write probe decides the fallback.
+        self.assertLess(
+            updater.index("ensure_writable_preflight_diagnostic_dir(sys.argv[2])"),
+            updater.index("DIAGNOSTIC_DIR=$FALLBACK_DIAGNOSTIC_DIR"),
+        )
+        self.assertLess(
+            updater.index("DIAGNOSTIC_DIR=$FALLBACK_DIAGNOSTIC_DIR"),
+            updater.index('preflight_log=$(mktemp "$DIAGNOSTIC_DIR/.update-preflight.XXXXXX")'),
+        )
+
         # No configuration may hand the diagnostics directory to the bot group.
         for text in (service, script, updater, unit_path):
             self.assertNotIn("root:indtkp 0750", text)
@@ -118,6 +142,20 @@ class VpsDeploymentTest(unittest.TestCase):
                 if "DIAGNOSTIC_DIR" in line or "LogsDirectory" in line:
                     self.assertNotIn("indtkp", line.replace("indtkp-update", ""), line)
         self.assertNotIn("Group=indtkp", service)
+
+    def test_updater_does_not_grant_itself_new_privileges(self):
+        root = Path(__file__).resolve().parents[1]
+        updater = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+        # The first update must not depend on reloading or reinstalling its own
+        # unit from inside its sandbox; that would be a privilege change. Only
+        # the installer (a separate root step) reloads units.
+        for forbidden in ("daemon-reload", "systemctl enable", "chattr", "mount -o remount"):
+            self.assertNotIn(forbidden, updater)
+        self.assertIn("systemctl daemon-reload", installer)
+        # Both diagnostics locations stay out of the bot-writable state directory.
+        self.assertNotIn("/etc/indtkp/indtkp-update", updater)
+        self.assertNotIn("/etc/indtkp/indtkp-update", installer)
 
     def test_update_unit_file_name_matches_installed_unit(self):
         root = Path(__file__).resolve().parents[1]

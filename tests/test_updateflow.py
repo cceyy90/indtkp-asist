@@ -226,6 +226,42 @@ SORUNLAR:
         self.assertIn("PermissionError", removed.stderr)
         self.assertTrue(retained.exists())
 
+    def test_writable_probe_rejects_read_only_mount(self):
+        if os.geteuid() != 0:
+            self.skipTest("mount namespace requires a root test process")
+        if subprocess.run(["/usr/bin/unshare", "-m", "true"], capture_output=True).returncode != 0:
+            self.skipTest("mount namespaces are unavailable in this environment")
+        diagnostic_dir = updateflow.ensure_preflight_diagnostic_dir(self.root / "diagnostics")
+        # A correct owner and mode are not enough: an already installed updater
+        # unit mounts /var/log read-only while the directory still looks right.
+        script = chr(10).join([
+            "set -e",
+            'mount --bind "$1" "$1"',
+            'mount -o remount,bind,ro "$1"',
+            'exec "$3" -c "import sys; sys.path.insert(0, sys.argv[1]); import updateflow; '
+            'updateflow.ensure_writable_preflight_diagnostic_dir(sys.argv[2])" "$2" "$1"',
+        ])
+        result = subprocess.run(
+            ["/usr/bin/unshare", "-m", "--propagation", "private", "/usr/bin/bash", "-c", script, "_",
+             str(diagnostic_dir), str(Path(__file__).resolve().parents[1]), sys.executable],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not writable", result.stderr)
+        self.assertEqual(
+            sorted(p.name for p in diagnostic_dir.iterdir()), [],
+            "the failed write probe must not leave files behind",
+        )
+
+    def test_ensure_writable_probe_accepts_normal_directory(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        diagnostic_dir = updateflow.ensure_writable_preflight_diagnostic_dir(self.root / "diagnostics")
+        info = diagnostic_dir.stat()
+        self.assertEqual((info.st_uid, info.st_gid), (0, 0))
+        self.assertEqual(info.st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(p.name for p in diagnostic_dir.iterdir()), [])
+
     def test_retain_preflight_log_rejects_capture_outside_private_directory(self):
         if os.geteuid() != 0:
             self.skipTest("root ownership requires a root test process")
@@ -326,6 +362,90 @@ SORUNLAR:
         details = updateflow.preflight_failure_details("private raw output", exit_code=1)
         self.assertIn("doğrulama hata satırı üretmeden", details)
         self.assertNotIn("private raw output", details)
+
+    # --- eski (LogsDirectory'siz) unit ile ilk guncelleme ---
+
+    FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "old_unit"
+
+    def _run_first_update_with_old_unit(
+        self, mode: str, unit: str = "old",
+    ) -> "subprocess.CompletedProcess[str]":
+        """Run the real updater inside the sandbox of an already installed unit."""
+        if os.geteuid() != 0:
+            self.skipTest("sandboxed first update requires a root test process")
+        if not Path("/usr/bin/unshare").exists():
+            self.skipTest("unshare is unavailable")
+        probe = subprocess.run(
+            ["/usr/bin/unshare", "-m", "--propagation", "private", "/bin/true"],
+            capture_output=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("mount namespaces are unavailable in this environment")
+        work = Path(tempfile.mkdtemp(prefix="indtkp-old-unit-", dir="/var/tmp"))
+        log = work / "harness.log"
+        try:
+            return subprocess.run(
+                ["/usr/bin/bash", str(self.FIXTURE_DIR / "run_first_update.sh"),
+                 str(Path(__file__).resolve().parents[1]), str(work), str(log), mode, unit],
+                capture_output=True, text=True, timeout=900,
+            )
+        finally:
+            subprocess.run(["/usr/bin/rm", "-rf", str(work)], capture_output=True)
+
+    def test_first_update_survives_old_unit_without_logs_directory(self):
+        # The installed unit predates LogsDirectory: /var/log stays read-only and
+        # only /opt/indtkp is writable. A failed preflight must still produce a
+        # retained root-only capture instead of aborting the update.
+        result = self._run_first_update_with_old_unit("failure")
+        output = result.stdout
+        self.assertIn("SANDBOX = eski unit", output)
+        self.assertIn("OK: /var/log salt-okunur", output)
+        # The update ran to completion: the candidate was rejected by preflight,
+        # which is the expected controlled failure, not a diagnostic setup error.
+        self.assertNotIn("tanı dizini", result.stderr)
+        self.assertIn("Ön kontrol sorunları", result.stderr)
+        self.assertIn("source_chats boş", result.stderr)
+        # The secure capture path reported to the admin lives in the fallback
+        # directory this unit can actually write; /var/log is never mentioned.
+        self.assertRegex(result.stderr, r"Ayrıntılı kayıt \(yalnızca root\): .*indtkp-update-diagnostics/")
+        self.assertNotIn("/var/log/indtkp-update/", result.stderr)
+        # A retained capture exists in the sandbox-writable fallback directory.
+        self.assertRegex(output, r"indtkp-update-diagnostics -> root:root 700")
+        self.assertRegex(output, r"update-preflight-failure-[0-9a-f]{40}-[0-9a-f]{12}\.log")
+        # No temporary capture is left behind.
+        self.assertIn("GECICI KAYIT KALDI MI\n\n", output)
+        # Rollback kept the previously active release.
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+
+    def test_first_update_with_old_unit_succeeds_and_removes_temp_capture(self):
+        result = self._run_first_update_with_old_unit("success")
+        output = result.stdout
+        self.assertEqual(result.returncode, 0, output + result.stderr)
+        self.assertIn("OK: /var/log salt-okunur", output)
+        self.assertRegex(output, r"indtkp-update-diagnostics -> root:root 700")
+        # Success keeps no capture at all and leaves no temporary file.
+        self.assertIn("TUTULAN TANI KAYITLARI\n\n", output)
+        self.assertIn("GECICI KAYIT KALDI MI\n\n", output)
+        # The update really switched the active release.
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertNotEqual(active.rsplit("/", 1)[-1], expected)
+
+    def test_following_update_with_new_unit_returns_to_preferred_directory(self):
+        # After the fallback run the new unit (LogsDirectory) is installed and the
+        # next update must use /var/log/indtkp-update again, not the fallback.
+        result = self._run_first_update_with_old_unit("failure", unit="new")
+        output = result.stdout
+        self.assertIn("SANDBOX = yeni unit", output)
+        self.assertIn("OK: /var/log/indtkp-update yazilabilir", output)
+        self.assertRegex(output, r"/var/log/indtkp-update -> root:root 700")
+        self.assertRegex(
+            output, r"/var/log/indtkp-update/update-preflight-failure-[0-9a-f]{40}-[0-9a-f]{12}\.log",
+        )
+        self.assertRegex(output, r"indtkp-update-diagnostics -> yok")
+        self.assertIn("GECICI KAYIT KALDI MI\n\n", output)
 
     def test_status_cli_preserves_multiline_detail_with_safe_limit(self):
         updateflow.STATUS_FILE.parent.mkdir(parents=True)

@@ -14,9 +14,13 @@ CURRENT="$APP_DIR/current"
 REQUEST="$STATE_DIR/update-request.json"
 PROCESSING="$STATE_DIR/update-request.processing.json"
 TRANSACTION_FILE="$STATE_DIR/update-transaction.json"
-# Preflight captures are root-only and live outside every bot-writable path
-# (the unit provides this directory via LogsDirectory, mode 0700).
+# Preflight captures are root-only and live outside every bot-writable path.
+# The preferred location is provided by the unit (LogsDirectory, 0700), but an
+# already installed unit may predate that setting and keep /var/log read-only.
+# In that case the updater falls back to a path the current sandbox can write
+# (the Git checkout under /opt/indtkp) instead of failing the update.
 DIAGNOSTIC_DIR=/var/log/indtkp-update
+FALLBACK_DIAGNOSTIC_DIR="$APP_DIR/.git/indtkp-update-diagnostics"
 STATE_WRITER="$APP_DIR/current/updateflow.py"
 ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 MODE=${1:-manual}
@@ -330,15 +334,30 @@ if [[ "$reuse_candidate" != true ]]; then
 fi
 # Preflight captures live in a separate root-controlled directory, never under
 # the bot-writable state path, so the service user cannot delete or replace them.
+# Ownership and mode are not enough: an already installed updater unit may keep
+# /var/log read-only, so the directory must also prove this process can write.
 STATE_WRITER="$stage/updateflow.py"
 if ! "$stage/.venv/bin/python" - "$stage" "$DIAGNOSTIC_DIR" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
-from updateflow import ensure_preflight_diagnostic_dir
-ensure_preflight_diagnostic_dir(sys.argv[2])
+from updateflow import ensure_writable_preflight_diagnostic_dir
+ensure_writable_preflight_diagnostic_dir(sys.argv[2])
 PY
 then
-  rollback_and_fail "Root-only tanı dizini ($DIAGNOSTIC_DIR) güvenli şekilde hazırlanamadı; etkin sürüm korunuyor."
+  # An older installed unit only grants the release tree, so use the same
+  # root:root 0700 layout there for this run. The next update loads the unit
+  # shipped in the new release and then uses the preferred path again. Neither
+  # location is reachable by the bot user.
+  if ! "$stage/.venv/bin/python" - "$stage" "$FALLBACK_DIAGNOSTIC_DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from updateflow import ensure_writable_preflight_diagnostic_dir
+ensure_writable_preflight_diagnostic_dir(sys.argv[2])
+PY
+  then
+    rollback_and_fail "Root-only tanı dizini ($DIAGNOSTIC_DIR veya $FALLBACK_DIAGNOSTIC_DIR) güvenli şekilde hazırlanamadı; etkin sürüm korunuyor."
+  fi
+  DIAGNOSTIC_DIR=$FALLBACK_DIAGNOSTIC_DIR
 fi
 # Retain failed captures for 14 days; cleanup runs on the next updater invocation.
 find "$DIAGNOSTIC_DIR" -maxdepth 1 -type f -uid 0 -perm 600 \

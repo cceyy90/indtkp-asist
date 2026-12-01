@@ -69,6 +69,29 @@ def ensure_preflight_diagnostic_dir(path: str | Path) -> Path:
     return directory
 
 
+def ensure_writable_preflight_diagnostic_dir(path: str | Path) -> Path:
+    """Secure the directory and prove this process can really write into it."""
+    directory = ensure_preflight_diagnostic_dir(path)
+    probe = directory / f".write-probe-{secrets.token_hex(6)}"
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as exc:
+        # Ownership and mode can look correct while the mount is read-only,
+        # which is exactly what an older updater unit looks like.
+        raise PermissionError(
+            f"preflight diagnostic directory is not writable: {directory}"
+        ) from exc
+    try:
+        os.write(fd, b"probe\n")
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+    return directory
+
+
 def retain_preflight_log(source: str | Path, directory: str | Path, release_rev: str) -> Path:
     """Keep a failed preflight capture as a root-only file; successful logs are discarded."""
     source_path = Path(source)
