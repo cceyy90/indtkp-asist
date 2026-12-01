@@ -20,8 +20,10 @@ import json
 import logging
 import os
 import signal
+import struct
 from collections.abc import Sequence
 
+from telethon import errors as tg_errors
 from telethon import events, TelegramClient
 from telethon.sessions import StringSession
 
@@ -106,27 +108,209 @@ async def graceful_sigterm_shutdown(rt: Runtime) -> bool:
     return True
 
 
-async def wait_for_disconnect_or_restart(client, restart_exit_event: asyncio.Event) -> None:
-    """Return on Telethon disconnect or explicit restart, including disconnect exceptions."""
-    connection_task = asyncio.create_task(client.run_until_disconnected())
+# ---------------------------------------------------------------------------
+# Bağlantı dayanıklılığı: geçici ağ hatalarında artan beklemeyle yeniden deneme,
+# çalışma sırasında kopan bağlantının yeniden kurulması ve oturum hatalarının
+# bağlantı hatalarından ayrıştırılması.
+# ---------------------------------------------------------------------------
+
+# Oturum/kimlik hataları yeniden deneme sebebi DEĞİLDİR: SESSION_STRING bozuk,
+# süresi dolmuş ya da yetkisizse süreç sonsuz deneme yerine açık raporla durur.
+SESSION_ERRORS = (
+    tg_errors.UnauthorizedError,  # 401 ailesi (AuthKeyUnregistered, SessionRevoked, UserDeactivated…)
+    tg_errors.AuthKeyError,       # auth key RPC hataları (AuthKeyDuplicated…)
+    tg_errors.AuthKeyNotFound,    # sunucu mevcut auth key'i tanımıyor
+    tg_errors.SecurityError,      # auth key uyuşmazlığı
+)
+
+# Yalnızca geçici ulaşım hataları yeniden denenir; diğer istisnalar (uygulama,
+# yapılandırma, RPC) dışarı sızmaz ve mevcut süreç sonlandırma davranışını korur.
+CONNECTION_ERRORS = (OSError, asyncio.TimeoutError)  # ConnectionError/TimeoutError dahil
+
+# İlk bağlantı ve kopma sonrası yeniden bağlanma bekleme aralıkları (sn).
+CONNECT_BACKOFF_SCHEDULE = (5, 10, 20, 30, 60)
+
+
+def connect_backoff_seconds(attempt: int) -> float:
+    """Yeniden deneme bekleme aralığı: 5, 10, 20, 30, 60 sn; sonrasında 60 sn."""
+    if 0 <= attempt < len(CONNECT_BACKOFF_SCHEDULE):
+        return float(CONNECT_BACKOFF_SCHEDULE[attempt])
+    return float(CONNECT_BACKOFF_SCHEDULE[-1])
+
+
+def session_error_exit(exc: BaseException) -> SystemExit:
+    """Oturum hatasını yeniden denemeden, açık raporla sonlandıran çıkış."""
+    return SystemExit(
+        f"Telegram oturumu geçersiz ya da yetkisiz ({type(exc).__name__}: {exc}). "
+        "SESSION_STRING'i generate_session.py ile yenileyip ortam değişkenini güncelle."
+    )
+
+
+async def wait_or_restart(restart_exit_event: asyncio.Event, seconds: float,
+                          *, sleep=asyncio.sleep) -> bool:
+    """``seconds`` kadar bekle; /restart ya da SIGTERM isteği gelirse erken dön.
+
+    True → kontrollü çıkış istendi, yeniden deneme yapılmamalı. Böylece yeniden
+    başlatma isteği bağlantı bekleme döngüsünde kaybolmaz.
+    """
+    delay_task = asyncio.create_task(sleep(seconds))
     restart_task = asyncio.create_task(restart_exit_event.wait())
     try:
-        done, _ = await asyncio.wait({connection_task, restart_task}, return_when=asyncio.FIRST_COMPLETED)
-        if restart_task not in done:
-            await connection_task
-        else:
-            if not connection_task.done():
-                connection_task.cancel()
-            await asyncio.gather(connection_task, return_exceptions=True)
+        await asyncio.wait({delay_task, restart_task}, return_when=asyncio.FIRST_COMPLETED)
+        return restart_exit_event.is_set()
     finally:
-        if not restart_task.done():
-            restart_task.cancel()
-        await asyncio.gather(restart_task, return_exceptions=True)
+        for task in (delay_task, restart_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(delay_task, restart_task, return_exceptions=True)
+
+
+async def cleanup_partial_connection(client) -> None:
+    """Başarısız bağlantı denemesinin yarım kalan Telethon durumunu temizler ve doğrular.
+
+    ``TelegramClient.connect()`` el sıkışmadan sonraki ilk RPC'de (InvokeWithLayer,
+    get_me) başarısız olursa sender "bağlı" kalır ama update/keepalive döngüleri
+    hiç başlamaz; temizlik yapılmadan yeniden ``connect()`` çağrısı bu yarım durumu
+    olduğu gibi bırakır ("User is already connected" erken dönüşü ve sessizce
+    akmayan update akışı). ``disconnect()`` her durumda güvenlidir: hiç bağlanmadıysa
+    no-op, tam bağlandıysa döngüleri iptal edip transportu kapatır.
+
+    Temizlik ancak ``disconnect()`` hatasız tamamlanırsa doğrulanmış sayılır.
+    Doğrulanamazsa aynı istemciyle yeniden deneme yapılmaz (doğrulanmamış yarım    durumla yeniden deneme sessiz zombi bağlantıya yol açabilir); açık bir
+    SystemExit ile kontrollü çıkış yapılır.
+    """
+    try:
+        await client.disconnect()
+    except Exception as exc:  # noqa: BLE001 - doğrulanamayan temizlik güvenli çıkış ister
+        log.error("Yarım bağlantı temizlenemedi (%s: %s); temizlik doğrulanamadı, yeniden deneme yapılmayacak.",
+                  type(exc).__name__, exc)
+        raise SystemExit(
+            f"Telegram bağlantısı kapatılamadı ({type(exc).__name__}: {exc}); "
+            "temizlik doğrulanamadığı için yeniden deneme yapılmayacak."
+        ) from exc
+
+
+async def connect_or_restart(client, restart_exit_event: asyncio.Event) -> bool:
+    """``client.connect()`` ile /restart-SIGTERM isteğini yarıştırır.
+
+    True → kontrollü çıkış istendi: bağlantı kurulum görevi iptal edilip
+    tamamlanmış ve yarım durumu temizlenmiş; çağıran kurulum akışı devam
+    etmemeli. False → bağlantı kuruldu. Bağlantı hataları (oturum hataları
+    dahil) mevcut davranış gibi dışarı taşar.
+
+    Bağlantı kurulumu kendi görevinde koşar; böylece kapanış ``disconnect()``
+    bekleen RPC geleceğini iptal etse de (CancelledError) ya da bağlantı
+    taşıma kurulumunda asılı kalsa da buradaki iptal+toplama kurulum
+    coroutine'inin açık kalmadan sonlanmasını garantiler.
+    """
+    connect_task = asyncio.create_task(client.connect())
+    restart_task = asyncio.create_task(restart_exit_event.wait())
+    interrupted = False
+    try:
+        await asyncio.wait({connect_task, restart_task}, return_when=asyncio.FIRST_COMPLETED)
+        # connect_task.cancelled(): kapanış disconnect'i bekleyen RPC geleceğini
+        # iptal etmiş, kurulum kendi içinde CancelledError ile kapanmış olabilir.
+        if connect_task.cancelled() or restart_task.done() or restart_exit_event.is_set():
+            interrupted = True
+        else:
+            await connect_task  # bağlantı hataları mevcut davranış gibi dışarı taşar
+    finally:
+        for task in (connect_task, restart_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(connect_task, restart_task, return_exceptions=True)
+    if interrupted:
+        # Yarışta kurulmuş olabilecek yarım/tam bağlantı durumu doğrulanmış
+        # temizlikle kapatılır; aksi hâlde sessiz zombi bağlantı kalabilir.
+        await cleanup_partial_connection(client)
+        return True
+    return False
+
+
+async def connect_with_retry(client, restart_exit_event: asyncio.Event,
+                             *, sleep=asyncio.sleep):
+    """Telegram bağlantısını artan bekleme aralıklarıyla kurar; ``get_me`` sonucunu döner.
+
+    Geçici ağ/zaman aşımı hatalarında uygulama kapanmaz; 5, 10, 20, 30, 60 sn
+    (sonrasında 60 sn) beklemeyle yeniden denenir. Her başarısız denemeden sonra
+    yarım kalan Telethon durumu temizlenir; temizlik doğrulanamazsa yeniden
+    deneme yapılmaz, açık bir hatayla kontrollü çıkış yapılır. Oturum hataları
+    SystemExit ile raporlanır. None dönüşü, bekleme sırasında /restart ya da
+    SIGTERM isteği geldiğini gösterir.
+    """
+    attempt = 0
+    while True:
+        if restart_exit_event.is_set():
+            return None
+        try:
+            # Bağlantı kurulumu /restart-SIGTERM ile yarışır: istek gelirse kurulum
+            # görevi iptal edilip tamamlanır ve None ile kontrollü çıkışa dönülür.
+            if await connect_or_restart(client, restart_exit_event):
+                return None
+            if not await client.is_user_authorized():
+                raise SystemExit(
+                    "SESSION_STRING geçersiz veya oturumun süresi dolmuş. "
+                    "generate_session.py ile yeni bir session üretip ortam değişkenini güncelle."
+                )
+            return await client.get_me()
+        except SESSION_ERRORS as exc:
+            await cleanup_partial_connection(client)
+            raise session_error_exit(exc) from exc
+        except CONNECTION_ERRORS as exc:
+            await cleanup_partial_connection(client)
+            delay = connect_backoff_seconds(attempt)
+            attempt += 1
+            log.warning("Telegram bağlantı denemesi %d başarısız (%s: %s); %s sn sonra yeniden denenecek.",
+                        attempt, type(exc).__name__, exc, int(delay))
+            # systemd Type=notify başlangıç zaman aşımını uzat: süreç uzun ağ
+            # kesintilerinde bekleme sırasında TimeoutStartSec'e takılıp ölmesin.
+            systemd_notify.extend_startup_timeout()
+            if await wait_or_restart(restart_exit_event, delay, sleep=sleep):
+                return None
+
+
+async def wait_for_disconnect_or_restart(client, restart_exit_event: asyncio.Event,
+                                         *, sleep=asyncio.sleep) -> None:
+    """Return on Telethon disconnect or explicit restart, including disconnect exceptions.
+
+    Telethon'un kendi otomatik yeniden bağlanmasını aşan kopmalarda uygulama
+    kapanmaz: artan beklemeyle yeniden bağlanılır. Handler'lar ve arka plan
+    görevleri bir kez kurulduğu için yeniden bağlanmada yeniden başlamaz.
+    """
+    while True:
+        connection_task = asyncio.create_task(client.run_until_disconnected())
+        restart_task = asyncio.create_task(restart_exit_event.wait())
+        try:
+            done, _ = await asyncio.wait({connection_task, restart_task}, return_when=asyncio.FIRST_COMPLETED)
+            if restart_task in done:
+                return
+            try:
+                await connection_task
+                return  # temiz kopma — süreç kontrollü kapanır (eski davranış)
+            except SESSION_ERRORS as exc:
+                raise session_error_exit(exc) from exc
+            except CONNECTION_ERRORS as exc:
+                if restart_exit_event.is_set():
+                    return
+                log.warning("Telegram bağlantısı koptu (%s: %s); yeniden bağlanma denenecek.",
+                            type(exc).__name__, exc)
+                if await wait_or_restart(restart_exit_event, connect_backoff_seconds(0), sleep=sleep):
+                    return
+                me = await connect_with_retry(client, restart_exit_event, sleep=sleep)
+                if me is None:
+                    return
+                log.info("Telegram bağlantısı yeniden kuruldu; dinleyiciler ve arka plan görevleri kaldığı yerden sürüyor.")
+        finally:
+            for task in (connection_task, restart_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(connection_task, restart_task, return_exceptions=True)
 
 
 async def main(argv: Sequence[str] | None = None) -> int:
     """Botu kurar ve çalıştırır: ayarları yükle → Telegram'a bağlan → sohbetleri çöz → servisleri,
-    teslim yollarını ve dinleyicileri kur → bağlantı kopana kadar dinle. Ayrıntılar ``startup`` ve akış modüllerinde."""
+    teslim yollarını ve dinleyicileri kur → dinle. Geçici ağ hataları kapatmadan yeniden denenir;
+    bağlantı koparsa mevcut dinleyicilerle yeniden bağlanılır. Ayrıntılar ``startup`` ve akış modüllerinde."""
     # Filtre/link bayraklarını apply_runtime_config yazar; burada yalnızca
     # kimlik atanır (diğer adlar yalnızca okunur, `global` gerekmez).
     rt = Runtime()
@@ -164,20 +348,50 @@ async def main(argv: Sequence[str] | None = None) -> int:
     for note in runtimecfg.apply_runtime_config(config):
         log.info("%s", note)
 
+    # Oturum dizesi biçimi bozuksa bağlantı denemesine girmeden açıkça dur.
+    try:
+        session = StringSession(os.environ["SESSION_STRING"].strip())
+    except (ValueError, TypeError, struct.error) as exc:
+        raise SystemExit(
+            "SESSION_STRING biçimi geçersiz; generate_session.py ile yeni bir session "
+            "üretip ortam değişkenini güncelle."
+        ) from exc
+
     rt.client = TelegramClient(
-        StringSession(os.environ["SESSION_STRING"].strip()),
+        session,
         int(os.environ["API_ID"].strip()),
         os.environ["API_HASH"].strip(),
     )
 
-    await rt.client.connect()
-    if not await rt.client.is_user_authorized():
-        raise SystemExit(
-            "SESSION_STRING geçersiz veya oturumun süresi dolmuş. "
-            "generate_session.py ile yeni bir session üretip ortam değişkenini güncelle."
-        )
+    # SIGTERM uses the same prepare-before-disconnect protocol as /restart.
+    # Bağlantı bekleme döngüsünde de kaybolmasın diye bağlantı kurulumundan
+    # ÖNCE kaydedilir; bağlantı yokken bile cursor kaydı güvenli yapılır.
+    loop = asyncio.get_running_loop()
+    shutdown_task: asyncio.Task | None = None
 
-    me = await rt.client.get_me()
+    def request_sigterm_shutdown() -> None:
+        nonlocal shutdown_task
+        rt.sigterm_requested = True
+        if shutdown_task is None or shutdown_task.done():
+            shutdown_task = asyncio.create_task(graceful_sigterm_shutdown(rt))
+
+    try:
+        loop.add_signal_handler(signal.SIGTERM, request_sigterm_shutdown)
+    except (NotImplementedError, RuntimeError):  # Windows/test event loop uyumu
+        pass
+
+    # İlk bağlantı geçici ağ hatalarında kapanmadan artan beklemeyle yeniden denenir;
+    # oturum hataları SystemExit ile açıkça raporlanır.
+    me = await connect_with_retry(rt.client, rt.restart_exit_event)
+    if me is None:
+        # /restart ya da SIGTERM bağlantı beklerken geldi; çıkış zaten hazırdır.
+        if shutdown_task is not None:
+            await asyncio.gather(shutdown_task, return_exceptions=True)
+        appstate.RESTARTING = False
+        rt.shutdown_prepared = False
+        rt.sigterm_requested = False
+        return 0
+
     appstate.SELF_ID = me.id
     log.info("Bağlanıldı: %s (id=%s)", display_name(me), me.id)
 
@@ -249,20 +463,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
     if os.getenv("NOTIFY_SOCKET") and not systemd_notify.mark_ready(connected=True):
         raise RuntimeError("systemd READY bildirimi gönderilemedi.")
 
-    # SIGTERM uses the same prepare-before-disconnect protocol as /restart.
-    loop = asyncio.get_running_loop()
-    shutdown_task: asyncio.Task | None = None
-
-    def request_sigterm_shutdown() -> None:
-        nonlocal shutdown_task
-        rt.sigterm_requested = True
-        if shutdown_task is None or shutdown_task.done():
-            shutdown_task = asyncio.create_task(graceful_sigterm_shutdown(rt))
-
-    try:
-        loop.add_signal_handler(signal.SIGTERM, request_sigterm_shutdown)
-    except (NotImplementedError, RuntimeError):  # Windows/test event loop uyumu
-        pass
     try:
         await wait_for_disconnect_or_restart(rt.client, rt.restart_exit_event)
     finally:

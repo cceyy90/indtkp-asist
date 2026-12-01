@@ -30,3 +30,13 @@ def mark_ready(*, connected: bool) -> bool:
     if not connected:
         return False
     return notify_systemd("READY=1\nSTATUS=Telegram connected; listeners initialized")
+
+
+def extend_startup_timeout(seconds: float = 300.0) -> bool:
+    """Extend systemd's startup deadline while retrying the Telegram connection.
+
+    READY=1 is still sent only after a real Telegram connection; during long
+    network outages the retry loop keeps the Type=notify start job alive so the
+    process is not killed by TimeoutStartSec mid-backoff.
+    """
+    return notify_systemd(f"EXTEND_TIMEOUT_USEC={int(seconds * 1_000_000)}")
