@@ -190,6 +190,43 @@ async def cleanup_partial_connection(client) -> None:
         ) from exc
 
 
+async def connect_or_restart(client, restart_exit_event: asyncio.Event) -> bool:
+    """``client.connect()`` ile /restart-SIGTERM isteğini yarıştırır.
+
+    True → kontrollü çıkış istendi: bağlantı kurulum görevi iptal edilip
+    tamamlanmış ve yarım durumu temizlenmiş; çağıran kurulum akışı devam
+    etmemeli. False → bağlantı kuruldu. Bağlantı hataları (oturum hataları
+    dahil) mevcut davranış gibi dışarı taşar.
+
+    Bağlantı kurulumu kendi görevinde koşar; böylece kapanış ``disconnect()``
+    bekleen RPC geleceğini iptal etse de (CancelledError) ya da bağlantı
+    taşıma kurulumunda asılı kalsa da buradaki iptal+toplama kurulum
+    coroutine'inin açık kalmadan sonlanmasını garantiler.
+    """
+    connect_task = asyncio.create_task(client.connect())
+    restart_task = asyncio.create_task(restart_exit_event.wait())
+    interrupted = False
+    try:
+        await asyncio.wait({connect_task, restart_task}, return_when=asyncio.FIRST_COMPLETED)
+        # connect_task.cancelled(): kapanış disconnect'i bekleyen RPC geleceğini
+        # iptal etmiş, kurulum kendi içinde CancelledError ile kapanmış olabilir.
+        if connect_task.cancelled() or restart_task.done() or restart_exit_event.is_set():
+            interrupted = True
+        else:
+            await connect_task  # bağlantı hataları mevcut davranış gibi dışarı taşar
+    finally:
+        for task in (connect_task, restart_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(connect_task, restart_task, return_exceptions=True)
+    if interrupted:
+        # Yarışta kurulmuş olabilecek yarım/tam bağlantı durumu doğrulanmış
+        # temizlikle kapatılır; aksi hâlde sessiz zombi bağlantı kalabilir.
+        await cleanup_partial_connection(client)
+        return True
+    return False
+
+
 async def connect_with_retry(client, restart_exit_event: asyncio.Event,
                              *, sleep=asyncio.sleep):
     """Telegram bağlantısını artan bekleme aralıklarıyla kurar; ``get_me`` sonucunu döner.
@@ -206,7 +243,10 @@ async def connect_with_retry(client, restart_exit_event: asyncio.Event,
         if restart_exit_event.is_set():
             return None
         try:
-            await client.connect()
+            # Bağlantı kurulumu /restart-SIGTERM ile yarışır: istek gelirse kurulum
+            # görevi iptal edilip tamamlanır ve None ile kontrollü çıkışa dönülür.
+            if await connect_or_restart(client, restart_exit_event):
+                return None
             if not await client.is_user_authorized():
                 raise SystemExit(
                     "SESSION_STRING geçersiz veya oturumun süresi dolmuş. "

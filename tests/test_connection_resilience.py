@@ -259,7 +259,11 @@ class ConnectionResilienceTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart", fake_persist):
             code = self._run(factory)
         self.assertEqual(code, 0)
-        self.assertEqual(trace, ["disconnect", "persist", "disconnect"],
+        # Sıra, bağlantı kurulumu artık kendi görevinde koştuğu için kapanış
+        # zinciriyle yarışabilir; garantili olan içeriktir: başarısız denemenin
+        # temizlik disconnect'i + SIGTERM'in cursor kaydı + güvenli kapanış
+        # disconnect'i, birer kez.
+        self.assertEqual(sorted(trace), ["disconnect", "disconnect", "persist"],
                          "deneme temizliği → SIGTERM cursor kaydı → güvenli kapanış disconnect'i")
         self.assertEqual(trace.count("persist"), 1, "cursor SIGTERM kapanışında bir kez kaydedilmeli")
 
@@ -394,6 +398,102 @@ class ConnectionResilienceTest(ti.MainHarness, unittest.TestCase):
         self.assertEqual(client.connect_calls, 1)
         self.assertEqual(client.disconnect_calls, 1,
                          "oturum hatası yolunda da temizlik denenmeli")
+
+    # --- 8. SIGTERM, connect() sürerken: kurulum iptali + başlatma yok -------
+
+    def test_sigterm_during_in_flight_connect_cancels_setup_without_startup(self):
+        """SIGTERM connect() sürerken gelirse kurulum iptal edilip tamamlanır; başlatma devam etmez.
+
+        Gerçek TelegramClient + gerçek MTProtoSender (sahte transport) ile iki
+        bekleme noktası denenir: taşıma kurulumunda asılı kalma ve el sıkışma
+        sonrası ilk RPC'de (InvokeWithLayer) asılı kalma. İkisinde de bağlantı
+        kurulum coroutine'i açık kalmadan sonlanmalı, bağlantı kurulumu ve bot
+        başlatma akışı devam etmemeli.
+        """
+        for hang_at in ("transport", "rpc"):
+            with self.subTest(hang_at=hang_at):
+                ti.reset_state()
+                client = make_real_client()
+                made = []
+
+                if hang_at == "transport":
+                    class HangingTransport(FakeTransport):
+                        """connect() süresiz asılı kalan transport; iptali gözlemler."""
+
+                        def __init__(self, *args, **kwargs):
+                            super().__init__(*args, **kwargs)
+                            made.append(self)
+                            self.cancelled_during_connect = False
+
+                        async def connect(self, timeout=None, ssl=None):
+                            try:
+                                await asyncio.Event().wait()  # ağ kurulumu sürüyor...
+                            except asyncio.CancelledError:
+                                self.cancelled_during_connect = True
+                                raise
+
+                    client._connection = HangingTransport
+                else:
+                    class ObservedTransport(FakeTransport):
+                        def __init__(self, *args, **kwargs):
+                            super().__init__(*args, **kwargs)
+                            made.append(self)
+
+                    client._connection = ObservedTransport
+
+                get_me_calls = []
+
+                async def spy_get_me(*_args, **_kwargs):
+                    get_me_calls.append(1)
+                    return SimpleNamespace(id=7)
+
+                client.get_me = spy_get_me  # bağlantı kurulumu devam ederse kaydeder
+
+                persist_calls = []
+
+                async def fake_persist(_store):
+                    persist_calls.append(1)
+                    return True, "yedek alındı"
+
+                resolve_spy = mock.AsyncMock()
+
+                results = {}
+
+                async def runner():
+                    loop = asyncio.get_running_loop()
+                    # SIGTERM, connect() sürerken gelsin.
+                    loop.call_later(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM))
+                    with mock.patch.object(bot, "TelegramClient", lambda *a, **k: client), \
+                         mock.patch.object(bot, "StringSession", lambda *a, **k: object()), \
+                         mock.patch.object(startup, "resolve_chats", resolve_spy), \
+                         mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                                           fake_persist):
+                        code = await asyncio.wait_for(bot.main(["--config", self.config_path]), 5)
+                    await asyncio.sleep(0)
+                    results["code"] = code
+                    results["leftovers"] = [
+                        t for t in asyncio.all_tasks()
+                        if t is not asyncio.current_task() and not t.done()]
+
+                with mock.patch.dict(os.environ, ti.BASE_ENV, clear=False):
+                    asyncio.run(runner())
+
+                self.assertEqual(results["code"], 0, "SIGTERM kontrollü çıkış yapmalı")
+                self.assertEqual(persist_calls, [1], "kapanış görevi cursor kaydını yapmalı")
+                self.assertEqual(get_me_calls, [],
+                                 "bağlantı kurulumu kapanıştan sonra devam etmemeli")
+                resolve_spy.assert_not_called()
+                self.assertEqual(results["leftovers"], [],
+                                 "bağlantı kurulum görevi iptal edilip tamamlanmalı; açık görev kalmamalı")
+                self.assertFalse(client.is_connected())
+                self.assertFalse(client._sender._transport_connected(),
+                                 "transport kapanmalı (açık socket kalmamalı)")
+                if hang_at == "transport":
+                    self.assertTrue(made[0].cancelled_during_connect,
+                                    "taşıma kurulum coroutine'i iptal edilerek sonlandırılmalı")
+                else:
+                    self.assertEqual(client._sender._pending_state, {},
+                                     "bekleyen RPC geleceğinin iptali temizlenmiş olmalı")
 
 
 class BackoffUnitTest(unittest.IsolatedAsyncioTestCase):
