@@ -46,7 +46,7 @@ class FlakyClient(ti.FakeClient):
     """
 
     def __init__(self, *args, connect_failures=(), run_actions=(), authorized=True,
-                 connect_hooks=(), **kwargs):
+                 connect_hooks=(), on_disconnect=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.connect_failures = list(connect_failures)
         self.run_actions = list(run_actions)
@@ -55,6 +55,7 @@ class FlakyClient(ti.FakeClient):
         self.run_calls = 0
         self.disconnect_calls = 0
         self.connect_hooks = list(connect_hooks)  # connect başında çağrılan async işlevler (client)
+        self.on_disconnect = on_disconnect  # disconnect sırasında çağrılan kayıt işlevi
 
     async def connect(self):
         self.connect_calls += 1
@@ -69,6 +70,8 @@ class FlakyClient(ti.FakeClient):
 
     async def disconnect(self):
         self.disconnect_calls += 1
+        if self.on_disconnect is not None:
+            self.on_disconnect()
 
     async def run_until_disconnected(self):
         self.run_calls += 1
@@ -243,21 +246,22 @@ class ConnectionResilienceTest(ti.MainHarness, unittest.TestCase):
 
     def test_sigterm_during_connection_wait_saves_cursor_and_exits(self):
         """Bağlantı beklerken gelen SIGTERM güvenli kapanış + cursor kaydı yapar."""
-        persist_calls = []
+        trace = []
 
         async def fake_persist(_store):
-            persist_calls.append(1)
+            trace.append("persist")
             return True, "yedek alındı"
 
         factory = self._factory(connect_failures=[TimeoutError("ağ yok"), TimeoutError("ağ yok")],
-                                connect_hooks=[self._fire_sigterm_once()])
+                                connect_hooks=[self._fire_sigterm_once()],
+                                on_disconnect=lambda: trace.append("disconnect"))
         with mock.patch.object(bot, "connect_backoff_seconds", lambda attempt: 0.5), \
              mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart", fake_persist):
             code = self._run(factory)
         self.assertEqual(code, 0)
-        self.assertEqual(persist_calls, [1], "cursor SIGTERM kapanışında bir kez kaydedilmeli")
-        client = self.created[0]
-        self.assertEqual(client.disconnect_calls, 1, "güvenli kapanış disconnect'i yapmalı")
+        self.assertEqual(trace, ["disconnect", "persist", "disconnect"],
+                         "deneme temizliği → SIGTERM cursor kaydı → güvenli kapanış disconnect'i")
+        self.assertEqual(trace.count("persist"), 1, "cursor SIGTERM kapanışında bir kez kaydedilmeli")
 
     def test_sigterm_while_listening_saves_cursor_and_exits(self):
         """Dinleme sırasında gelen SIGTERM aynı hazırlık-öncesi-kesme protokolünü kullanır."""
@@ -442,6 +446,238 @@ class CursorSnapshotGuardTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         save.assert_awaited_once()
         self.assertEqual(store.config["source_cursors"], {"-1001": 42})
+
+
+class FakeTransport:
+    """Gerçek MTProtoSender'ı besleyen, ağ gerektirmeyen sahte transport.
+
+    Telethon'un gerçek bağlantı katmanı sözleşmesini karşılar: ``connect`` /
+    ``disconnect`` / ``send`` (coroutine döndüren) / ``recv`` ve ``_connected``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._connected = False
+        self.sent = []
+        self.disconnect_calls = 0
+
+    async def connect(self, timeout=None, ssl=None):
+        self._connected = True
+
+    async def disconnect(self):
+        self.disconnect_calls += 1
+        self._connected = False
+
+    def send(self, data):
+        self.sent.append(data)
+        return asyncio.sleep(0)
+
+    async def recv(self):
+        await asyncio.Event().wait()  # sonsuz bekleme; disconnect'te iptal edilir
+
+
+class RealTelethonLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    """1. denetim: başarısız connect() sonrası aynı istemciyle yeniden deneme güvenli mi?
+
+    Gerçek TelegramClient + gerçek MTProtoSender kullanılır; yalnızca transport
+    sahtedir. Amaç: Telethon'un yarım kalan bağlantı durumunu ve bu durumun
+    temizlik sonrası tam kurulumla kapanmasını doğrulamak.
+    """
+
+    def _real_client(self):
+        from telethon import TelegramClient
+        from telethon.crypto import AuthKey
+        from telethon.sessions import StringSession
+
+        session = StringSession()
+        session.auth_key = AuthKey(os.urandom(256))  # auth key üretimi atlanır
+        client = TelegramClient(session, 12345, "a" * 32)
+        client._connection = FakeTransport
+        return client
+
+    def _script_requests(self, client, behavior):
+        """``behavior`` sözlüğüne göre InvokeWithLayer/get_me çağrılarını yönlendirir."""
+        def scripted_send(request):
+            if behavior["send"] == "fail":
+                raise ConnectionError("el sıkışma sonrası ilk RPC koptu")
+            return asyncio.sleep(0)
+
+        async def scripted_get_me():
+            return SimpleNamespace(id=7)
+
+        async def scripted_on_login(_user):
+            return None
+
+        client._sender.send = scripted_send
+        client.get_me = scripted_get_me
+        client._on_login = scripted_on_login
+        client._authorized = True  # is_user_authorized RPC'sini atla (önbellek yolu)
+
+    async def test_failed_midway_connect_leaves_half_state_and_cleanup_normalizes_it(self):
+        client = self._real_client()
+        behavior = {"send": "fail"}
+        self._script_requests(client, behavior)
+        try:
+            # Telethon'un gerçek davranışı: sender "bağlı" kalır, update döngüsü başlamaz.
+            with self.assertRaises(ConnectionError):
+                await client.connect()
+            self.assertTrue(client._sender.is_connected(), "yarım durum: sender hâlâ 'bağlı'")
+            self.assertIsNone(client._updates_handle, "yarım durum: update döngüsü hiç başlamadı")
+            self.assertIsNotNone(client._sender._send_loop_handle)
+            self.assertFalse(client._sender._send_loop_handle.done())
+
+            # Temizlik yarım durumu normalleştirir: döngüler iptal, transport kapalı.
+            await bot.cleanup_partial_connection(client)
+            self.assertFalse(client._sender.is_connected())
+            self.assertTrue(client._sender._send_loop_handle.done(), "gönderme döngüsü iptal edilmeli")
+            self.assertTrue(client._sender._recv_loop_handle.done(), "alma döngüsü iptal edilmeli")
+            self.assertFalse(client._sender._transport_connected(),
+                             "transport kapanmalı (açık socket kalmamalı)")
+
+            # Aynı istemci üzerinde yeniden deneme TAM kurulum yapar.
+            behavior["send"] = "ok"
+            me = await bot.connect_with_retry(client, asyncio.Event(), sleep=asyncio.sleep)
+            self.assertEqual(me.id, 7)
+            self.assertTrue(client._sender.is_connected())
+            self.assertIsInstance(client._updates_handle, asyncio.Task)
+            self.assertFalse(client._updates_handle.done(), "update döngüsü yeniden kurulmalı")
+            self.assertFalse(client._keepalive_handle.done(), "keepalive döngüsü yeniden kurulmalı")
+        finally:
+            await client.disconnect()
+        self.assertFalse(client._sender._transport_connected())
+
+    async def test_connect_with_retry_cleans_up_before_retrying_on_real_client(self):
+        client = self._real_client()
+        behavior = {"send": "fail"}
+        self._script_requests(client, behavior)
+        observed = []
+
+        async def backoff_and_observe(_seconds):
+            observed.append((client._sender.is_connected(), client._sender._transport_connected()))
+            behavior["send"] = "ok"
+
+        try:
+            me = await bot.connect_with_retry(client, asyncio.Event(), sleep=backoff_and_observe)
+            self.assertEqual(me.id, 7)
+            self.assertEqual(observed, [(False, False)],
+                             "yeniden denemeden önce yarım durum temizlenmeli (sender kapalı, transport kapalı)")
+            self.assertFalse(client._updates_handle.done())
+        finally:
+            await client.disconnect()
+
+    async def test_session_error_path_cleans_up_before_exiting(self):
+        client = self._real_client()
+
+        def scripted_send(request):
+            raise tg_errors.AuthKeyUnregisteredError(request=None)
+
+        client._sender.send = scripted_send
+        client._authorized = True
+        with self.assertRaises(SystemExit) as ctx:
+            await bot.connect_with_retry(client, asyncio.Event())
+        self.assertIn("SESSION_STRING", str(ctx.exception))
+        self.assertFalse(client._sender.is_connected(),
+                         "oturum hatası yolunda da yarım durum temizlenmeli")
+        self.assertTrue(client._sender._send_loop_handle.done())
+        self.assertFalse(client._sender._transport_connected())
+
+
+class TaskHygieneTest(unittest.IsolatedAsyncioTestCase):
+    """2. denetim: /restart ve SIGTERM bekleme görevlerini açık kalmadan sonlandırmalı."""
+
+    @staticmethod
+    def _runtime(client):
+        return SimpleNamespace(
+            client=client, store=object(), poll_delivery_tasks=set(),
+            shutdown_prepared=False, shutdown_lock=asyncio.Lock(),
+            restart_exit_event=asyncio.Event(), restart_disconnect_task=None,
+            sigterm_requested=False,
+        )
+
+    @staticmethod
+    def _leftovers():
+        return [t for t in asyncio.all_tasks()
+                if t is not asyncio.current_task() and not t.done()]
+
+    async def _persist_ok(self, _store):
+        return True, "yedek alındı"
+
+    async def test_wait_or_restart_cancels_sleep_and_leaves_no_pending_tasks(self):
+        class StuckSleep:
+            def __init__(self):
+                self.cancelled = []
+
+            async def __call__(self, seconds):
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.cancelled.append(seconds)
+                    raise
+
+        event = asyncio.Event()
+        stuck = StuckSleep()
+        before = self._leftovers()
+        waiter = asyncio.create_task(bot.wait_or_restart(event, 30.0, sleep=stuck))
+        await asyncio.sleep(0)  # bekleme görevleri kurulsun
+        event.set()
+        self.assertTrue(await asyncio.wait_for(waiter, 2))
+        self.assertEqual(stuck.cancelled, [30.0], "uyku görevi iptal edilmeli")
+        await asyncio.sleep(0)
+        self.assertEqual(self._leftovers(), before, "bekleme görevlerinin hiçbiri açık kalmamalı")
+
+    async def _run_wait_with_shutdown(self, shutdown_coro_factory):
+        class StuckClient:
+            def __init__(self):
+                self.cancelled = []
+                self.disconnect_calls = 0
+
+            def is_connected(self):
+                return True
+
+            async def disconnect(self):
+                self.disconnect_calls += 1
+
+            async def run_until_disconnected(self):
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.cancelled.append(True)
+                    raise
+
+        client = StuckClient()
+        rt = self._runtime(client)
+        before = self._leftovers()
+        waiter = asyncio.create_task(bot.wait_for_disconnect_or_restart(client, rt.restart_exit_event))
+        await asyncio.sleep(0)
+        shutdown = asyncio.create_task(shutdown_coro_factory(rt))
+        await asyncio.wait_for(waiter, 2)
+        self.assertTrue(await asyncio.wait_for(shutdown, 2))
+        self.assertEqual(client.cancelled, [True], "bağlantı görevi iptal edilmeli")
+        self.assertEqual(client.disconnect_calls, 1, "kontrollü çıkış disconnect'i yapmalı")
+        self.assertTrue(rt.restart_exit_event.is_set())
+        await asyncio.sleep(0)
+        self.assertEqual(self._leftovers(), before,
+                         "bekleyen bağlantı/uyku/görev hiçbiri açık kalmamalı")
+        return rt
+
+    async def test_restart_during_connection_wait_leaves_no_open_tasks(self):
+        async def shutdown(rt):
+            with mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                                   self._persist_ok):
+                return await lifecycle.request_user_restart(rt)
+
+        rt = await self._run_wait_with_shutdown(shutdown)
+        self.assertTrue(rt.shutdown_prepared)
+
+    async def test_sigterm_during_connection_wait_leaves_no_open_tasks(self):
+        async def shutdown(rt):
+            rt.sigterm_requested = True  # gerçek sinyal işleyicisinin yaptığı gibi
+            with mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                                   self._persist_ok):
+                return await bot.graceful_sigterm_shutdown(rt)
+
+        rt = await self._run_wait_with_shutdown(shutdown)
+        self.assertTrue(rt.shutdown_prepared)
+        self.assertTrue(rt.sigterm_requested)
 
 
 if __name__ == "__main__":

@@ -165,14 +165,32 @@ async def wait_or_restart(restart_exit_event: asyncio.Event, seconds: float,
         await asyncio.gather(delay_task, restart_task, return_exceptions=True)
 
 
+async def cleanup_partial_connection(client) -> None:
+    """Başarısız bağlantı denemesinin yarım kalan Telethon durumunu temizler.
+
+    ``TelegramClient.connect()`` el sıkışmadan sonraki ilk RPC'de (InvokeWithLayer,
+    get_me) başarısız olursa sender "bağlı" kalır ama update/keepalive döngüleri
+    hiç başlamaz; temizlik yapılmadan yeniden ``connect()`` çağrısı bu yarım durumu
+    olduğu gibi bırakır ("User is already connected" erken dönüşü ve sessizce
+    akmayan update akışı). ``disconnect()`` her durumda güvenlidir: hiç bağlanmadıysa
+    no-op, tam bağlandıysa döngüleri iptal edip transportu kapatır.
+    """
+    try:
+        await client.disconnect()
+    except Exception as exc:  # noqa: BLE001 - temizlik hatası yeniden denemeyi engellemesin
+        log.warning("Yarım bağlantı temizlenemedi (%s: %s); yeniden deneme sürüyor.",
+                    type(exc).__name__, exc)
+
+
 async def connect_with_retry(client, restart_exit_event: asyncio.Event,
                              *, sleep=asyncio.sleep):
     """Telegram bağlantısını artan bekleme aralıklarıyla kurar; ``get_me`` sonucunu döner.
 
     Geçici ağ/zaman aşımı hatalarında uygulama kapanmaz; 5, 10, 20, 30, 60 sn
-    (sonrasında 60 sn) beklemeyle yeniden denenir. Oturum hataları SystemExit
-    ile raporlanır. None dönüşü, bekleme sırasında /restart ya da SIGTERM
-    isteği geldiğini gösterir.
+    (sonrasında 60 sn) beklemeyle yeniden denenir. Her başarısız denemeden sonra
+    yarım kalan Telethon durumu temizlenir. Oturum hataları SystemExit ile
+    raporlanır. None dönüşü, bekleme sırasında /restart ya da SIGTERM isteği
+    geldiğini gösterir.
     """
     attempt = 0
     while True:
@@ -187,8 +205,10 @@ async def connect_with_retry(client, restart_exit_event: asyncio.Event,
                 )
             return await client.get_me()
         except SESSION_ERRORS as exc:
+            await cleanup_partial_connection(client)
             raise session_error_exit(exc) from exc
         except CONNECTION_ERRORS as exc:
+            await cleanup_partial_connection(client)
             delay = connect_backoff_seconds(attempt)
             attempt += 1
             log.warning("Telegram bağlantı denemesi %d başarısız (%s: %s); %s sn sonra yeniden denenecek.",
