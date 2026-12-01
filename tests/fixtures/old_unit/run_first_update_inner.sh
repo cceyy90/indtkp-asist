@@ -45,6 +45,21 @@ bash /opt/indtkp/current/deploy/update.sh manual
 rc=$?
 say "update.sh exit=$rc"
 
+# Test iletisimi: gercek update.sh'in yakaladigi cikis kodu ve tutulan kayit.
+STATE_FILE=/var/tmp/indtkp-first-update-harness.state
+: > "$STATE_FILE"
+chmod 0666 "$STATE_FILE"
+for f in /var/log/indtkp-update "$APP/.git/indtkp-update-diagnostics"; do
+  [[ -d $f ]] || continue
+  for log in "$f"/update-preflight-failure-*.log; do
+    [[ -f $log ]] || continue
+    printf 'capture_path=%s\n' "$log" >> "$STATE_FILE"
+    printf 'capture_size=%s\n' "$(stat -c '%s' "$log")" >> "$STATE_FILE"
+    grep -a -o 'çıkış kodu [0-9]*' "$log" 2>/dev/null | head -1 \
+      | sed 's/çıkış kodu /capture_exit_code="/; s/$/"/' >> "$STATE_FILE"
+  done
+done
+
 say "TANI DIZINLERI"
 for d in /var/log/indtkp-update "$APP/.git/indtkp-update-diagnostics"; do
   if [[ -d $d ]]; then printf '  %s -> %s %s\n' "$d" "$(stat -c '%U:%G' "$d")" "$(stat -c '%a' "$d")"; else printf '  %s -> yok\n' "$d"; fi

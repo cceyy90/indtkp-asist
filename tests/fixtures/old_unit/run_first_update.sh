@@ -76,6 +76,10 @@ if [[ "$MODE" == success ]]; then
   echo "Telegram bağlantısı doğrulandı."
   exit 0
 fi
+if [[ "$MODE" == exit42 ]]; then
+  # Cikti uretmeyen, sifir disi cikan on kontrol.
+  exit 42
+fi
 # Basarisiz on kontrol: yalnizca dogrulama satirlari, traceback yok.
 echo "✗ config.json → source_chats boş. En az bir kanal/grup eklenmeli."
 echo "✗ SESSION_STRING geçersiz (test)"

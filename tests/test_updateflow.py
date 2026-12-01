@@ -366,6 +366,7 @@ SORUNLAR:
     # --- eski (LogsDirectory'siz) unit ile ilk guncelleme ---
 
     FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "old_unit"
+    HARNESS_STATE = "/var/tmp/indtkp-first-update-harness.state"
 
     def _run_first_update_with_old_unit(
         self, mode: str, unit: str = "old",
@@ -383,6 +384,10 @@ SORUNLAR:
             self.skipTest("mount namespaces are unavailable in this environment")
         work = Path(tempfile.mkdtemp(prefix="indtkp-old-unit-", dir="/var/tmp"))
         log = work / "harness.log"
+        try:
+            Path(self.HARNESS_STATE).unlink()
+        except FileNotFoundError:
+            pass
         try:
             return subprocess.run(
                 ["/usr/bin/bash", str(self.FIXTURE_DIR / "run_first_update.sh"),
@@ -446,6 +451,40 @@ SORUNLAR:
         )
         self.assertRegex(output, r"indtkp-update-diagnostics -> yok")
         self.assertIn("GECICI KAYIT KALDI MI\n\n", output)
+
+    def test_preflight_exit_code_is_captured_and_forwarded(self):
+        # Regression: `if ! systemd-run ...` would leave $? as the inverted
+        # condition (0) instead of the failing command's real exit status.
+        # The else-branch form must forward the real non-zero code both into
+        # preflight_failure_details() and into the admin-facing message.
+        script = (Path(__file__).resolve().parents[1] / "deploy" / "update.sh").read_text(encoding="utf-8")
+        start = script.index('if systemd-run --quiet')
+        # The block ends at the next top-level `if` after the preflight call.
+        end = script.index(chr(10) + "if [[ ", start)
+        preflight = script[start:end]
+        self.assertNotIn("if ! systemd-run", preflight)
+        self.assertIn(chr(10) + "else" + chr(10) + "  preflight_exit=$?", preflight)
+        self.assertLess(preflight.index("preflight_exit=$?"), preflight.index("preflight_failure_details"))
+        self.assertIn('"$diagnostic_log" "$stage" "$preflight_exit"', preflight)
+        self.assertIn("exit_code=int(sys.argv[3])", preflight)
+
+        # End-to-end: the real updater records the real exit code of the
+        # simulated preflight command (42) and shows it to the admin.
+        result = self._run_first_update_with_old_unit("exit42")
+        state = Path(self.HARNESS_STATE).read_text(encoding="utf-8")
+        # The real exit status reached preflight_failure_details(): the
+        # admin-facing message carries 42 instead of the inverted 0.
+        self.assertIn("Ön kontrol (çıkış kodu 42)", result.stderr)
+        self.assertNotIn("çıkış kodu 0)", result.stderr)
+        # The capture is kept for this no-output failure (failure path preserved).
+        self.assertIn("capture_path=", state)
+        self.assertIn("capture_size=0", state)
+        self.assertNotIn("capture_exit_code", state)
+        # Failure behaviour preserved: the previously active release stays.
+        output = result.stdout
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
 
     def test_status_cli_preserves_multiline_detail_with_safe_limit(self):
         updateflow.STATUS_FILE.parent.mkdir(parents=True)
