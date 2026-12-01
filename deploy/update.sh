@@ -14,6 +14,13 @@ CURRENT="$APP_DIR/current"
 REQUEST="$STATE_DIR/update-request.json"
 PROCESSING="$STATE_DIR/update-request.processing.json"
 TRANSACTION_FILE="$STATE_DIR/update-transaction.json"
+# Preflight captures are root-only and live outside every bot-writable path.
+# The preferred location is provided by the unit (LogsDirectory, 0700), but an
+# already installed unit may predate that setting and keep /var/log read-only.
+# In that case the updater falls back to a path the current sandbox can write
+# (the Git checkout under /opt/indtkp) instead of failing the update.
+DIAGNOSTIC_DIR=/var/log/indtkp-update
+FALLBACK_DIAGNOSTIC_DIR="$APP_DIR/.git/indtkp-update-diagnostics"
 STATE_WRITER="$APP_DIR/current/updateflow.py"
 ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 MODE=${1:-manual}
@@ -325,9 +332,37 @@ if [[ "$reuse_candidate" != true ]]; then
     rollback_and_fail "Yeni sürüm bağımlılıkları yüklenemedi; etkin sürüm korunuyor."
   fi
 fi
-# Use the staged writer for longer, detailed failures; the active release stays untouched.
+# Preflight captures live in a separate root-controlled directory, never under
+# the bot-writable state path, so the service user cannot delete or replace them.
+# Ownership and mode are not enough: an already installed updater unit may keep
+# /var/log read-only, so the directory must also prove this process can write.
 STATE_WRITER="$stage/updateflow.py"
-preflight_log=$(mktemp "$STATE_DIR/.update-preflight.XXXXXX")
+if ! "$stage/.venv/bin/python" - "$stage" "$DIAGNOSTIC_DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from updateflow import ensure_writable_preflight_diagnostic_dir
+ensure_writable_preflight_diagnostic_dir(sys.argv[2])
+PY
+then
+  # An older installed unit only grants the release tree, so use the same
+  # root:root 0700 layout there for this run. The next update loads the unit
+  # shipped in the new release and then uses the preferred path again. Neither
+  # location is reachable by the bot user.
+  if ! "$stage/.venv/bin/python" - "$stage" "$FALLBACK_DIAGNOSTIC_DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from updateflow import ensure_writable_preflight_diagnostic_dir
+ensure_writable_preflight_diagnostic_dir(sys.argv[2])
+PY
+  then
+    rollback_and_fail "Root-only tanı dizini ($DIAGNOSTIC_DIR veya $FALLBACK_DIAGNOSTIC_DIR) güvenli şekilde hazırlanamadı; etkin sürüm korunuyor."
+  fi
+  DIAGNOSTIC_DIR=$FALLBACK_DIAGNOSTIC_DIR
+fi
+# Retain failed captures for 14 days; cleanup runs on the next updater invocation.
+find "$DIAGNOSTIC_DIR" -maxdepth 1 -type f -uid 0 -perm 600 \
+  \( -name 'update-preflight-failure-*.log' -mtime +14 -o -name '.update-preflight.*' -mtime +14 \) -delete
+preflight_log=$(mktemp "$DIAGNOSTIC_DIR/.update-preflight.XXXXXX")
 chmod 0600 "$preflight_log"
 if systemd-run --quiet --wait --pipe --collect \
   --property=Type=oneshot \
@@ -340,16 +375,34 @@ if systemd-run --quiet --wait --pipe --collect \
   "$stage/.venv/bin/python" "$stage/bot.py" --check >"$preflight_log" 2>&1; then
   rm -f -- "$preflight_log"
 else
-  preflight_details=$("$stage/.venv/bin/python" - "$preflight_log" "$stage" <<'PY'
+  preflight_exit=$?
+  diagnostic_log=$preflight_log
+  if retained_log=$("$stage/.venv/bin/python" - "$preflight_log" "$DIAGNOSTIC_DIR" "$new_rev" "$stage" 2>/dev/null <<'PY'
+import sys
+sys.path.insert(0, sys.argv[4])
+from updateflow import retain_preflight_log
+print(retain_preflight_log(sys.argv[1], sys.argv[2], sys.argv[3]))
+PY
+  ); then
+    diagnostic_log=$retained_log
+  else
+    # mktemp already created this in the root-only diagnostics directory;
+    # keep it in place if the release's helper cannot rename it safely.
+    chmod 0600 "$preflight_log" || true
+  fi
+  preflight_details=$("$stage/.venv/bin/python" - "$diagnostic_log" "$stage" "$preflight_exit" <<'PY' 2>/dev/null
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 from updateflow import preflight_failure_details
-print(preflight_failure_details(Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")))
+try:
+    output = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError:
+    output = ""
+print(preflight_failure_details(output, diagnostic_path=sys.argv[1], exit_code=int(sys.argv[3])))
 PY
-  ) || preflight_details="Ön kontrol başarısız oldu; ayrıntı için journalctl -u indtkp-update.service çıktısını kontrol edin."
-  rm -f -- "$preflight_log"
-  rollback_and_fail $'Yeni sürüm config/secrets ön kontrolünü geçemedi; etkin sürüm korunuyor.\n'"$preflight_details"
+  ) || preflight_details="Ön kontrol beklenmeyen bir hatayla başarısız oldu; traceback Telegram'a aktarılmadı. Güvenli tanı kaydı: $diagnostic_log"
+  rollback_and_fail $'Yeni sürüm ön kontrolü başarısız oldu; etkin sürüm korunuyor.\n'"$preflight_details"
 fi
 
 if [[ "$reuse_candidate" != true ]]; then

@@ -6,6 +6,9 @@ import fcntl
 import json
 import logging
 import os
+import re
+import secrets
+import stat
 import tempfile
 import time
 import uuid
@@ -27,22 +30,128 @@ log = logging.getLogger(__name__)
 _REAL_ASYNC_SLEEP = asyncio.sleep
 
 
-def preflight_failure_details(output: str) -> str:
-    """Extract only explicit validation errors, not the config summary or secrets."""
+PREFLIGHT_DIAGNOSTIC_POLICY = "root:root 0700"
+
+
+def _assert_private_diagnostic_dir(directory: Path) -> None:
+    """Reject anything that is not a real root:root 0700 directory."""
+    directory_stat = directory.lstat()
+    if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != 0
+            or directory_stat.st_gid != 0 or stat.S_IMODE(directory_stat.st_mode) != 0o700):
+        raise PermissionError(
+            f"preflight diagnostic directory must be {PREFLIGHT_DIAGNOSTIC_POLICY}"
+        )
+
+
+def ensure_preflight_diagnostic_dir(path: str | Path) -> Path:
+    """Create/verify a root-only directory for preflight captures."""
+    if os.geteuid() != 0:
+        raise PermissionError("preflight diagnostics must be initialized by root")
+    directory = Path(path)
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    # Some consumers (systemd's LogsDirectory, the installer, an older release)
+    # may have created the directory with another owner or mode. sudo in this
+    # service keeps CAP_CHOWN/CAP_DAC_OVERRIDE, so normalize it to the single
+    # accepted policy instead of trusting whatever was found on disk.
+    directory_stat = directory.lstat()
+    if not stat.S_ISDIR(directory_stat.st_mode):
+        raise PermissionError(
+            f"preflight diagnostic directory must be {PREFLIGHT_DIAGNOSTIC_POLICY}"
+        )
+    if (directory_stat.st_uid, directory_stat.st_gid) != (0, 0):
+        os.chown(directory, 0, 0, follow_symlinks=False)
+    if stat.S_IMODE(directory.lstat().st_mode) != 0o700:
+        os.chmod(directory, 0o700, follow_symlinks=False)
+    _assert_private_diagnostic_dir(directory)
+    return directory
+
+
+def ensure_writable_preflight_diagnostic_dir(path: str | Path) -> Path:
+    """Secure the directory and prove this process can really write into it."""
+    directory = ensure_preflight_diagnostic_dir(path)
+    probe = directory / f".write-probe-{secrets.token_hex(6)}"
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as exc:
+        # Ownership and mode can look correct while the mount is read-only,
+        # which is exactly what an older updater unit looks like.
+        raise PermissionError(
+            f"preflight diagnostic directory is not writable: {directory}"
+        ) from exc
+    try:
+        os.write(fd, b"probe\n")
+    finally:
+        os.close(fd)
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+    return directory
+
+
+def retain_preflight_log(source: str | Path, directory: str | Path, release_rev: str) -> Path:
+    """Keep a failed preflight capture as a root-only file; successful logs are discarded."""
+    source_path = Path(source)
+    directory = Path(directory)
+    _assert_private_diagnostic_dir(directory)
+    if source_path.parent != directory:
+        raise ValueError("preflight capture must be inside its private directory")
+    source_stat = source_path.lstat()
+    if not stat.S_ISREG(source_stat.st_mode):
+        raise ValueError("preflight capture is not a regular file")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(release_rev)):
+        raise ValueError("invalid release revision")
+
+    # The capture is created by the root updater in this same directory. Set
+    # ownership/mode before linking it under its durable diagnostic name.
+    os.chmod(source_path, 0o600, follow_symlinks=False)
+    if os.geteuid() == 0:
+        os.chown(source_path, 0, 0, follow_symlinks=False)
+    for _ in range(5):
+        name = f"update-preflight-failure-{release_rev}-{secrets.token_hex(6)}.log"
+        destination = directory / name
+        try:
+            os.link(source_path, destination, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        os.unlink(source_path)
+        return destination
+    raise FileExistsError("could not allocate unique preflight diagnostic name")
+
+
+def preflight_failure_details(
+    output: str, *, diagnostic_path: str | Path | None = None, exit_code: int | None = None,
+) -> str:
+    """Return safe Telegram text; never forward traceback or arbitrary process output."""
+    text = str(output or "")
+    path_hint = f" Güvenli tanı kaydı: {diagnostic_path}." if diagnostic_path else ""
+    if "Traceback (most recent call last)" in text:
+        return (
+            "Ön kontrol beklenmeyen bir Python hatasıyla durdu; traceback Telegram'a aktarılmadı."
+            f"{path_hint}"
+        )
+
     problems: list[str] = []
-    for line in str(output or "").splitlines():
+    for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("✗ "):
             problem = stripped[2:].strip()
             if problem and problem not in problems:
                 problems.append(problem)
-    if not problems:
-        return (
-            "Ön kontrol hata koduyla sonlandı ancak doğrulama hatası satırı üretmedi. "
-            "Ayrıntı için VPS'te `journalctl -u indtkp-update.service` çıktısını kontrol edin."
-        )
-    detail = "Ön kontrol sorunları:\n" + "\n".join(f"• {item}" for item in problems)
-    return detail[:MAX_STATUS_MESSAGE]
+    if problems:
+        detail = "Ön kontrol sorunları:\n" + "\n".join(f"• {item}" for item in problems)
+        if diagnostic_path:
+            detail += f"\nAyrıntılı kayıt (yalnızca root): {diagnostic_path}"
+        return detail[:MAX_STATUS_MESSAGE]
+
+    if not text.strip():
+        code = f" (çıkış kodu {exit_code})" if exit_code is not None else ""
+        return f"Ön kontrol{code} çıktı üretmeden başarısız oldu.{path_hint}"
+    code = f" (çıkış kodu {exit_code})" if exit_code is not None else ""
+    return f"Ön kontrol{code} doğrulama hata satırı üretmeden başarısız oldu.{path_hint}"
 
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:

@@ -88,6 +88,10 @@ def run_check(config_path: str | None) -> int:
         print(f"✗ config.json geçerli bir JSON değil: {exc}", flush=True)
         return 1
 
+    if not isinstance(config, dict):
+        print("✗ config.json geçerli bir nesne olmalı (üst düzey JSON bir object olmalı).", flush=True)
+        return 1
+
     problems = preflight.check_environment(config)
     preflight.print_report(config, problems)
     return 1 if problems else 0
