@@ -679,6 +679,10 @@ class TelegramSettingsFlowTest(MainHarness, unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.config_path = self._write_config()
         self.client = self._run_main(self.config_path)
+        # main() her kapanışta tek bir muhafazakâr cursor yedeğini gitops.save_config
+        # üzerinden yazar ("cursor: restart öncesi yedek"). Bu bir komut akışı yazımı
+        # olmadığı için komut kaydı test başlamadan temizlenir.
+        self.command_log.clear()
         self.source_id = next(iter(appstate.SOURCE_IDS))
 
     def tearDown(self):
@@ -1183,6 +1187,10 @@ class CommandCleanupTest(MainHarness, unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.config_path = self._write_config()
         self.client = self._run_main(self.config_path)
+        # main() her kapanışta tek bir muhafazakâr cursor yedeğini gitops.save_config
+        # üzerinden yazar ("cursor: restart öncesi yedek"). Bu bir komut akışı yazımı
+        # olmadığı için komut kaydı test başlamadan temizlenir.
+        self.command_log.clear()
         self.source_id = next(iter(appstate.SOURCE_IDS))
 
     def tearDown(self):

@@ -120,6 +120,11 @@ def cursor_collect_for_persist() -> dict[str, int]:
 async def cursor_persist_for_restart(store: ConfigStore) -> tuple[bool, str]:
     """Bilinçli /restart öncesi tek toplu kalıcı kayıt. Başarı → restart serbest."""
     # Mevcut atomic_write_json + commit_and_push + GIT_WRITE_LOCK yolunu kullan
-    store.config["source_cursors"] = cursor_collect_for_persist()
+    collected = cursor_collect_for_persist()
+    if not collected and store.config.get("source_cursors"):
+        # İmleçler RAM'e henüz yüklenmediyse (ör. bağlantı beklerken erken çıkış)
+        # diskteki kayıtlı imleçlerin üzerine boş snapshot yazılmaz.
+        return True, "ℹ️ İmleçler henüz yüklenmedi; diskteki kayıtlı imleçler korundu."
+    store.config["source_cursors"] = collected
     ok, note = await gitops.save_config(store, "cursor: restart öncesi yedek")
     return ok, note
