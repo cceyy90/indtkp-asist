@@ -228,6 +228,23 @@ class RunCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("API_HASH", out.getvalue())
 
+    def test_non_object_json_exits_one_without_traceback(self):
+        path = self._write(["not", "an", "object"])
+        with redirect_stdout(io.StringIO()) as out:
+            code = bot.run_check(path)
+        self.assertEqual(code, 1)
+        self.assertIn("üst düzey JSON", out.getvalue())
+        self.assertNotIn("Traceback", out.getvalue())
+
+    def test_scalar_source_chats_is_a_validation_error_not_traceback(self):
+        path = self._write({"source_chats": 42})
+        with mock.patch.dict(os.environ, CheckEnvironmentTest.good_env, clear=False):
+            with redirect_stdout(io.StringIO()) as out:
+                code = bot.run_check(path)
+        self.assertEqual(code, 1)
+        self.assertIn("source_chats liste olmalı", out.getvalue())
+        self.assertNotIn("Traceback", out.getvalue())
+
     def test_broken_json_exits_one(self):
         handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
         handle.write("{ bozuk json")

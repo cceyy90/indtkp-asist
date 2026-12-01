@@ -48,6 +48,21 @@ find "$STATE_DIR" -maxdepth 1 -type f -exec chmod 0640 {} +
 # its root-owned parent/file on every boot; the bot can flock but not replace them.
 install -o root -g root -m 0644 "$APP_DIR/deploy/indtkp-tmpfiles.conf" /etc/tmpfiles.d/indtkp.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/indtkp.conf
+# Preflight diagnostics belong to root only; the bot user must not be able to
+# enter this directory, so it cannot remove or replace root-owned captures.
+# `install -d` keeps an existing owner/mode, so normalize unconditionally.
+DIAGNOSTIC_DIR=/var/log/indtkp-update
+if [[ -L "$DIAGNOSTIC_DIR" || ( -e "$DIAGNOSTIC_DIR" && ! -d "$DIAGNOSTIC_DIR" ) ]]; then
+  echo "Refusing insecure diagnostics path (symlink or non-directory): $DIAGNOSTIC_DIR" >&2
+  exit 1
+fi
+install -d -o root -g root -m 0700 "$DIAGNOSTIC_DIR"
+chown root:root "$DIAGNOSTIC_DIR"
+chmod 0700 "$DIAGNOSTIC_DIR"
+if [[ $(stat -c '%U:%G %a' "$DIAGNOSTIC_DIR") != "root:root 700" ]]; then
+  echo "Refusing insecure diagnostics directory: $DIAGNOSTIC_DIR" >&2
+  exit 1
+fi
 if [[ ! -e "$STATE_DIR/update-notify.lock" ]]; then
   install -o root -g "$SERVICE_USER" -m 0660 /dev/null "$STATE_DIR/update-notify.lock"
 fi

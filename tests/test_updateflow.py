@@ -5,6 +5,8 @@ import asyncio
 import fcntl
 import json
 import os
+import pwd
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -116,9 +118,214 @@ SORUNLAR:
         self.assertNotIn("private data", details)
         self.assertIn("\n• ", details)
 
-    def test_preflight_details_has_useful_fallback_without_problem_lines(self):
-        details = updateflow.preflight_failure_details("Traceback (most recent call last): ...")
-        self.assertIn("journalctl -u indtkp-update.service", details)
+    def test_preflight_traceback_is_summarized_without_leaking_exception_values(self):
+        secret = "test-session-secret-do-not-send"
+        output = f"✗ config.json → source_chats boş.\nTraceback (most recent call last):\nValueError: {secret}"
+        details = updateflow.preflight_failure_details(
+            output, diagnostic_path="/etc/indtkp/update-preflight-failure-test.log", exit_code=1,
+        )
+        self.assertIn("beklenmeyen bir Python hatası", details)
+        self.assertIn("update-preflight-failure-test.log", details)
+        self.assertNotIn(secret, details)
+        self.assertNotIn("Traceback", details)
+
+    def test_preflight_empty_output_includes_exit_code_and_secure_log_hint(self):
+        details = updateflow.preflight_failure_details(
+            "", diagnostic_path="/etc/indtkp/.update-preflight.abcd", exit_code=17,
+        )
+        self.assertIn("çıktı üretmeden", details)
+        self.assertIn("17", details)
+        self.assertIn(".update-preflight.abcd", details)
+
+    @staticmethod
+    def _as_nobody(code: str, *args: str) -> "subprocess.CompletedProcess[str]":
+        nobody = pwd.getpwnam("nobody")
+
+        def drop_privileges():
+            os.setgroups([])
+            os.setgid(nobody.pw_gid)
+            os.setuid(nobody.pw_uid)
+
+        return subprocess.run(
+            ["/usr/bin/python3", "-c", code, *args],
+            capture_output=True, text=True, timeout=10, preexec_fn=drop_privileges,
+        )
+
+    def test_preflight_diagnostic_directory_is_created_root_only(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        self.root.chmod(0o755)
+        parent = self.root / "public-parent"
+        parent.mkdir(mode=0o755)
+        parent.chmod(0o755)
+        diagnostic_dir = updateflow.ensure_preflight_diagnostic_dir(parent / "diagnostics")
+        info = diagnostic_dir.stat()
+        self.assertEqual((info.st_uid, info.st_gid), (0, 0))
+        self.assertEqual(info.st_mode & 0o777, 0o700)
+
+        # An unrelated user (the bot account is a plain system user like this
+        # one) can neither list nor delete inside the private directory.
+        capture = diagnostic_dir / "update-preflight-failure-private.log"
+        capture.write_text("dummy" + chr(10), encoding="utf-8")
+        capture.chmod(0o600)
+        listed = self._as_nobody("import os,sys; os.listdir(sys.argv[1])", str(diagnostic_dir))
+        self.assertNotEqual(listed.returncode, 0)
+        self.assertIn("PermissionError", listed.stderr)
+        removed = self._as_nobody("import os,sys; os.remove(sys.argv[1])", str(capture))
+        self.assertNotEqual(removed.returncode, 0)
+        self.assertIn("PermissionError", removed.stderr)
+        self.assertTrue(capture.exists())
+
+    def test_preflight_diagnostic_directory_is_not_bot_writable(self):
+        script = (Path(__file__).resolve().parents[1] / "deploy" / "update.sh").read_text(encoding="utf-8")
+        diagnostic_assignment = next(
+            line for line in script.splitlines() if line.startswith("DIAGNOSTIC_DIR=")
+        )
+        diagnostic_dir = diagnostic_assignment.split("=", 1)[1].strip().strip('"')
+        self.assertFalse(diagnostic_dir.startswith("/etc/indtkp"), diagnostic_dir)
+        self.assertFalse(diagnostic_dir.startswith("/opt/indtkp"), diagnostic_dir)
+        self.assertEqual(diagnostic_dir, "/var/log/indtkp-update")
+
+    def test_preflight_diagnostic_directory_rejects_file_or_symlink(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        intruder = self.root / "not-a-dir"
+        intruder.write_text("x" + chr(10), encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            updateflow.ensure_preflight_diagnostic_dir(intruder)
+        target = self.root / "real-diagnostics"
+        target.mkdir(mode=0o700)
+        link = self.root / "diagnostics-link"
+        link.symlink_to(target)
+        with self.assertRaises(PermissionError):
+            updateflow.ensure_preflight_diagnostic_dir(link)
+
+    def test_retain_preflight_log_enforces_private_permissions(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        self.root.chmod(0o755)
+        diagnostic_dir = updateflow.ensure_preflight_diagnostic_dir(self.root / "diagnostics")
+        source = diagnostic_dir / ".update-preflight.test"
+        source.write_text("Traceback with test-only dummy value" + chr(10), encoding="utf-8")
+        source.chmod(0o644)
+
+        retained = updateflow.retain_preflight_log(source, diagnostic_dir, "a" * 40)
+
+        self.assertFalse(source.exists())
+        self.assertEqual(retained.read_text(encoding="utf-8"), "Traceback with test-only dummy value" + chr(10))
+        self.assertEqual(retained.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((retained.stat().st_uid, retained.stat().st_gid), (0, 0))
+        self.assertTrue(retained.name.startswith("update-preflight-failure-" + "a" * 40 + "-"))
+        result = self._as_nobody(
+            "from pathlib import Path; Path(__import__('sys').argv[1]).read_text()", str(retained),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("PermissionError", result.stderr)
+        removed = self._as_nobody("import os,sys; os.remove(sys.argv[1])", str(retained))
+        self.assertNotEqual(removed.returncode, 0)
+        self.assertIn("PermissionError", removed.stderr)
+        self.assertTrue(retained.exists())
+
+    def test_retain_preflight_log_rejects_capture_outside_private_directory(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        self.root.chmod(0o755)
+        diagnostic_dir = updateflow.ensure_preflight_diagnostic_dir(self.root / "diagnostics")
+        outside = self.root / ".update-preflight.outside"
+        outside.write_text("dummy" + chr(10), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            updateflow.retain_preflight_log(outside, diagnostic_dir, "b" * 40)
+        self.assertTrue(outside.exists())
+
+    def test_preflight_retention_policy_deletes_only_stale_root_captures(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        script = (Path(__file__).resolve().parents[1] / "deploy" / "update.sh").read_text(encoding="utf-8")
+        lines = script.splitlines()
+        start = next(index for index, line in enumerate(lines) if line.startswith('find "$DIAGNOSTIC_DIR"'))
+        end = next(
+            index for index in range(start, len(lines)) if lines[index].rstrip().endswith("-delete")
+        )
+        cleanup = " ".join(line.rstrip("\\").strip() for line in lines[start:end + 1])
+        self.assertIn("-mtime +14", cleanup)
+
+        self.root.chmod(0o755)
+        diagnostic_dir = updateflow.ensure_preflight_diagnostic_dir(self.root / "diagnostics")
+        stale = diagnostic_dir / ("update-preflight-failure-" + "c" * 40 + "-stale.log")
+        stale.write_text("dummy" + chr(10), encoding="utf-8")
+        stale.chmod(0o600)
+        recent = diagnostic_dir / ("update-preflight-failure-" + "c" * 40 + "-recent.log")
+        recent.write_text("dummy" + chr(10), encoding="utf-8")
+        recent.chmod(0o600)
+        old_timestamp = 20 * 24 * 60 * 60
+        os.utime(stale, (1, 1))
+        os.utime(recent, None)
+        foreign = diagnostic_dir / ("update-preflight-failure-" + "c" * 40 + "-foreign.log")
+        foreign.write_text("dummy" + chr(10), encoding="utf-8")
+        foreign.chmod(0o600)
+        os.chown(foreign, 65534, 65534)
+        os.utime(foreign, (1, 1))
+
+        subprocess.run(
+            ["/bin/bash", "-c", cleanup.replace('"$DIAGNOSTIC_DIR"', str(diagnostic_dir))],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(foreign.exists())
+        self.assertGreater(old_timestamp, 14 * 24 * 60 * 60)
+
+    def test_preflight_capture_is_deleted_on_success_and_retained_on_failure(self):
+        script = (Path(__file__).resolve().parents[1] / "deploy" / "update.sh").read_text(encoding="utf-8")
+        preflight_start = script.index('preflight_log=$(mktemp "$DIAGNOSTIC_DIR/.update-preflight.XXXXXX")')
+        preflight_block = script[preflight_start:script.index("if [[ \"$reuse_candidate\" != true ]]; then", preflight_start)]
+        success_branch, failure_branch = preflight_block.split("\nelse\n", 1)
+        self.assertIn('rm -f -- "$preflight_log"', success_branch)
+        self.assertNotIn('rm -f -- "$preflight_log"', failure_branch)
+        self.assertIn("retain_preflight_log", failure_branch)
+        self.assertLess(
+            failure_branch.index("retain_preflight_log"),
+            failure_branch.index("rollback_and_fail"),
+        )
+
+    def test_preflight_diagnostic_directory_normalizes_unsafe_owner_and_mode(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        nobody = pwd.getpwnam("nobody")
+        for label, mode in (("group-only", 0o750), ("world-readable", 0o755), ("too-tight", 0o600)):
+            diagnostic_dir = self.root / f"unsafe-{label}"
+            diagnostic_dir.mkdir(mode=0o700)
+            diagnostic_dir.chmod(mode)
+            os.chown(diagnostic_dir, nobody.pw_uid, nobody.pw_gid)
+            with self.subTest(mode=oct(mode)):
+                updateflow.ensure_preflight_diagnostic_dir(diagnostic_dir)
+                info = diagnostic_dir.stat()
+                self.assertEqual((info.st_uid, info.st_gid), (0, 0))
+                self.assertEqual(info.st_mode & 0o777, 0o700)
+
+    def test_preflight_diagnostic_directory_never_accepts_group_bot_access(self):
+        if os.geteuid() != 0:
+            self.skipTest("root ownership requires a root test process")
+        # root:indtkp 0750 is explicitly not acceptable; the result must be 0700.
+        self.root.chmod(0o755)
+        diagnostic_dir = self.root / "group-shared"
+        diagnostic_dir.mkdir(mode=0o700)
+        bot_group = pwd.getpwnam("nobody").pw_gid
+        os.chown(diagnostic_dir, 0, bot_group)
+        diagnostic_dir.chmod(0o750)
+        updateflow.ensure_preflight_diagnostic_dir(diagnostic_dir)
+        info = diagnostic_dir.stat()
+        self.assertEqual((info.st_uid, info.st_gid), (0, 0))
+        self.assertEqual(info.st_mode & 0o777, 0o700)
+        self.assertEqual(
+            self._as_nobody("import os,sys; os.listdir(sys.argv[1])", str(diagnostic_dir)).returncode, 1,
+        )
+
+    def test_preflight_empty_non_validation_output_is_not_forwarded(self):
+        details = updateflow.preflight_failure_details("private raw output", exit_code=1)
+        self.assertIn("doğrulama hata satırı üretmeden", details)
+        self.assertNotIn("private raw output", details)
 
     def test_status_cli_preserves_multiline_detail_with_safe_limit(self):
         updateflow.STATUS_FILE.parent.mkdir(parents=True)

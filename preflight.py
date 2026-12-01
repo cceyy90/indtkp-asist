@@ -93,9 +93,14 @@ def _check_config_flags_and_dm(config: dict, problems: list[str]) -> None:
 
 def _check_sources_and_modes(config: dict, problems: list[str]) -> None:
     """Kaynak listesini, eşleşme modunu ve iletim modlarını doğrular."""
-    sources = chat_values(config.get("source_chats"))
-    if not sources:
-        problems.append("config.json → source_chats boş. En az bir kanal/grup eklenmeli.")
+    raw_sources = config.get("source_chats")
+    if raw_sources is not None and not isinstance(raw_sources, (list, tuple)):
+        problems.append("config.json → source_chats liste olmalı.")
+        sources = []
+    else:
+        sources = chat_values(raw_sources)
+        if not sources:
+            problems.append("config.json → source_chats boş. En az bir kanal/grup eklenmeli.")
     if canonical_match_mode(config.get("match_mode", "any")) is None:
         problems.append(
             "config.json → match_mode yalnızca 'any', 'all' veya 'forward_all' olabilir "
@@ -157,6 +162,9 @@ def check_environment(config: dict | None = None) -> list[str]:
     _check_env_secrets(problems)
     if config is None:
         return problems
+    if not isinstance(config, dict):
+        problems.append("config.json üst düzey JSON değeri nesne olmalı.")
+        return problems
     _check_config_flags_and_dm(config, problems)
     _check_sources_and_modes(config, problems)
     group_control = _check_limits_and_destination(config, problems)
@@ -170,6 +178,10 @@ def check_environment(config: dict | None = None) -> list[str]:
 
 def print_report(config: dict, problems: list[str]) -> None:
     """Açılışta okunabilir bir yapılandırma raporu bırak (sır değeri basmaz)."""
+    if not isinstance(config, dict):
+        print("✗ config.json üst düzey JSON değeri nesne olmalı.", flush=True)
+        return
+
     def mask(name: str) -> str:
         return "var" if os.getenv(name, "").strip() else "YOK"
 
@@ -185,7 +197,9 @@ def print_report(config: dict, problems: list[str]) -> None:
     print(f"Ortam değişkenleri : API_ID={mask('API_ID')} API_HASH={mask('API_HASH')} "
           f"SESSION_STRING={mask('SESSION_STRING')} GH_PAT={mask('GH_PAT')} "
           f"NOTIFY_BOT_TOKEN={mask('NOTIFY_BOT_TOKEN')}", flush=True)
-    print(f"Kaynaklar          : {len(config.get('source_chats') or [])} adet", flush=True)
+    source_values = config.get("source_chats")
+    source_count = len(source_values) if isinstance(source_values, (list, tuple)) else 0
+    print(f"Kaynaklar          : {source_count} adet", flush=True)
     print(f"Hedef              : {config.get('destination', 'me')}", flush=True)
     control_label = ("Bot özel sohbeti + Kayıtlı Mesajlar"
                      if config_flag(config.get("private_control"), False)

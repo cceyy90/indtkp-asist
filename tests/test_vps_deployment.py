@@ -44,8 +44,11 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE", service)
         self.assertIn("NoNewPrivileges=true", service)
         self.assertIn("ReadWritePaths=/opt/indtkp /etc/indtkp /run/lock/indtkp", service)
+        self.assertIn("LogsDirectory=indtkp-update", service)
+        self.assertIn("LogsDirectoryMode=0700", service)
         bot_service = (root / "deploy" / "telegram-filter.service").read_text(encoding="utf-8")
         self.assertIn("ReadWritePaths=/etc/indtkp /run/lock/indtkp", bot_service)
+        self.assertNotIn("/var/log/indtkp-update", bot_service)
         tmpfiles = (root / "deploy" / "indtkp-tmpfiles.conf").read_text(encoding="utf-8")
         self.assertIn("d /run/lock/indtkp 0750 root indtkp -", tmpfiles)
         self.assertIn("f /run/lock/indtkp/update.lock 0660 root indtkp -", tmpfiles)
@@ -61,10 +64,78 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("PathExists=/etc/indtkp/update-request.json", unit)
         self.assertIn('>"$preflight_log" 2>&1', script)
         self.assertIn("preflight_failure_details", script)
+        self.assertIn("DIAGNOSTIC_DIR=/var/log/indtkp-update", script)
+        # Diagnostics must stay outside every bot-writable path so the service
+        # user can neither read, delete nor replace root-owned captures.
+        self.assertNotIn("DIAGNOSTIC_DIR=\"$APP_DIR", script)
+        self.assertNotIn("DIAGNOSTIC_DIR=\"$STATE_DIR", script)
+        self.assertIn("ensure_preflight_diagnostic_dir", script)
+        self.assertIn("retain_preflight_log", script)
+        self.assertIn('preflight_log=$(mktemp "$DIAGNOSTIC_DIR/.update-preflight.XXXXXX")', script)
+        self.assertIn('chmod 0600 "$preflight_log"', script)
+        self.assertIn("-name 'update-preflight-failure-*.log' -mtime +14", script)
+        self.assertIn("-name '.update-preflight.*' -mtime +14", script)
+        self.assertIn('  rm -f -- "$preflight_log"', script)
         self.assertIn('STATE_WRITER="$stage/updateflow.py"', script)
         self.assertIn('STATE_WRITER="$new_target/updateflow.py"', script)
         self.assertLess(script.index('set_result failed "$message"'), script.index('cleanup_stage', script.index('rollback_and_fail()')))
         self.assertNotIn('--check >/dev/null', script)
+
+    def test_diagnostic_directory_policy_is_identical_everywhere(self):
+        root = Path(__file__).resolve().parents[1]
+        service = (root / "deploy" / "indtkp-update.service").read_text(encoding="utf-8")
+        script = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+        updater = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        unit_path = (root / "deploy" / "indtkp-update.path").read_text(encoding="utf-8")
+
+        # systemd, the installer and the updater must all point at one directory.
+        self.assertIn("LogsDirectoryMode=0700", service)
+        logs_directory = next(
+            line.split("=", 1)[1].strip()
+            for line in service.splitlines() if line.startswith("LogsDirectory=")
+        )
+        self.assertEqual(logs_directory, "indtkp-update")
+        # LogsDirectory takes a relative name that systemd creates below /var/log,
+        # so the unit and the updater must resolve to the exact same path.
+        self.assertIn(f'DIAGNOSTIC_DIR=/var/log/{logs_directory}', script)
+        self.assertIn(f'DIAGNOSTIC_DIR=/var/log/{logs_directory}', updater)
+        self.assertEqual(
+            next(line.split("=", 1)[1].strip() for line in updater.splitlines()
+                 if line.startswith("DIAGNOSTIC_DIR=")),
+            f"/var/log/{logs_directory}",
+        )
+        self.assertIn('install -d -o root -g root -m 0700 "$DIAGNOSTIC_DIR"', script)
+        self.assertIn('chown root:root "$DIAGNOSTIC_DIR"', script)
+        self.assertIn('chmod 0700 "$DIAGNOSTIC_DIR"', script)
+        self.assertIn('!= "root:root 700"', script)
+        self.assertIn("DIAGNOSTIC_DIR=/var/log/indtkp-update", updater)
+
+        # No configuration may hand the diagnostics directory to the bot group.
+        for text in (service, script, updater, unit_path):
+            self.assertNotIn("root:indtkp 0750", text)
+            self.assertNotIn("indtkp-update 0750", text)
+            for line in text.splitlines():
+                if "DIAGNOSTIC_DIR" in line or "LogsDirectory" in line:
+                    self.assertNotIn("indtkp", line.replace("indtkp-update", ""), line)
+        self.assertNotIn("Group=indtkp", service)
+
+    def test_update_unit_file_name_matches_installed_unit(self):
+        root = Path(__file__).resolve().parents[1]
+        deploy = root / "deploy"
+        self.assertTrue((deploy / "indtkp-update.service").is_file())
+        self.assertFalse((deploy / "update.service").exists())
+
+        installer = (deploy / "install.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            'install -o root -g root -m 0644 "$APP_DIR/deploy/indtkp-update.service" '
+            '/etc/systemd/system/indtkp-update.service',
+            installer,
+        )
+        path_unit = (deploy / "indtkp-update.path").read_text(encoding="utf-8")
+        self.assertIn("Unit=indtkp-update.service", path_unit)
+        self.assertIn("systemctl enable --now indtkp-update.path", installer)
+        service = (deploy / "indtkp-update.service").read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/bin/bash /opt/indtkp/current/deploy/update.sh --telegram", service)
 
     def test_notify_ready_requires_telegram_connection(self):
         with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@indtkp-test"}, clear=False):
