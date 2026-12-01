@@ -342,6 +342,59 @@ class ConnectionResilienceTest(ti.MainHarness, unittest.TestCase):
             self._run(factory)
         self.assertEqual(self.created[0].connect_calls, 1)
 
+    # --- 7. temizlik doğrulanamazsa yeniden deneme yok, kontrollü çıkış -------
+
+    def test_unverifiable_cleanup_exits_instead_of_retrying(self):
+        """disconnect() hata verirse aynı istemciyle yeniden deneme yapılmaz."""
+
+        class UncleanDisconnectClient(FlakyClient):
+            async def disconnect(self):
+                self.disconnect_calls += 1
+                raise RuntimeError("socket kapatılamadı")
+
+        created = []
+
+        def factory(*args, **kwargs):
+            created.append(UncleanDisconnectClient(
+                *args, connect_failures=[TimeoutError("ağ yok")], **kwargs))
+            return created[-1]
+
+        no_retry = mock.Mock(side_effect=AssertionError("yeniden deneme bekleme planı yapılmamalı"))
+        with mock.patch.object(bot, "connect_backoff_seconds", no_retry):
+            with self.assertRaises(SystemExit) as ctx:
+                self._run(factory)
+        self.assertIn("temizlik doğrulanamadı", str(ctx.exception))
+        client = created[0]
+        self.assertEqual(client.disconnect_calls, 1, "temizlik bir kez denenmeli")
+        self.assertEqual(client.connect_calls, 1,
+                         "temizlik doğrulanamadan yeniden deneme yapılmamalı")
+        no_retry.assert_not_called()
+
+    def test_session_error_with_unverifiable_cleanup_also_exits(self):
+        """Oturum hatası yolunda temizlik de başarısız olursa açık hatayla çıkılır."""
+
+        class SessionErrorUncleanClient(FlakyClient):
+            async def is_user_authorized(self):
+                raise tg_errors.AuthKeyUnregisteredError(request=None)
+
+            async def disconnect(self):
+                self.disconnect_calls += 1
+                raise RuntimeError("socket kapatılamadı")
+
+        created = []
+
+        def factory(*args, **kwargs):
+            created.append(SessionErrorUncleanClient(*args, **kwargs))
+            return created[-1]
+
+        with self.assertRaises(SystemExit) as ctx:
+            self._run(factory)
+        self.assertIn("temizlik doğrulanamadı", str(ctx.exception))
+        client = created[0]
+        self.assertEqual(client.connect_calls, 1)
+        self.assertEqual(client.disconnect_calls, 1,
+                         "oturum hatası yolunda da temizlik denenmeli")
+
 
 class BackoffUnitTest(unittest.IsolatedAsyncioTestCase):
     """Bekleme aralığı ve yardımcıların birim testleri."""
@@ -359,6 +412,9 @@ class BackoffUnitTest(unittest.IsolatedAsyncioTestCase):
             self.calls += 1
             if self.failures:
                 raise self.failures.pop(0)
+
+        async def disconnect(self):
+            return None  # sözleşme gereği her TelegramClient'ta vardır
 
         async def is_user_authorized(self):
             return True
@@ -475,6 +531,38 @@ class FakeTransport:
         await asyncio.Event().wait()  # sonsuz bekleme; disconnect'te iptal edilir
 
 
+def make_real_client():
+    """Gerçek TelegramClient + gerçek MTProtoSender; yalnızca transport sahte."""
+    from telethon import TelegramClient
+    from telethon.crypto import AuthKey
+    from telethon.sessions import StringSession
+
+    session = StringSession()
+    session.auth_key = AuthKey(os.urandom(256))  # auth key üretimi atlanır
+    client = TelegramClient(session, 12345, "a" * 32)
+    client._connection = FakeTransport
+    return client
+
+
+def script_requests(client, behavior):
+    """``behavior`` sözlüğüne göre InvokeWithLayer/get_me çağrılarını yönlendirir."""
+    def scripted_send(request, **_kwargs):
+        if behavior["send"] == "fail":
+            raise ConnectionError("el sıkışma sonrası ilk RPC koptu")
+        return asyncio.sleep(0)
+
+    async def scripted_get_me():
+        return SimpleNamespace(id=7)
+
+    async def scripted_on_login(_user):
+        return None
+
+    client._sender.send = scripted_send
+    client.get_me = scripted_get_me
+    client._on_login = scripted_on_login
+    client._authorized = True  # is_user_authorized RPC'sini atla (önbellek yolu)
+
+
 class RealTelethonLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """1. denetim: başarısız connect() sonrası aynı istemciyle yeniden deneme güvenli mi?
 
@@ -484,33 +572,10 @@ class RealTelethonLifecycleTest(unittest.IsolatedAsyncioTestCase):
     """
 
     def _real_client(self):
-        from telethon import TelegramClient
-        from telethon.crypto import AuthKey
-        from telethon.sessions import StringSession
-
-        session = StringSession()
-        session.auth_key = AuthKey(os.urandom(256))  # auth key üretimi atlanır
-        client = TelegramClient(session, 12345, "a" * 32)
-        client._connection = FakeTransport
-        return client
+        return make_real_client()
 
     def _script_requests(self, client, behavior):
-        """``behavior`` sözlüğüne göre InvokeWithLayer/get_me çağrılarını yönlendirir."""
-        def scripted_send(request):
-            if behavior["send"] == "fail":
-                raise ConnectionError("el sıkışma sonrası ilk RPC koptu")
-            return asyncio.sleep(0)
-
-        async def scripted_get_me():
-            return SimpleNamespace(id=7)
-
-        async def scripted_on_login(_user):
-            return None
-
-        client._sender.send = scripted_send
-        client.get_me = scripted_get_me
-        client._on_login = scripted_on_login
-        client._authorized = True  # is_user_authorized RPC'sini atla (önbellek yolu)
+        script_requests(client, behavior)
 
     async def test_failed_midway_connect_leaves_half_state_and_cleanup_normalizes_it(self):
         client = self._real_client()
@@ -678,6 +743,95 @@ class TaskHygieneTest(unittest.IsolatedAsyncioTestCase):
         rt = await self._run_wait_with_shutdown(shutdown)
         self.assertTrue(rt.shutdown_prepared)
         self.assertTrue(rt.sigterm_requested)
+
+
+class RealTelethonTaskCleanupTest(unittest.IsolatedAsyncioTestCase):
+    """2. denetim (gerçek Telethon): iptal/kapanış yolları transportu kapatmalı.
+
+    StuckClient tabanlı görev hijyenleri yalnızca sarmalayıcının davranışını
+    kanıtlar; bu sınıf aynı yolları gerçek TelegramClient + MTProtoSender üzerinde
+    koşturur. ``run_until_disconnected()`` görevi iptal edildiğinde Telethon'un
+    kendi ``finally: disconnect()`` temizliği çalışmalı; /restart ve SIGTERM
+    kapanışları da gerçek transportu kapatıp açık görev bırakmamalı.
+    """
+
+    @staticmethod
+    def _leftovers():
+        return [t for t in asyncio.all_tasks()
+                if t is not asyncio.current_task() and not t.done()]
+
+    async def _persist_ok(self, _store):
+        return True, "yedek alındı"
+
+    async def _connected_client(self):
+        client = make_real_client()
+        script_requests(client, {"send": "ok"})
+        await client.connect()
+        self.assertIsInstance(client._updates_handle, asyncio.Task)
+        return client
+
+    async def _assert_telethon_cleaned(self, client):
+        self.assertFalse(client.is_connected())
+        self.assertFalse(client._sender.is_connected())
+        self.assertTrue(client._sender._send_loop_handle.done())
+        self.assertTrue(client._sender._recv_loop_handle.done())
+        self.assertFalse(client._sender._transport_connected(),
+                         "transport kapanmalı (açık socket kalmamalı)")
+        self.assertTrue(client._updates_handle.done(), "update döngüsü sonlanmalı")
+        self.assertTrue(client._keepalive_handle.done(), "keepalive döngüsü sonlanmalı")
+
+    async def test_cancelled_run_until_disconnected_runs_telethon_cleanup(self):
+        """run_until_disconnected() iptali Telethon'un kendi temizliğini çalıştırır."""
+        before = self._leftovers()
+        client = await self._connected_client()
+        run_task = asyncio.create_task(client.run_until_disconnected())
+        await asyncio.sleep(0.02)  # GetStateRequest geçilir; disconnected future'ında bekler
+        self.assertFalse(run_task.done(), "bağlantı görevi iptale kadar sürmeli")
+        run_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run_task
+        await self._assert_telethon_cleaned(client)
+        await asyncio.sleep(0)
+        self.assertEqual(self._leftovers(), before, "iptal sonrası açık görev kalmamalı")
+
+    async def test_restart_signal_on_real_client_closes_transport_and_tasks(self):
+        """/restart yolu gerçek istemcide transportu kapatır ve açık görev bırakmaz."""
+        before = self._leftovers()
+        client = await self._connected_client()
+        rt = TaskHygieneTest._runtime(client)
+        waiter = asyncio.create_task(
+            bot.wait_for_disconnect_or_restart(client, rt.restart_exit_event))
+        await asyncio.sleep(0.02)
+        with mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                               self._persist_ok):
+            shutdown = asyncio.create_task(lifecycle.request_user_restart(rt))
+            await asyncio.wait_for(waiter, 2)
+            self.assertTrue(await asyncio.wait_for(shutdown, 2))
+        await self._assert_telethon_cleaned(client)
+        self.assertTrue(rt.shutdown_prepared)
+        self.assertTrue(rt.restart_exit_event.is_set())
+        await asyncio.sleep(0)
+        self.assertEqual(self._leftovers(), before, "/restart sonrası açık görev kalmamalı")
+
+    async def test_sigterm_shutdown_on_real_client_closes_transport_and_tasks(self):
+        """SIGTERM güvenli kapanışı gerçek istemcide transportu kapatır."""
+        before = self._leftovers()
+        client = await self._connected_client()
+        rt = TaskHygieneTest._runtime(client)
+        rt.sigterm_requested = True  # gerçek sinyal işleyicisinin yaptığı gibi
+        waiter = asyncio.create_task(
+            bot.wait_for_disconnect_or_restart(client, rt.restart_exit_event))
+        await asyncio.sleep(0.02)
+        with mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                               self._persist_ok):
+            shutdown = asyncio.create_task(bot.graceful_sigterm_shutdown(rt))
+            await asyncio.wait_for(waiter, 2)
+            self.assertTrue(await asyncio.wait_for(shutdown, 2))
+        await self._assert_telethon_cleaned(client)
+        self.assertTrue(rt.shutdown_prepared)
+        self.assertTrue(rt.sigterm_requested)
+        await asyncio.sleep(0)
+        self.assertEqual(self._leftovers(), before, "SIGTERM sonrası açık görev kalmamalı")
 
 
 if __name__ == "__main__":

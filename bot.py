@@ -166,7 +166,7 @@ async def wait_or_restart(restart_exit_event: asyncio.Event, seconds: float,
 
 
 async def cleanup_partial_connection(client) -> None:
-    """Başarısız bağlantı denemesinin yarım kalan Telethon durumunu temizler.
+    """Başarısız bağlantı denemesinin yarım kalan Telethon durumunu temizler ve doğrular.
 
     ``TelegramClient.connect()`` el sıkışmadan sonraki ilk RPC'de (InvokeWithLayer,
     get_me) başarısız olursa sender "bağlı" kalır ama update/keepalive döngüleri
@@ -174,12 +174,20 @@ async def cleanup_partial_connection(client) -> None:
     olduğu gibi bırakır ("User is already connected" erken dönüşü ve sessizce
     akmayan update akışı). ``disconnect()`` her durumda güvenlidir: hiç bağlanmadıysa
     no-op, tam bağlandıysa döngüleri iptal edip transportu kapatır.
+
+    Temizlik ancak ``disconnect()`` hatasız tamamlanırsa doğrulanmış sayılır.
+    Doğrulanamazsa aynı istemciyle yeniden deneme yapılmaz (doğrulanmamış yarım    durumla yeniden deneme sessiz zombi bağlantıya yol açabilir); açık bir
+    SystemExit ile kontrollü çıkış yapılır.
     """
     try:
         await client.disconnect()
-    except Exception as exc:  # noqa: BLE001 - temizlik hatası yeniden denemeyi engellemesin
-        log.warning("Yarım bağlantı temizlenemedi (%s: %s); yeniden deneme sürüyor.",
-                    type(exc).__name__, exc)
+    except Exception as exc:  # noqa: BLE001 - doğrulanamayan temizlik güvenli çıkış ister
+        log.error("Yarım bağlantı temizlenemedi (%s: %s); temizlik doğrulanamadı, yeniden deneme yapılmayacak.",
+                  type(exc).__name__, exc)
+        raise SystemExit(
+            f"Telegram bağlantısı kapatılamadı ({type(exc).__name__}: {exc}); "
+            "temizlik doğrulanamadığı için yeniden deneme yapılmayacak."
+        ) from exc
 
 
 async def connect_with_retry(client, restart_exit_event: asyncio.Event,
@@ -188,9 +196,10 @@ async def connect_with_retry(client, restart_exit_event: asyncio.Event,
 
     Geçici ağ/zaman aşımı hatalarında uygulama kapanmaz; 5, 10, 20, 30, 60 sn
     (sonrasında 60 sn) beklemeyle yeniden denenir. Her başarısız denemeden sonra
-    yarım kalan Telethon durumu temizlenir. Oturum hataları SystemExit ile
-    raporlanır. None dönüşü, bekleme sırasında /restart ya da SIGTERM isteği
-    geldiğini gösterir.
+    yarım kalan Telethon durumu temizlenir; temizlik doğrulanamazsa yeniden
+    deneme yapılmaz, açık bir hatayla kontrollü çıkış yapılır. Oturum hataları
+    SystemExit ile raporlanır. None dönüşü, bekleme sırasında /restart ya da
+    SIGTERM isteği geldiğini gösterir.
     """
     attempt = 0
     while True:
