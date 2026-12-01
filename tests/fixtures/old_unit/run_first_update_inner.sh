@@ -17,14 +17,16 @@ else
   mount --bind "$WORK/ro_varlog" /var/log && mount -o remount,bind,ro /var/log || exit 91
 fi
 mount --bind "$WORK/rw_opt" /opt || exit 92
+# /etc'yi sandbox icinde tmpfs yap: test gercek /etc dosyalarini asla yazmaz.
+mount -t tmpfs tmpfs /etc || exit 93
+cp -a "$WORK/etc_snapshot/." /etc/ || exit 93
 mkdir -p /etc/indtkp
 mount --bind "$WORK/etcdir" /etc/indtkp || exit 93
-install -m 0644 "$WORK/etcdir/indtkp.env" /etc/indtkp.env || exit 94
-install -o root -g root -m 0600 "$WORK/etcdir/indtkp.github.env" /etc/indtkp.github.env || exit 95
+printf 'DUMMY=1\n' > /etc/indtkp.env || exit 94
+printf 'GH_READ_TOKEN=dummy\n' > /etc/indtkp.github.env || exit 95
+chmod 0600 /etc/indtkp.github.env
 mkdir -p /run/lock/indtkp
 mount --bind "$WORK/rw_lock/indtkp" /run/lock/indtkp || exit 96
-# sandbox icinde "indtkp" grubu (kilit dosyasi sahiplik kontrolu icin)
-mount --bind "$WORK/group" /etc/group || exit 97
 
 if [[ $UNIT_KIND == new ]]; then
   say "SANDBOX = yeni unit (LogsDirectory=/var/log/indtkp-update)"

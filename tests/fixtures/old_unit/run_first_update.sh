@@ -42,7 +42,10 @@ echo 'DUMMY=1' > "$WORK/etcdir/indtkp.env"
 echo 'GH_READ_TOKEN=dummy' > "$WORK/etcdir/indtkp.github.env"; chmod 600 "$WORK/etcdir/indtkp.github.env"
 mkdir -p "$WORK/rw_lock/indtkp"; install -m 0660 /dev/null "$WORK/rw_lock/indtkp/update.lock"
 chown 0:4321 "$WORK/rw_lock/indtkp/update.lock"
-cp /etc/group "$WORK/group"; printf 'indtkp:x:4321:\n' >> "$WORK/group"
+# Sandbox icinde /etc tmpfs olacak; gercek /etc'ten kopya al ve test grubunu ekle.
+mkdir -p "$WORK/etc_snapshot"
+cp -a /etc/. "$WORK/etc_snapshot/" 2>/dev/null || true
+printf 'indtkp:x:4321:\n' >> "$WORK/etc_snapshot/group"
 
 # ---- sahte komutlar ----
 cat > "$WORK/bin/git" <<'EOF'
