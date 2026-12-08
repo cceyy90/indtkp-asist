@@ -18,6 +18,7 @@ CHECKPOINT_REQUEST="$STATE_DIR/update-checkpoint-request.json"
 CHECKPOINT_RESULT="$STATE_DIR/update-checkpoint-result.json"
 CHECKPOINT_WAIT_SECONDS=${INDTKP_CHECKPOINT_WAIT_SECONDS:-20}
 CHECKPOINT_LEASE_SECONDS=45
+PROC_ROOT=${INDTKP_PROC_ROOT:-/proc}
 if [[ ! "$CHECKPOINT_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
   echo "Invalid checkpoint wait timeout." >&2
   exit 2
@@ -94,6 +95,7 @@ stage=""
 switched=0
 service_stopped=0
 candidate_created=0
+legacy_log=""
 
 remove_active_request() {
   if [[ -n "$ACTIVE_REQUEST" ]]; then
@@ -148,6 +150,21 @@ try:
 except (OSError, ValueError, TypeError, AttributeError):
     pass
 PY
+}
+
+legacy_service_invocation() {
+  local pid running_release invocation
+  pid=$(systemctl show --property=MainPID --value "$SERVICE" 2>/dev/null || true)
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  running_release=$(readlink -f "$PROC_ROOT/$pid/cwd" 2>/dev/null || true)
+  [[ "$running_release" == "$old_target" && -f "$running_release/lifecycle.py" ]] || return 1
+  # A watcher-capable release must never fall back to an uncorrelated SIGTERM.
+  if grep -q 'watch_update_checkpoint_requests' "$running_release/lifecycle.py"; then
+    return 1
+  fi
+  invocation=$(systemctl show --property=InvocationID --value "$SERVICE" 2>/dev/null || true)
+  [[ "$invocation" =~ ^[0-9a-fA-F]{32}$ ]] || return 1
+  printf '%s\n%s\n' "$pid" "$invocation"
 }
 
 if [[ "$telegram" == true ]]; then
@@ -244,6 +261,7 @@ rollback_and_fail() {
     fi
   fi
   remove_checkpoint_request
+  [[ -z "$legacy_log" ]] || rm -f -- "$legacy_log"
   rm -f -- "$TRANSACTION_FILE"
   # Write the terminal status before deleting the staged/candidate writer.
   set_result failed "$message"
@@ -276,6 +294,7 @@ restore_service_if_interrupted() {
     fi
   fi
   remove_checkpoint_request
+  [[ -z "$legacy_log" ]] || rm -f -- "$legacy_log"
   exit "$exit_code"
 }
 trap restore_service_if_interrupted EXIT
@@ -539,21 +558,45 @@ done
 if [[ "$checkpoint_status" == failed ]]; then
   rollback_and_fail "Eski servis cursor checkpoint'ini reddetti (drain, config kilidi veya cursor yazımı başarısız); release geçişi iptal edildi."
 elif [[ "$checkpoint_status" != succeeded ]]; then
-  # Bootstrap compatibility for a service release that predates the request-ID
-  # watcher: its existing SIGTERM path only exits 0 after cursor persistence.
-  # Never infer success from an inactive state alone; require this stop job to
-  # complete and the service main process to have exited normally with status 0.
+  # Compatibility is deliberately limited to a positively identified legacy
+  # process. On watcher-capable releases a missing correlated response is a hard
+  # failure; it must never be reinterpreted as a legacy clean shutdown.
+  legacy_identity=""
+  legacy_identity=$(legacy_service_invocation || true)
+  if [[ -z "$legacy_identity" ]]; then
+    rollback_and_fail "Eşleşen cursor checkpoint yanıtı alınamadı ve çalışan sürüm güvenilir biçimde eski sürüm olarak doğrulanamadı; release geçişi iptal edildi. İlk kurulum için docs/indtkp-vps.md içindeki açık bootstrap yordamını kullanın."
+  fi
+  legacy_invocation=${legacy_identity#*$'\n'}
+  legacy_log=$(mktemp)
+  stop_started=$(date --utc --iso-8601=ns)
   service_stopped=1
   stop_rc=0
   systemctl stop "$SERVICE" || stop_rc=$?
   main_code=$(systemctl show --property=ExecMainCode --value "$SERVICE" 2>/dev/null || true)
   main_status=$(systemctl show --property=ExecMainStatus --value "$SERVICE" 2>/dev/null || true)
-  if (( stop_rc == 0 )) && ! systemctl is-active --quiet "$SERVICE" \
-     && [[ "$main_code" == 1 && "$main_status" == 0 ]]; then
+  unit_active=1
+  systemctl is-active --quiet "$SERVICE" || unit_active=0
+  journalctl --quiet --no-pager --output=cat --since "$stop_started" \
+    "_SYSTEMD_INVOCATION_ID=$legacy_invocation" >"$legacy_log" 2>/dev/null || true
+  if PYTHONPATH="$old_target${PYTHONPATH:+:$PYTHONPATH}" python3 - "$legacy_log" "$stop_rc" "$unit_active" "$main_code" "$main_status" <<'PY'
+import sys
+import updateflow
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+ok = updateflow.verify_legacy_shutdown_evidence(
+    text, legacy_confirmed=True, stop_succeeded=int(sys.argv[2]) == 0,
+    unit_inactive=int(sys.argv[3]) == 0,
+    main_code=int(sys.argv[4]) if sys.argv[4].isdigit() else -1,
+    main_status=int(sys.argv[5]) if sys.argv[5].isdigit() else -1,
+)
+sys.exit(0 if ok else 1)
+PY
+  then
     checkpoint_status=succeeded
-    echo "Checkpoint request $checkpoint_id verified by legacy clean SIGTERM exit."
+    echo "Checkpoint request $checkpoint_id verified by legacy shutdown journal evidence."
+    rm -f -- "$legacy_log"
+    legacy_log=""
   else
-    rollback_and_fail "Eski servisten request ID ile eşleşen cursor checkpoint yanıtı alınamadı; kontrollü kapanış da doğrulanmadı. Release geçişi iptal edildi."
+    rollback_and_fail "Legacy kapanışında drain/cursor başarısı invocation-scoped journal kanıtıyla doğrulanamadı; release değişmedi ve eski servis yeniden başlatılıyor."
   fi
 fi
 

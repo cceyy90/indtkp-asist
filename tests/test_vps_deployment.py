@@ -179,8 +179,19 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("main_code", script)
         self.assertIn("main_status", script)
         # A candidate is promoted only after a matching checkpoint succeeds;
-        # the legacy fallback additionally requires a clean systemd process exit.
-        self.assertIn("legacy clean SIGTERM exit", script)
+        # fallback requires positive legacy identity and invocation-scoped evidence.
+        self.assertIn("legacy_service_invocation", script)
+        self.assertIn("_SYSTEMD_INVOCATION_ID=$legacy_invocation", script)
+        self.assertIn('--since "$stop_started"', script)
+        self.assertIn("verify_legacy_shutdown_evidence", script)
+        self.assertIn("watch_update_checkpoint_requests", script)
+        self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", script)
+        self.assertIn("docs/indtkp-vps.md içindeki açık bootstrap yordamını kullanın", script)
+        watcher_guard = script.index("if grep -q 'watch_update_checkpoint_requests'")
+        legacy_stop = script.index(
+            'systemctl stop "$SERVICE"', script.index("legacy_identity=$(legacy_service_invocation"),
+        )
+        self.assertLess(watcher_guard, legacy_stop)
         self.assertIn("systemctl restart \"$SERVICE\"", script)  # automatic rollback retained
 
     def test_update_unit_file_name_matches_installed_unit(self):

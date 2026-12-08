@@ -244,6 +244,32 @@ def read_checkpoint_result(request_id: str) -> dict[str, Any] | None:
         return None
 
 
+def verify_legacy_shutdown_evidence(
+    journal_text: str, *, legacy_confirmed: bool, stop_succeeded: bool,
+    unit_inactive: bool, main_code: int, main_status: int,
+) -> bool:
+    """Verify legacy shutdown only from invocation-scoped, positive lifecycle evidence.
+
+    Old versions have no request-ID acknowledgement. Their normal cursor-saved log
+    is positive evidence of persistence, while the drain-timeout warning is a
+    hard rejection even though those versions subsequently exit with status zero.
+    The caller must fetch logs for the captured systemd InvocationID and supply
+    the stop/exit facts; missing or incomplete evidence fails closed.
+    """
+    text = str(journal_text or "")
+    if not legacy_confirmed:
+        return False
+    if not stop_succeeded or not unit_inactive or main_code != 1 or main_status != 0:
+        return False
+    if "Restart cursor kaydedildi:" not in text:
+        return False
+    if "Restart drain" in text or "Restart cursor kaydı başarısız" in text:
+        return False
+    if "suppressed" in text.lower() or "journal begins" in text.lower():
+        return False
+    return True
+
+
 def clear_checkpoint_request(request_id: str) -> None:
     """Remove checkpoint artifacts only when they still belong to this request."""
     request = read_checkpoint_request()

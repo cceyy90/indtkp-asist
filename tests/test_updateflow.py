@@ -95,6 +95,39 @@ class UpdateFlowTest(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("çalışıyor", message)
 
+    def test_legacy_clean_stop_with_saved_cursor_and_completed_drain_is_accepted(self):
+        log = "Restart cursor kaydedildi: cursor checkpoint"
+        self.assertTrue(updateflow.verify_legacy_shutdown_evidence(
+            log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+        ))
+
+    def test_watcher_release_without_matching_ack_cannot_use_legacy_fallback(self):
+        self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+            "Restart cursor kaydedildi: cursor", legacy_confirmed=False,
+            stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+        ))
+
+    def test_legacy_drain_timeout_rejects_even_a_normal_zero_exit(self):
+        log = ("Restart drain 6s doldu — 1 uçuş + 0 poll görevi kaldı.\n"
+               "Restart cursor kaydedildi: cursor")
+        self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+            log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+        ))
+
+    def test_legacy_clean_exit_without_positive_cursor_or_complete_logs_fails_closed(self):
+        for log in (
+            "", "Restart cursor kaydı başarısız: disk",
+            "Restart cursor kaydedildi: cursor\nSuppressed 2 messages",
+        ):
+            with self.subTest(log=log):
+                self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+                    log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+                ))
+        self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+            "Restart cursor kaydedildi: cursor", legacy_confirmed=True, stop_succeeded=True,
+            unit_inactive=True, main_code=1, main_status=9,
+        ))
+
     def test_shared_maintenance_lock_refuses_live_checkpoint_transition(self):
         self.state.mkdir(parents=True)
         updateflow._atomic_json(updateflow.CHECKPOINT_REQUEST_FILE, {
