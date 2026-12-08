@@ -139,30 +139,20 @@ cat > "$WORK/bin/openssl" <<'EOF'
 sub=${1:-}
 case "$sub" in
   version)
-    if [[ ${FAKE_OPENSSL_MODE:-} == old-openssl ]]; then
-      echo "OpenSSL 1.1.1w  11 Sep 2023"
-      exit 0
-    fi
     echo "OpenSSL 3.0.20 7 Apr 2026 (Library: OpenSSL 3.0.20 7 Apr 2026)"
     exit 0 ;;
   x509)
     shift
+    want_serial=0
+    want_issuer=0
     for arg in "$@"; do
       case "$arg" in
-        -checkend)
-          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
-          exit 0 ;;
-        -serial)
-          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
-          echo "serial=A1B2C3D4"
-          exit 0 ;;
-        -issuer)
-          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
-          echo "issuer=C = TR, O = Indtkp, CN = indtkp-backup"
-          exit 0 ;;
-        -outform) printf 'FAKE-DER'; exit 0 ;;
+        -serial) want_serial=1 ;;
+        -issuer) want_issuer=1 ;;
       esac
     done
+    (( want_serial )) && echo "serial=A1B2C3D4"
+    (( want_issuer )) && echo "issuer=C = TR, O = Indtkp, CN = indtkp-backup"
     exit 0 ;;
   cms)
     args=("$@"); mode=""; inp=""; out=""
@@ -177,11 +167,6 @@ case "$sub" in
     if [[ $mode == encrypt ]]; then
       [[ ${FAKE_OPENSSL_MODE:-} == encrypt-fail ]] && exit 1
       cp -- "$inp" "$out"
-      exit 0
-    fi
-    [[ ${FAKE_OPENSSL_MODE:-} == parse-error ]] && exit 1
-    if [[ ${FAKE_OPENSSL_MODE:-} == parse-fail ]]; then
-      echo "  algorithm: aes-256-gcm"
       exit 0
     fi
     echo "        d.issuerAndSerialNumber:"
@@ -202,12 +187,11 @@ if [[ "$TEST_MODE" == checkpoint-timeout ]]; then export INDTKP_CHECKPOINT_WAIT_
 export INDTKP_BACKUP_DIR=/var/log/indtkp-backups
 export INDTKP_BACKUP_WORK_DIR=/opt/indtkp-backup-work
 export INDTKP_BACKUP_RECIPIENT=/etc/indtkp-backup-recipient.pem
+# Yalnizca iki uctan uca yedek hatasi: arsivlemeden once (anahtar yok) ve
+# arsivlemeden sonra (sifreleme hatasi). Diger nedenler birim testlerinde.
 case "$TEST_MODE" in
-  backup-bad-key) export FAKE_OPENSSL_MODE=bad-cert ;;
   backup-encrypt-fail) export FAKE_OPENSSL_MODE=encrypt-fail ;;
-  backup-verify-fail) export FAKE_OPENSSL_MODE=parse-fail ;;
   backup-missing-key) export INDTKP_BACKUP_RECIPIENT=/etc/indtkp-backup-recipient-absent.pem ;;
-  backup-old-openssl) export FAKE_OPENSSL_MODE=old-openssl ;;
   *) export FAKE_OPENSSL_MODE=ok ;;
 esac
 export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/bin"

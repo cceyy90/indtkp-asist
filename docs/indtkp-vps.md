@@ -127,7 +127,7 @@ Sertifikayı yenilerken eski özel anahtarı **sakla**: eski yedekler yalnızca 
 - Dosya adı zaman damgası ve rastgele kimlik içerir: `indtkp-backup-YYYYMMDDTHHMMSSZ-<8 hex>.cms`. Var olan bir yedeğin üzerine yazılmaz.
 - Kalıcılık doğrulanır: şifreli dosya son isimle yayınlanmadan **önce** `fsync` edilir, yayınlandıktan ve manifest yazıldıktan sonra dizin `fsync` edilir. Bu adımlardan biri başarısızsa yarım kalan yedek silinir, yedek başarısız sayılır ve güncelleme durur; yani "başarılı" yanıtı yalnız disk kalıcılığı kanıtlandıktan sonra döner.
 - Zarfın doğru alıcıya gittiği yalnız seri numarasıyla değil, **alıcı issuer (DN) + seri numarası** çiftiyle doğrulanır; aynı seri numarasını taşıyan başka bir sertifika kabul edilmez.
-- Her yedeğin yanında `.manifest.json` bütünlük kaydı vardır: şifreli dosyanın SHA-256'sı, açık arşivin SHA-256'sı, alıcı sertifikanın parmak izi/seri numarası, OpenSSL sürümü ve her kaynak dosyanın yol/izin/sahip/SHA-256 bilgisi. Manifest dosya içeriği taşımaz.
+- Her yedeğin yanında `.manifest.json` bütünlük kaydı vardır: şifreli dosyanın SHA-256'sı, açık arşivin SHA-256'sı, alıcı sertifikanın issuer/seri numarası, OpenSSL sürümü ve her kaynak dosyanın yol + izin (uid/gid) + SHA-256 bilgisi. Manifest dosya içeriği taşımaz; sahip/grup adları ve boyutlar arşiv başlıklarında durur.
 - Bu aşamada otomatik retention/pruning yoktur; eski yedekler elle yönetilir. Yedekler yalnızca sunucuda durur, otomatik off-site aktarım yoktur; sunucunun kaybına karşı bu tek kopya yeterli değildir.
 - Bu sürümde otomatik geri yükleme (`/gerial`) **yoktur**.
 

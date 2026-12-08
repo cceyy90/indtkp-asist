@@ -28,15 +28,10 @@ chmod 0600 /etc/indtkp.github.env
 # Phase 2 yedek kapsamindaki kalici dosyalar (asla gercek /etc'ye yazilmaz).
 printf '{"control_chat":1}\n' > /etc/indtkp/config.json || exit 97
 printf '{"watches":[]}\n' > /etc/indtkp/product_watches.json || exit 97
-if [[ $TEST_MODE == backup-missing-source ]]; then
-  rm -f /etc/indtkp/config.json
-fi
 # Yalnizca ACIK sertifika taklit edilir; ozel anahtar hicbir zaman yok.
-case $TEST_MODE in
-  backup-missing-key) : ;;
-  backup-bad-key) printf 'not a certificate\n' > "$INDTKP_BACKUP_RECIPIENT" ;;
-  *) printf -- '-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n' > "$INDTKP_BACKUP_RECIPIENT" ;;
-esac
+if [[ $TEST_MODE != backup-missing-key ]]; then
+  printf -- '-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n' > "$INDTKP_BACKUP_RECIPIENT"
+fi
 [[ -e "$INDTKP_BACKUP_RECIPIENT" ]] && chown 0:0 "$INDTKP_BACKUP_RECIPIENT" && chmod 0644 "$INDTKP_BACKUP_RECIPIENT"
 mkdir -p /run/lock/indtkp
 mount --bind "$WORK/rw_lock/indtkp" /run/lock/indtkp || exit 96

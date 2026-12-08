@@ -540,13 +540,13 @@ SORUNLAR:
         self.assertNotIn("GH_READ_TOKEN=dummy", output + result.stderr)
 
     def test_backup_failure_aborts_and_keeps_old_release_and_service(self):
+        # Two representative end-to-end causes: one failing before the archive is
+        # built and one failing after it. The abort/rollback path is identical for
+        # every BackupError, and the remaining causes are covered by the unit
+        # tests in tests/test_backup.py.
         scenarios = (
             ("backup-missing-key", "backup recipient certificate is missing"),
-            ("backup-bad-key", "backup recipient certificate is invalid or expired"),
-            ("backup-missing-source", "persistent file is missing"),
             ("backup-encrypt-fail", "CMS encryption failed"),
-            ("backup-verify-fail", "not addressed to the validated recipient certificate"),
-            ("backup-old-openssl", "version 3.0.0 or newer is required"),
         )
         for mode, reason in scenarios:
             with self.subTest(mode=mode):

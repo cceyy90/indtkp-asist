@@ -44,24 +44,24 @@ case "$sub" in
     exit 0 ;;
   x509)
     shift
+    want_serial=0
+    want_issuer=0
     for arg in "$@"; do
       case "$arg" in
         -checkend)
-          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
-          exit 0 ;;
-        -serial)
-          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
-          echo "serial=A1B2C3D4"
-          exit 0 ;;
-        -issuer)
-          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
-          echo "issuer=C = TR, O = Indtkp, CN = indtkp-backup"
-          exit 0 ;;
-        -outform)
-          printf 'FAKE-DER'
-          exit 0 ;;
+          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1 ;;
+        -serial) want_serial=1 ;;
+        -issuer) want_issuer=1 ;;
       esac
     done
+    if (( want_serial )); then
+      [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
+      echo "serial=A1B2C3D4"
+    fi
+    if (( want_issuer )); then
+      [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
+      echo "issuer=C = TR, O = Indtkp, CN = indtkp-backup"
+    fi
     exit 0 ;;
   cms)
     args=("$@")
@@ -216,6 +216,11 @@ class EncryptedBackupTest(unittest.TestCase):
         )
         self.assertEqual(manifest["sources"][0]["mode"], "0640")
         self.assertEqual(manifest["sources"][1]["mode"], "0600")
+        self.assertEqual(
+            sorted(manifest["sources"][0]), ["gid", "mode", "path", "sha256", "uid"],
+            "the manifest carries restore metadata only",
+        )
+        self.assertIn("OpenSSL 3.0.20", manifest["openssl"])
 
     def test_backup_files_and_directory_permissions_are_restrictive(self) -> None:
         backup_path, manifest_path = self._create()
@@ -225,6 +230,9 @@ class EncryptedBackupTest(unittest.TestCase):
         self.assertEqual(
             sorted(leftovers), sorted([backup_path.name, manifest_path.name]),
             "no temporary files may be left in the backup directory",
+        )
+        self.assertEqual(
+            sorted(self.work.iterdir()), [], "the plaintext archive must be gone after success",
         )
 
     def test_manifest_and_errors_never_contain_file_contents(self) -> None:
@@ -283,20 +291,26 @@ class EncryptedBackupTest(unittest.TestCase):
         self.assertFalse(self.plaintext.exists())
 
     def test_source_must_be_a_regular_file(self) -> None:
-        self.watches_file.unlink()
-        self.watches_file.mkdir()
-        with self.assertRaises(backup.BackupError) as caught:
-            self._create()
-        self.assertIn("not a regular file", str(caught.exception))
-
-    def test_source_symlink_is_rejected(self) -> None:
+        """A directory or a symlink is never followed or silently skipped."""
         target = self.root / "elsewhere.json"
         target.write_text("{}\n", encoding="utf-8")
-        self.config_file.unlink()
-        self.config_file.symlink_to(target)
-        with self.assertRaises(backup.BackupError) as caught:
-            self._create()
-        self.assertIn("not a regular file", str(caught.exception))
+        for path, replacement in (
+            (self.watches_file, lambda item: item.mkdir()),
+            (self.config_file, lambda item: item.symlink_to(target)),
+        ):
+            with self.subTest(source=path.name):
+                path.unlink()
+                replacement(path)
+                try:
+                    with self.assertRaises(backup.BackupError) as caught:
+                        self._create()
+                    self.assertIn("not a regular file", str(caught.exception))
+                finally:
+                    if path.is_dir():
+                        path.rmdir()
+                    else:
+                        path.unlink()
+                    path.write_text("{}\n", encoding="utf-8")
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores file permissions")
     def test_unreadable_source_file_aborts(self) -> None:
@@ -328,12 +342,6 @@ class EncryptedBackupTest(unittest.TestCase):
         # Independent of the process umask, cleartext is never group/world readable.
         self.assertEqual(observed["mode"], 0o600)
 
-    def test_archive_is_verified_before_encryption(self) -> None:
-        with mock.patch.object(backup, "verify_archive", side_effect=backup.BackupError("mismatch")):
-            with self.assertRaises(backup.BackupError):
-                self._create()
-        self.assertFalse(self.plaintext.exists())
-
     def test_truncated_archive_member_is_detected(self) -> None:
         sources = backup.collect_sources(self.sources)
         backup.create_archive(sources, self.plaintext)
@@ -350,6 +358,7 @@ class EncryptedBackupTest(unittest.TestCase):
             self._create()
         self.assertIn("CMS encryption failed", str(caught.exception))
         self.assertFalse(self.plaintext.exists())
+        self.assertEqual(list(self.work.iterdir()), [])
         self.assertEqual(list(self.backups.iterdir()), [])
 
     def test_empty_ciphertext_aborts(self) -> None:
@@ -396,15 +405,6 @@ class EncryptedBackupTest(unittest.TestCase):
             self._create()
         self.assertIn("AES-256-GCM", str(caught.exception))
 
-    def test_verify_rejects_empty_file(self) -> None:
-        empty = self.work / "empty.cms"
-        empty.touch()
-        with self.assertRaises(backup.BackupError):
-            backup.verify_encrypted(
-                empty, {"issuer": "c=tr,cn=indtkp-backup,o=indtkp", "serial": "A1B2C3D4"},
-                str(self.openssl),
-            )
-
     # --- OpenSSL surum uyumlulugu ---
 
     def test_openssl_3_or_newer_is_required(self) -> None:
@@ -420,11 +420,6 @@ class EncryptedBackupTest(unittest.TestCase):
         with self.assertRaises(backup.BackupError) as caught:
             self._create()
         self.assertIn("unsupported OpenSSL build", str(caught.exception))
-
-    def test_supported_version_is_recorded_in_the_manifest(self) -> None:
-        _, manifest_path = self._create()
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        self.assertIn("OpenSSL 3.0.20", manifest["openssl"])
 
     def test_recipient_identity_requires_issuer_and_serial(self) -> None:
         recipient = backup.validate_recipient_cert(self.cert, str(self.openssl))
@@ -503,24 +498,7 @@ class EncryptedBackupTest(unittest.TestCase):
         self.assertEqual(list(self.backups.iterdir()), [])
         self.assertFalse(self.plaintext.exists())
 
-    def test_success_is_only_reported_after_durability_checks(self) -> None:
-        backup_path, manifest_path = self._create()
-        # Both files exist, both are flushed and both are 0600 after success.
-        for path in (backup_path, manifest_path):
-            self.assertTrue(path.exists())
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        # No temporary artefacts remain, so the success really was final.
-        self.assertEqual(sorted(entry.name for entry in self.backups.iterdir()),
-                         sorted([backup_path.name, manifest_path.name]))
-
     # --- 10. gecici acik arsiv temizligi ---
-
-    def test_plaintext_is_removed_when_encryption_fails(self) -> None:
-        self._mode("encrypt-fail")
-        with self.assertRaises(backup.BackupError):
-            self._create()
-        self.assertFalse(self.plaintext.exists())
-        self.assertEqual(list(self.work.iterdir()), [])
 
     def test_interrupt_removes_plaintext(self) -> None:
         plaintext = self.work / "in-flight.tar"

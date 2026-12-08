@@ -223,8 +223,8 @@ def validate_recipient_cert(path: str | Path, openssl_bin: str = OPENSSL_BIN) ->
 
     The certificate is public material, but it must still be a root-owned
     regular file that nobody can rewrite, and it must parse as a currently
-    valid X.509 certificate. The returned serial is the recipient identity
-    later matched against the encrypted envelope.
+    valid X.509 certificate. The returned issuer and serial are the recipient
+    identity later matched against the encrypted envelope.
     """
     cert_path = Path(path)
     try:
@@ -237,32 +237,28 @@ def validate_recipient_cert(path: str | Path, openssl_bin: str = OPENSSL_BIN) ->
         raise BackupError(f"backup recipient certificate must not be group/world-writable: {cert_path}")
     if os.geteuid() == 0 and cert_stat.st_uid != 0:
         raise BackupError(f"backup recipient certificate must be root-owned: {cert_path}")
+    # -checkend also rejects anything that is not a readable X.509 certificate,
+    # so unparsable and expired certificates share one failure path.
     check = _run_openssl(openssl_bin, ["x509", "-in", str(cert_path), "-noout", "-checkend", "0"])
     if check.returncode != 0:
         raise BackupError(f"backup recipient certificate is invalid or expired: {cert_path}")
-    der = _run_openssl(openssl_bin, ["x509", "-in", str(cert_path), "-outform", "DER"])
-    if der.returncode != 0 or not der.stdout:
-        raise BackupError(f"backup recipient certificate could not be read: {cert_path}")
-    serial_out = _run_openssl(openssl_bin, ["x509", "-in", str(cert_path), "-noout", "-serial"])
+    identity = _run_openssl(
+        openssl_bin, ["x509", "-in", str(cert_path), "-noout", "-serial", "-issuer"],
+    )
+    text = identity.stdout.decode("utf-8", errors="replace") if identity.returncode == 0 else ""
     serial = ""
-    if serial_out.returncode == 0:
-        text = serial_out.stdout.decode("utf-8", errors="replace").strip()
-        if text.startswith("serial="):
-            serial = text[len("serial="):].strip().upper()
+    issuer = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("serial="):
+            serial = line[len("serial="):].strip().upper()
+        elif line.startswith("issuer="):
+            issuer = _normalise_dn(line[len("issuer="):])
     if not serial:
         raise BackupError(f"backup recipient certificate has no usable serial: {cert_path}")
-    issuer_out = _run_openssl(openssl_bin, ["x509", "-in", str(cert_path), "-noout", "-issuer"])
-    if issuer_out.returncode != 0:
-        raise BackupError(f"backup recipient certificate issuer could not be read: {cert_path}")
-    issuer_text = issuer_out.stdout.decode("utf-8", errors="replace").strip()
-    issuer = _normalise_dn(issuer_text.split("=", 1)[1]) if issuer_text.startswith("issuer=") else ""
     if not issuer:
         raise BackupError(f"backup recipient certificate has no usable issuer: {cert_path}")
-    return {
-        "cert_sha256": hashlib.sha256(der.stdout).hexdigest(),
-        "serial": serial,
-        "issuer": issuer,
-    }
+    return {"serial": serial, "issuer": issuer}
 
 
 def collect_sources(sources: tuple[str, ...] | list[str] = BACKUP_SOURCES) -> list[dict[str, Any]]:
@@ -550,16 +546,14 @@ def create_backup(
                 "archive_sha256": hashlib.sha256(plaintext.read_bytes()).hexdigest(),
                 "recipient": recipient,
                 "openssl": openssl_version,
+                # Restore-relevant metadata only: user/group names, sizes and
+                # derived archive names live in the tar headers themselves.
                 "sources": [
                     {
                         "path": source["path"],
-                        "arcname": source["arcname"],
+                        "mode": f"{source['mode']:04o}",
                         "uid": source["uid"],
                         "gid": source["gid"],
-                        "uname": source["uname"],
-                        "gname": source["gname"],
-                        "mode": f"{source['mode']:04o}",
-                        "size": source["size"],
                         "sha256": source["sha256"],
                     }
                     for source in sources
