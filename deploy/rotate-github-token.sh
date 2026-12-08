@@ -8,6 +8,7 @@ LOCK_FILE=/run/lock/indtkp/update.lock
 REQUEST_FILE=/etc/indtkp/update-request.json
 PROCESSING_FILE=/etc/indtkp/update-request.processing.json
 TRANSACTION_FILE=/etc/indtkp/update-transaction.json
+CHECKPOINT_REQUEST_FILE=/etc/indtkp/update-checkpoint-request.json
 
 [[ $# -eq 0 ]] || exit 4
 [[ ${EUID:-$(id -u)} -eq 0 ]] || exit 4
@@ -28,7 +29,7 @@ if ! flock -n 9; then
   unset token
   exit 3
 fi
-if [[ -e "$REQUEST_FILE" || -e "$PROCESSING_FILE" || -e "$TRANSACTION_FILE" ]]; then
+if [[ -e "$REQUEST_FILE" || -e "$PROCESSING_FILE" || -e "$TRANSACTION_FILE" || -e "$CHECKPOINT_REQUEST_FILE" ]]; then
   unset token
   exit 3
 fi

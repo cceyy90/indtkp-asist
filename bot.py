@@ -440,6 +440,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
     private_tasks = [asyncio.create_task(
         updateflow.report_update_result(rt.client, private_api=rt.private_api),
     )]
+    if os.getenv("DEPLOYMENT_MODE", "").strip().lower() == "server":
+        private_tasks.append(asyncio.create_task(
+            lifecycle.watch_update_checkpoint_requests(rt),
+        ))
     if rt.tracker:
         private_tasks.append(asyncio.create_task(rt.tracker.run()))
     if rt.private_api:
@@ -485,6 +489,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
         for task in shutdown_tasks:
             task.cancel()
         await asyncio.gather(*shutdown_tasks, return_exceptions=True)
+        # /restart's flock intentionally remains open until this process exits;
+        # the kernel releases it only after listener/task teardown is complete.
         appstate.RESTARTING = False
         rt.shutdown_prepared = False
         rt.sigterm_requested = False

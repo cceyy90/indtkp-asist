@@ -5,6 +5,7 @@ import asyncio
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -20,6 +21,8 @@ REQUEST_FILE = STATE_DIR / "update-request.json"
 PROCESSING_FILE = STATE_DIR / "update-request.processing.json"
 TRANSACTION_FILE = STATE_DIR / "update-transaction.json"
 STATUS_FILE = STATE_DIR / "update-status.json"
+CHECKPOINT_REQUEST_FILE = STATE_DIR / "update-checkpoint-request.json"
+CHECKPOINT_RESULT_FILE = STATE_DIR / "update-checkpoint-result.json"
 LOCK_FILE = Path(os.environ.get("INDTKP_UPDATE_LOCK_FILE", "/run/lock/indtkp/update.lock"))
 NOTIFY_LOCK = STATE_DIR / "update-notify.lock"
 GITHUB_SECRET_FILE = Path(os.environ.get("INDTKP_GITHUB_SECRET_FILE", "/etc/indtkp.github.env"))
@@ -195,6 +198,87 @@ def read_status() -> dict[str, Any] | None:
         return None
 
 
+def read_checkpoint_request() -> dict[str, Any] | None:
+    """Read only a well-formed, expiring updater checkpoint request."""
+    try:
+        value = json.loads(CHECKPOINT_REQUEST_FILE.read_text(encoding="utf-8"))
+        request_id = str(value.get("request_id", ""))
+        expires_at = float(value.get("expires_at", 0))
+        if (not isinstance(value, dict) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+                or not math.isfinite(expires_at) or expires_at <= 0):
+            return None
+        return {**value, "request_id": request_id, "expires_at": expires_at}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def write_checkpoint_result(request_id: str, status: str, reason: str = "") -> bool:
+    """Durably acknowledge only the exact checkpoint request currently on disk."""
+    if status not in {"succeeded", "failed"} or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        return False
+    request = read_checkpoint_request()
+    if (not request or request["request_id"] != request_id
+            or time.time() >= float(request["expires_at"])):
+        return False
+    try:
+        _atomic_json(CHECKPOINT_RESULT_FILE, {
+            "request_id": request_id,
+            "status": status,
+            "reason": str(reason)[:160],
+            "updated_at": int(time.time()),
+        })
+    except OSError:
+        return False
+    return True
+
+
+def read_checkpoint_result(request_id: str) -> dict[str, Any] | None:
+    """Return an acknowledgement only when its nonce matches this operation."""
+    try:
+        value = json.loads(CHECKPOINT_RESULT_FILE.read_text(encoding="utf-8"))
+        if (not isinstance(value, dict) or value.get("request_id") != request_id
+                or value.get("status") not in {"succeeded", "failed"}):
+            return None
+        return value
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def clear_checkpoint_request(request_id: str) -> None:
+    """Remove checkpoint artifacts only when they still belong to this request."""
+    request = read_checkpoint_request()
+    if request and request["request_id"] == request_id:
+        try:
+            CHECKPOINT_REQUEST_FILE.unlink()
+        except OSError:
+            pass
+    result = read_checkpoint_result(request_id)
+    if result:
+        try:
+            CHECKPOINT_RESULT_FILE.unlink()
+        except OSError:
+            pass
+
+
+def clear_expired_checkpoint_request() -> None:
+    """Remove only stale/malformed checkpoint artifacts after taking the maintenance lock."""
+    request = read_checkpoint_request()
+    if request and float(request["expires_at"]) > time.time():
+        return
+    try:
+        CHECKPOINT_REQUEST_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return
+    try:
+        CHECKPOINT_RESULT_FILE.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
 def try_acquire_maintenance_lock() -> tuple[int | None, str | None]:
     """Claim the shared update/restart/token-rotation lock without waiting."""
     try:
@@ -209,7 +293,9 @@ def try_acquire_maintenance_lock() -> tuple[int | None, str | None]:
         return None, "Başka bir bakım işlemi (güncelleme, yeniden başlatma veya token yenileme) çalışıyor."
     except OSError:
         return None, "Bakım kilidine erişilemiyor; VPS izinlerini kontrol edin."
-    if REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists():
+    clear_expired_checkpoint_request()
+    if (REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists()
+            or CHECKPOINT_REQUEST_FILE.exists()):
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
         return None, "Güncelleme isteği sırada veya kurtarma bekliyor. Önce tamamlanmasını bekleyin."
@@ -262,7 +348,9 @@ def enqueue_update(
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False, "Başka bir güncelleme zaten çalışıyor. Tamamlanmasını bekleyin.", None
-        if REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists():
+        clear_expired_checkpoint_request()
+        if (REQUEST_FILE.exists() or PROCESSING_FILE.exists() or TRANSACTION_FILE.exists()
+                or CHECKPOINT_REQUEST_FILE.exists()):
             return False, "Bir güncelleme isteği zaten sırada veya kurtarma bekliyor. Lütfen bekleyin.", None
         previous = read_status() or {}
         if previous.get("status") in {"queued", "running"}:

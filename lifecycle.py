@@ -14,6 +14,7 @@ from telethon import TelegramClient
 import appstate
 import gitops
 import pollcursor
+import updateflow
 from runtime import Runtime
 from telegram_retry import gate_stats
 from textutil import humanize
@@ -48,8 +49,16 @@ async def private_status_changed(rt: Runtime, status: str, detail: str) -> None:
         log.warning("Özel komut durum uyarısı gruba gönderilemedi: %s", type(exc).__name__)
 
 
-async def prepare_scheduled_restart(rt: Runtime, *, drain_timeout: float = 6.0) -> bool:
-    """Stop intake, drain bounded in-flight work, then persist one conservative cursor snapshot."""
+async def prepare_scheduled_restart(
+    rt: Runtime, *, drain_timeout: float = 6.0, require_drained: bool = False,
+) -> bool:
+    """Stop intake, drain bounded in-flight work, then persist one conservative cursor snapshot.
+
+    Update checkpoints may require a complete drain: on timeout, resume the old
+    listener and reject the checkpoint rather than handing an in-flight delivery
+    to a different release. Existing /restart behavior retains its conservative
+    cursor snapshot when ``require_drained`` is false.
+    """
     lock = getattr(rt, "shutdown_lock", None)
     if lock is None:
         lock = asyncio.Lock()
@@ -64,12 +73,31 @@ async def prepare_scheduled_restart(rt: Runtime, *, drain_timeout: float = 6.0) 
         in_flight = len(appstate.SOURCE_IN_FLIGHT)
         poll_tasks = len(rt.poll_delivery_tasks)
         if in_flight or poll_tasks:
-            log.warning("Restart drain %.0fs doldu — %s uçuş + %s poll görevi kaldı; muhafazakâr cursor kaydediliyor.",
+            log.warning("Restart drain %.0fs doldu — %s uçuş + %s poll görevi kaldı.",
                         drain_timeout, in_flight, poll_tasks)
+            if require_drained:
+                rt.shutdown_note = f"drain_timeout: {in_flight} in-flight, {poll_tasks} poll tasks"
+                if not getattr(rt, "sigterm_requested", False):
+                    appstate.RESTARTING = False
+                return False
+        settings_lock = getattr(rt, "settings_lock", None) if require_drained else None
+        lock_acquired = False
+        if settings_lock is not None:
+            try:
+                await asyncio.wait_for(settings_lock.acquire(), timeout=max(0.01, drain_timeout))
+                lock_acquired = True
+            except asyncio.TimeoutError:
+                rt.shutdown_note = "settings_busy"
+                if not getattr(rt, "sigterm_requested", False):
+                    appstate.RESTARTING = False
+                return False
         try:
             ok_save, save_note = await pollcursor.cursor_persist_for_restart(rt.store)
         except Exception as exc:  # noqa: BLE001 - don't disconnect after a failed cursor write
             ok_save, save_note = False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if lock_acquired:
+                settings_lock.release()
         rt.shutdown_note = save_note
         if not ok_save:
             # Once systemd has requested termination, keep intake stopped even if
@@ -81,6 +109,70 @@ async def prepare_scheduled_restart(rt: Runtime, *, drain_timeout: float = 6.0) 
         rt.shutdown_prepared = True
         log.info("Restart cursor kaydedildi: %s", save_note)
         return True
+
+
+async def watch_update_checkpoint_requests(
+    rt: Runtime, *, poll_interval: float = 0.2, drain_timeout: float = 6.0,
+) -> None:
+    """Prepare a request-correlated cursor checkpoint while keeping the old process alive.
+
+    A successful checkpoint pauses message intake until the updater stops the
+    service. If the updater cancels the request or its short lease expires, the
+    old listener resumes. A unique ID prevents a stale acknowledgement from
+    authorizing a later release switch.
+    """
+    handled_request_id = ""
+    prepared_request_id = ""
+    prepared_expires_at = 0.0
+    while True:
+        request = updateflow.read_checkpoint_request()
+        request_id = str(request.get("request_id", "")) if request else ""
+        now = time.time()
+
+        if prepared_request_id and not getattr(rt, "sigterm_requested", False):
+            if (request_id != prepared_request_id or now >= prepared_expires_at
+                    or now >= float(request.get("expires_at", 0) if request else 0)):
+                await resume_after_scheduled_restart_failure(rt)
+                log.warning("Güncelleme checkpoint isteği iptal/süre aşımı; eski listener yeniden açıldı.")
+                if request_id == prepared_request_id:
+                    updateflow.clear_checkpoint_request(prepared_request_id)
+                prepared_request_id = ""
+                prepared_expires_at = 0.0
+
+        if request and request_id and request_id != handled_request_id:
+            handled_request_id = request_id
+            if now >= float(request["expires_at"]):
+                updateflow.write_checkpoint_result(request_id, "failed", "request_expired")
+                updateflow.clear_checkpoint_request(request_id)
+            else:
+                try:
+                    prepared = await prepare_scheduled_restart(
+                        rt, drain_timeout=drain_timeout, require_drained=True,
+                    )
+                except Exception as exc:  # noqa: BLE001 - fail closed; old release stays selected
+                    prepared = False
+                    rt.shutdown_note = type(exc).__name__
+                    if not getattr(rt, "sigterm_requested", False):
+                        appstate.RESTARTING = False
+                    log.exception("Update cursor checkpoint hazırlanamadı.")
+                if prepared:
+                    if updateflow.write_checkpoint_result(request_id, "succeeded", "cursor_saved_and_drained"):
+                        prepared_request_id = request_id
+                        prepared_expires_at = float(request["expires_at"])
+                        log.info("Güncelleme cursor checkpoint doğrulandı (request=%s).", request_id)
+                    else:
+                        await resume_after_scheduled_restart_failure(rt)
+                        updateflow.write_checkpoint_result(request_id, "failed", "ack_write_failed")
+                else:
+                    note = str(getattr(rt, "shutdown_note", ""))
+                    if note.startswith("drain_timeout"):
+                        reason = "drain_timeout"
+                    elif note == "settings_busy":
+                        reason = "settings_busy"
+                    else:
+                        reason = "cursor_persist_failed"
+                    updateflow.write_checkpoint_result(request_id, "failed", reason)
+        await asyncio.sleep(max(0.05, poll_interval))
 
 
 async def _disconnect_and_signal_restart(rt: Runtime) -> None:

@@ -41,6 +41,7 @@ ln -sfn "/opt/indtkp/releases/$OLD_REV" "$APP/current"
 echo 'DUMMY=1' > "$WORK/etcdir/indtkp.env"
 echo 'GH_READ_TOKEN=dummy' > "$WORK/etcdir/indtkp.github.env"; chmod 600 "$WORK/etcdir/indtkp.github.env"
 mkdir -p "$WORK/rw_lock/indtkp"; install -m 0660 /dev/null "$WORK/rw_lock/indtkp/update.lock"
+echo active > "$WORK/rw_lock/indtkp/service.state"
 chown 0:4321 "$WORK/rw_lock/indtkp/update.lock"
 # Sandbox icinde /etc tmpfs olacak; gercek /etc'ten kopya al ve test grubunu ekle.
 mkdir -p "$WORK/etc_snapshot"
@@ -68,11 +69,52 @@ exec /usr/bin/git "$@"
 EOF
 cat > "$WORK/bin/systemctl" <<'EOF'
 #!/bin/bash
+cmd=${1:-}
+case "$cmd" in
+  is-active)
+    [[ $(cat /run/lock/indtkp/service.state 2>/dev/null || true) == active ]] ;;
+  stop)
+    echo inactive > /run/lock/indtkp/service.state
+    if [[ "$MODE" == checkpoint-timeout ]]; then exit 1; fi
+    exit 0 ;;
+  start|restart)
+    current=$(basename "$(readlink -f /opt/indtkp/current)")
+    if [[ "$MODE" == ready-fail && "$current" != "$OLD_REV" ]]; then
+      echo inactive > /run/lock/indtkp/service.state
+      exit 1
+    fi
+    echo active > /run/lock/indtkp/service.state
+    exit 0 ;;
+  show)
+    case "$*" in
+      *ExecMainCode*) [[ $(cat /run/lock/indtkp/service.state 2>/dev/null || true) == active ]] && echo 0 || { [[ "$MODE" == checkpoint-timeout ]] && echo 2 || echo 1; } ;;
+      *ExecMainStatus*) [[ "$MODE" == checkpoint-timeout ]] && echo 9 || echo 0 ;;
+    esac
+    exit 0 ;;
+  reset-failed|status|--no-pager) exit 0 ;;
+esac
+exit 1
+EOF
+cat > "$WORK/bin/sleep" <<'EOF'
+#!/bin/bash
+request=/etc/indtkp/update-checkpoint-request.json
+result=/etc/indtkp/update-checkpoint-result.json
+if [[ -s "$request" && ! -s "$result" && "$MODE" != checkpoint-timeout ]]; then
+  status=succeeded
+  [[ "$MODE" == checkpoint-fail ]] && status=failed
+  python3 - "$request" "$result" "$status" <<'PY'
+import json, sys
+request = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump({"request_id": request["request_id"], "status": sys.argv[3]}, handle)
+PY
+fi
+if [[ "$MODE" == checkpoint-timeout ]]; then exec /bin/sleep "$@"; fi
 exit 0
 EOF
 cat > "$WORK/bin/systemd-run" <<EOF
 #!/bin/bash
-if [[ "$MODE" == success ]]; then
+if [[ "$MODE" == success || "$MODE" == ready-fail || "$MODE" == checkpoint-fail || "$MODE" == checkpoint-timeout ]]; then
   echo "Telegram bağlantısı doğrulandı."
   exit 0
 fi
@@ -90,5 +132,6 @@ chmod +x "$WORK/bin/"*
 
 mkdir -p "$WORK/var_log_writable"
 export SRC WORK APP OLD_REV REPO MODE FIRST_UPDATE_UNIT
-export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if [[ "$MODE" == checkpoint-timeout ]]; then export INDTKP_CHECKPOINT_WAIT_SECONDS=1; fi
+export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/bin"
 exec unshare -m --propagation private /usr/bin/bash "$(dirname "$0")/run_first_update_inner.sh"
