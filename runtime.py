@@ -26,5 +26,6 @@ class Runtime:
         self.account_send_lock: Any = None     # hesap üzerinden gönderimi sıraya sokan kilit
         self.settings_lock: Any = None         # ayar değişikliklerini sıraya sokan kilit
         self.token_rotation_state: Any = None   # kısa ömürlü; token değeri içermez
+        self.maintenance_lock_fd: Any = None    # /restart: kilidi süreç kapanana kadar tut
         self.gh_pat: Any = None                # GH_PAT secret'ı (yoksa None)
         self.poll_delivery_tasks: list[Any] = []  # hızlı taramanın başlattığı teslim görevleri

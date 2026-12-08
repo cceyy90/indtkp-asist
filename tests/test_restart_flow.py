@@ -1,6 +1,10 @@
 """Regressions for /restart and SIGTERM cursor/shutdown coordination."""
 import asyncio
+import json
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -9,6 +13,7 @@ import bot
 import controlcmds
 import lifecycle
 import listener
+import updateflow
 
 
 class FakeClient:
@@ -221,6 +226,146 @@ class RestartFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rt.restart_exit_event.is_set())
         self.assertTrue(appstate.RESTARTING)
 
+    async def _wait_for_checkpoint_result(self, result_path, request_id):
+        for _ in range(500):
+            try:
+                result = json.loads(Path(result_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                result = {}
+            if result.get("request_id") == request_id:
+                return result
+            await asyncio.sleep(0.002)
+        self.fail("checkpoint result was not written")
+
+    async def test_update_checkpoint_success_is_request_correlated_and_resumes_when_cancelled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request_path = Path(directory) / "request.json"
+            result_path = Path(directory) / "result.json"
+            request_id = "e" * 32
+            updateflow._atomic_json(request_path, {
+                "request_id": request_id, "expires_at": time.time() + 5,
+            })
+            rt = self._runtime()
+            with (
+                mock.patch.object(updateflow, "CHECKPOINT_REQUEST_FILE", request_path),
+                mock.patch.object(updateflow, "CHECKPOINT_RESULT_FILE", result_path),
+                mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                                  side_effect=self._persist_once),
+            ):
+                watcher = asyncio.create_task(lifecycle.watch_update_checkpoint_requests(
+                    rt, poll_interval=0.002, drain_timeout=0.05,
+                ))
+                try:
+                    result = await self._wait_for_checkpoint_result(result_path, request_id)
+                    self.assertEqual(result["status"], "succeeded")
+                    self.assertTrue(rt.shutdown_prepared)
+                    self.assertTrue(appstate.RESTARTING)
+                    self.assertEqual(self.persist_calls, 1)
+                    request_path.unlink()
+                    for _ in range(100):
+                        if not appstate.RESTARTING:
+                            break
+                        await asyncio.sleep(0.002)
+                    self.assertFalse(appstate.RESTARTING)
+                    self.assertFalse(rt.shutdown_prepared)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+
+    async def test_update_checkpoint_failure_and_drain_timeout_never_authorize_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request_path = Path(directory) / "request.json"
+            result_path = Path(directory) / "result.json"
+            request_id = "f" * 32
+            updateflow._atomic_json(request_path, {
+                "request_id": request_id, "expires_at": time.time() + 5,
+            })
+            rt = self._runtime()
+
+            async def fail_cursor(_store):
+                return False, "disk unavailable"
+
+            with (
+                mock.patch.object(updateflow, "CHECKPOINT_REQUEST_FILE", request_path),
+                mock.patch.object(updateflow, "CHECKPOINT_RESULT_FILE", result_path),
+                mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart", side_effect=fail_cursor),
+            ):
+                watcher = asyncio.create_task(lifecycle.watch_update_checkpoint_requests(
+                    rt, poll_interval=0.002, drain_timeout=0.05,
+                ))
+                try:
+                    result = await self._wait_for_checkpoint_result(result_path, request_id)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["reason"], "cursor_persist_failed")
+                    self.assertFalse(rt.shutdown_prepared)
+                    self.assertFalse(appstate.RESTARTING)
+                    self.assertEqual(rt.client.disconnect_calls, 0)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            request_path = Path(directory) / "request.json"
+            result_path = Path(directory) / "result.json"
+            request_id = "1" * 32
+            updateflow._atomic_json(request_path, {
+                "request_id": request_id, "expires_at": time.time() + 5,
+            })
+            rt = self._runtime()
+            appstate.SOURCE_IN_FLIGHT.add((123, 456))
+            with (
+                mock.patch.object(updateflow, "CHECKPOINT_REQUEST_FILE", request_path),
+                mock.patch.object(updateflow, "CHECKPOINT_RESULT_FILE", result_path),
+                mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                                  side_effect=self._persist_once),
+            ):
+                watcher = asyncio.create_task(lifecycle.watch_update_checkpoint_requests(
+                    rt, poll_interval=0.002, drain_timeout=0.01,
+                ))
+                try:
+                    result = await self._wait_for_checkpoint_result(result_path, request_id)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["reason"], "drain_timeout")
+                    self.assertFalse(rt.shutdown_prepared)
+                    self.assertFalse(appstate.RESTARTING)
+                    self.assertEqual(self.persist_calls, 0)
+                    self.assertEqual(rt.client.disconnect_calls, 0)
+                finally:
+                    appstate.SOURCE_IN_FLIGHT.clear()
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+
+    async def test_update_checkpoint_aborts_if_mutable_config_lock_cannot_be_drained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            request_path = Path(directory) / "request.json"
+            result_path = Path(directory) / "result.json"
+            request_id = "2" * 32
+            updateflow._atomic_json(request_path, {
+                "request_id": request_id, "expires_at": time.time() + 5,
+            })
+            rt = self._runtime()
+            rt.settings_lock = asyncio.Lock()
+            await rt.settings_lock.acquire()
+            with (
+                mock.patch.object(updateflow, "CHECKPOINT_REQUEST_FILE", request_path),
+                mock.patch.object(updateflow, "CHECKPOINT_RESULT_FILE", result_path),
+                mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
+                                  side_effect=self._persist_once),
+            ):
+                watcher = asyncio.create_task(lifecycle.watch_update_checkpoint_requests(
+                    rt, poll_interval=0.002, drain_timeout=0.01,
+                ))
+                try:
+                    result = await self._wait_for_checkpoint_result(result_path, request_id)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertEqual(result["reason"], "settings_busy")
+                    self.assertFalse(appstate.RESTARTING)
+                    self.assertEqual(self.persist_calls, 0)
+                finally:
+                    rt.settings_lock.release()
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
+
     async def test_command_dispatch_disconnects_even_when_confirmation_callback_fails(self):
         client = FakeClient()
         rt = self._runtime(client)
@@ -235,7 +380,7 @@ class RestartFlowTest(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(controlcmds, "is_admin_event", return_value=True),
             mock.patch.object(controlcmds.gitops, "is_server_deployment", return_value=True),
             mock.patch.object(controlcmds.updateflow, "try_acquire_maintenance_lock", return_value=(123, None)),
-            mock.patch.object(controlcmds.updateflow, "release_maintenance_lock"),
+            mock.patch.object(controlcmds.updateflow, "release_maintenance_lock") as release_lock,
             mock.patch.object(controlcmds, "control_reply", side_effect=fail_reply),
             mock.patch.object(lifecycle.pollcursor, "cursor_persist_for_restart",
                               side_effect=self._persist_once),
@@ -247,6 +392,8 @@ class RestartFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rt.restart_exit_event.is_set())
         self.assertTrue(rt.shutdown_prepared)
         self.assertTrue(appstate.RESTARTING)
+        self.assertEqual(rt.maintenance_lock_fd, 123)
+        release_lock.assert_not_called()
 
     async def test_main_waiter_exits_after_disconnect_error_signal(self):
         entered = asyncio.Event()

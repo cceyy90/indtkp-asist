@@ -715,6 +715,12 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
     ):
         return
 
+    # A verified update checkpoint stops mutable control writes as well as
+    # source intake, so the cursor snapshot cannot overwrite a concurrent edit.
+    if appstate.RESTARTING:
+        await control_reply(rt, event, "⏳ Bakım checkpoint'i tamamlanıyor; istek işlenmedi. Servis yeniden hazır olunca tekrar deneyin.")
+        return
+
     # Owner-only optional feature. Existing config drafts always retain priority.
     if rt.tracker and isinstance(event, PrivateControlEvent) and event.sender_id == appstate.SELF_ID:
         handled = await rt.tracker.handle(event, raw, existing_pending=peek_pending(pending_key(event)) is not None)
@@ -862,8 +868,15 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
                         "✅ Cursor kaydedildi. VPS servisi güvenli biçimde yeniden başlatılıyor.",
                     ),
                 )
+                if ok_save:
+                    # Keep the shared flock until main has disconnected and is
+                    # exiting. Releasing it as soon as the command handler returns
+                    # lets an updater race the still-running old process.
+                    rt.maintenance_lock_fd = maintenance_fd
+                    maintenance_fd = None
             finally:
-                updateflow.release_maintenance_lock(maintenance_fd)
+                if maintenance_fd is not None:
+                    updateflow.release_maintenance_lock(maintenance_fd)
             if not ok_save:
                 await control_reply(rt, event, "✗ Restart iptal — cursor kalıcılaştırılamadı; mevcut bot çalışmaya devam ediyor.")
             return

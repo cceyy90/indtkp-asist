@@ -3,7 +3,7 @@
 # update.sh'i ile guncelleme. Gercek deploy/update.sh kosturulur.
 # Kullanim: first_update_test.sh <src> <work> <log> <success|failure>
 set -uo pipefail
-SRC=$1; WORK=$2; LOG=$3; MODE=${4:-failure}
+SRC=$1; WORK=$2; LOG=$3; TEST_MODE=${4:-failure}
 FIRST_UPDATE_UNIT=${5:-old}
 say() { printf '\n### %s\n' "$*"; }
 {
@@ -41,6 +41,7 @@ ln -sfn "/opt/indtkp/releases/$OLD_REV" "$APP/current"
 echo 'DUMMY=1' > "$WORK/etcdir/indtkp.env"
 echo 'GH_READ_TOKEN=dummy' > "$WORK/etcdir/indtkp.github.env"; chmod 600 "$WORK/etcdir/indtkp.github.env"
 mkdir -p "$WORK/rw_lock/indtkp"; install -m 0660 /dev/null "$WORK/rw_lock/indtkp/update.lock"
+echo active > "$WORK/rw_lock/indtkp/service.state"
 chown 0:4321 "$WORK/rw_lock/indtkp/update.lock"
 # Sandbox icinde /etc tmpfs olacak; gercek /etc'ten kopya al ve test grubunu ekle.
 mkdir -p "$WORK/etc_snapshot"
@@ -68,15 +69,60 @@ exec /usr/bin/git "$@"
 EOF
 cat > "$WORK/bin/systemctl" <<'EOF'
 #!/bin/bash
+cmd=${1:-}
+case "$cmd" in
+  is-active)
+    if [[ $(cat /run/lock/indtkp/service.state 2>/dev/null || true) == active ]]; then
+      exit 0
+    fi
+    exit 1 ;;
+  stop)
+    printf 'stop\n' >> /run/lock/indtkp/systemctl-stop.calls
+    echo inactive > /run/lock/indtkp/service.state
+    if [[ "$TEST_MODE" == checkpoint-timeout || "$TEST_MODE" == stop-fail ]]; then exit 1; fi
+    exit 0 ;;
+  start|restart)
+    current=$(basename "$(readlink -f /opt/indtkp/current)")
+    if [[ "$TEST_MODE" == ready-fail && "$current" != "$OLD_REV" ]]; then
+      echo inactive > /run/lock/indtkp/service.state
+      exit 1
+    fi
+    echo active > /run/lock/indtkp/service.state
+    exit 0 ;;
+  show)
+    case "$*" in
+      *ExecMainCode*) [[ $(cat /run/lock/indtkp/service.state 2>/dev/null || true) == active ]] && echo 0 || { [[ "$TEST_MODE" == checkpoint-timeout ]] && echo 2 || echo 1; } ;;
+      *ExecMainStatus*) [[ "$TEST_MODE" == checkpoint-timeout ]] && echo 9 || echo 0 ;;
+    esac
+    exit 0 ;;
+  reset-failed|status|--no-pager) exit 0 ;;
+esac
+exit 1
+EOF
+cat > "$WORK/bin/sleep" <<'EOF'
+#!/bin/bash
+request=/etc/indtkp/update-checkpoint-request.json
+result=/etc/indtkp/update-checkpoint-result.json
+if [[ -s "$request" && ! -s "$result" && "$TEST_MODE" != checkpoint-timeout ]]; then
+  status=succeeded
+  [[ "$TEST_MODE" == checkpoint-fail ]] && status=failed
+  python3 - "$request" "$result" "$status" <<'PY'
+import json, sys
+request = json.load(open(sys.argv[1], encoding="utf-8"))
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    json.dump({"request_id": request["request_id"], "status": sys.argv[3]}, handle)
+PY
+fi
+if [[ "$TEST_MODE" == checkpoint-timeout ]]; then exec /bin/sleep "$@"; fi
 exit 0
 EOF
-cat > "$WORK/bin/systemd-run" <<EOF
+cat > "$WORK/bin/systemd-run" <<'EOF'
 #!/bin/bash
-if [[ "$MODE" == success ]]; then
+if [[ "$TEST_MODE" == success || "$TEST_MODE" == ready-fail || "$TEST_MODE" == checkpoint-fail || "$TEST_MODE" == checkpoint-timeout || "$TEST_MODE" == stop-fail ]]; then
   echo "Telegram bağlantısı doğrulandı."
   exit 0
 fi
-if [[ "$MODE" == exit42 ]]; then
+if [[ "$TEST_MODE" == exit42 ]]; then
   # Cikti uretmeyen, sifir disi cikan on kontrol.
   exit 42
 fi
@@ -89,6 +135,7 @@ chmod +x "$WORK/bin/"*
 } >"$LOG" 2>&1 || { echo "HAZIRLIK HATASI"; cat "$LOG"; exit 1; }
 
 mkdir -p "$WORK/var_log_writable"
-export SRC WORK APP OLD_REV REPO MODE FIRST_UPDATE_UNIT
-export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export SRC WORK APP OLD_REV REPO TEST_MODE FIRST_UPDATE_UNIT
+if [[ "$TEST_MODE" == checkpoint-timeout ]]; then export INDTKP_CHECKPOINT_WAIT_SECONDS=1; fi
+export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/bin"
 exec unshare -m --propagation private /usr/bin/bash "$(dirname "$0")/run_first_update_inner.sh"

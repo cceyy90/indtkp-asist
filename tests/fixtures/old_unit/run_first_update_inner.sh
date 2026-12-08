@@ -72,4 +72,8 @@ say "ETKIN RELEASE"
 readlink -f "$APP/current"
 say "ESKI RELEASE (beklenen: $OLD_REV)"
 echo "$OLD_REV"
+say "SERVICE STATE"
+cat /run/lock/indtkp/service.state
+say "SYSTEMCTL STOP CALLS"
+cat /run/lock/indtkp/systemctl-stop.calls 2>/dev/null || true
 exit "$rc"

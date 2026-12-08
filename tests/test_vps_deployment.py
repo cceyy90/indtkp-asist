@@ -143,6 +143,14 @@ class VpsDeploymentTest(unittest.TestCase):
                     self.assertNotIn("indtkp", line.replace("indtkp-update", ""), line)
         self.assertNotIn("Group=indtkp", service)
 
+    def test_token_rotation_uses_the_same_checkpoint_guard_and_lock(self):
+        root = Path(__file__).resolve().parents[1]
+        rotate = (root / "deploy" / "rotate-github-token.sh").read_text(encoding="utf-8")
+        self.assertIn("LOCK_FILE=/run/lock/indtkp/update.lock", rotate)
+        self.assertIn("CHECKPOINT_REQUEST_FILE=/etc/indtkp/update-checkpoint-request.json", rotate)
+        self.assertIn('"$CHECKPOINT_REQUEST_FILE"', rotate)
+        self.assertIn("flock -n 9", rotate)
+
     def test_updater_does_not_grant_itself_new_privileges(self):
         root = Path(__file__).resolve().parents[1]
         updater = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
@@ -156,6 +164,35 @@ class VpsDeploymentTest(unittest.TestCase):
         # Both diagnostics locations stay out of the bot-writable state directory.
         self.assertNotIn("/etc/indtkp/indtkp-update", updater)
         self.assertNotIn("/etc/indtkp/indtkp-update", installer)
+
+    def test_update_requires_matching_checkpoint_before_stop_and_switch(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        self.assertIn('CHECKPOINT_REQUEST="$STATE_DIR/update-checkpoint-request.json"', script)
+        self.assertIn('CHECKPOINT_RESULT="$STATE_DIR/update-checkpoint-result.json"', script)
+        self.assertIn('value.get("request_id") == sys.argv[2]', script)
+        self.assertIn('CHECKPOINT_WAIT_SECONDS * 4', script)
+        self.assertIn('require_drained=True', (root / "lifecycle.py").read_text(encoding="utf-8"))
+        self.assertLess(script.index("checkpoint_status=$(checkpoint_result_status)"), script.index('systemctl stop "$SERVICE"'))
+        self.assertLess(script.index('systemctl stop "$SERVICE"'), script.index('mv -Tf -- "$next_link" "$CURRENT"'))
+        self.assertLess(script.index('mv -Tf -- "$next_link" "$CURRENT"'), script.index('if ! systemctl start "$SERVICE" ||'))
+        self.assertIn("main_code", script)
+        self.assertIn("main_status", script)
+        # A candidate is promoted only after a matching checkpoint succeeds;
+        # fallback requires positive legacy identity and invocation-scoped evidence.
+        self.assertIn("legacy_service_invocation", script)
+        self.assertIn("_SYSTEMD_INVOCATION_ID=$legacy_invocation", script)
+        self.assertIn('--since "$stop_started"', script)
+        self.assertIn("verify_legacy_shutdown_evidence", script)
+        self.assertIn("watch_update_checkpoint_requests", script)
+        self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", script)
+        self.assertIn("docs/indtkp-vps.md içindeki açık bootstrap yordamını kullanın", script)
+        watcher_guard = script.index("if grep -q 'watch_update_checkpoint_requests'")
+        legacy_stop = script.index(
+            'systemctl stop "$SERVICE"', script.index("legacy_identity=$(legacy_service_invocation"),
+        )
+        self.assertLess(watcher_guard, legacy_stop)
+        self.assertIn("systemctl restart \"$SERVICE\"", script)  # automatic rollback retained
 
     def test_update_unit_file_name_matches_installed_unit(self):
         root = Path(__file__).resolve().parents[1]

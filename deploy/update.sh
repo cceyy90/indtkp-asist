@@ -14,6 +14,15 @@ CURRENT="$APP_DIR/current"
 REQUEST="$STATE_DIR/update-request.json"
 PROCESSING="$STATE_DIR/update-request.processing.json"
 TRANSACTION_FILE="$STATE_DIR/update-transaction.json"
+CHECKPOINT_REQUEST="$STATE_DIR/update-checkpoint-request.json"
+CHECKPOINT_RESULT="$STATE_DIR/update-checkpoint-result.json"
+CHECKPOINT_WAIT_SECONDS=${INDTKP_CHECKPOINT_WAIT_SECONDS:-20}
+CHECKPOINT_LEASE_SECONDS=45
+PROC_ROOT=${INDTKP_PROC_ROOT:-/proc}
+if [[ ! "$CHECKPOINT_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid checkpoint wait timeout." >&2
+  exit 2
+fi
 # Preflight captures are root-only and live outside every bot-writable path.
 # The preferred location is provided by the unit (LogsDirectory, 0700), but an
 # already installed unit may predate that setting and keep /var/log read-only.
@@ -73,6 +82,7 @@ find "$RELEASES" -mindepth 1 -maxdepth 1 -type d -name '.stage-*' -exec rm -rf -
 
 request_id=""
 request_chat=""
+checkpoint_id=""
 ACTIVE_REQUEST=""
 old_rev=$(git -C "$APP_DIR" rev-parse HEAD)
 new_rev=""
@@ -83,12 +93,78 @@ fi
 new_target=""
 stage=""
 switched=0
+service_stopped=0
 candidate_created=0
+legacy_log=""
 
 remove_active_request() {
   if [[ -n "$ACTIVE_REQUEST" ]]; then
     rm -f -- "$ACTIVE_REQUEST"
   fi
+}
+
+remove_checkpoint_request() {
+  rm -f -- "$CHECKPOINT_REQUEST" "$CHECKPOINT_RESULT"
+}
+
+write_checkpoint_request() {
+  local deadline
+  deadline=$(python3 -c 'import time; print(time.time() + int(__import__("sys").argv[1]))' "$CHECKPOINT_LEASE_SECONDS")
+  rm -f -- "$CHECKPOINT_RESULT"
+  python3 - "$CHECKPOINT_REQUEST" "$checkpoint_id" "$deadline" <<'PY'
+import json, os, sys, tempfile
+from pathlib import Path
+path = Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"request_id": sys.argv[2], "expires_at": float(sys.argv[3])}, handle)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(name, 0o640)
+    import grp
+    os.chown(name, 0, grp.getgrnam("indtkp").gr_gid)
+    os.replace(name, path)
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+finally:
+    try:
+        os.unlink(name)
+    except FileNotFoundError:
+        pass
+PY
+}
+
+checkpoint_result_status() {
+  python3 - "$CHECKPOINT_RESULT" "$checkpoint_id" <<'PY'
+import json, sys
+try:
+    value = json.load(open(sys.argv[1], encoding="utf-8"))
+    if value.get("request_id") == sys.argv[2] and value.get("status") in {"succeeded", "failed"}:
+        print(value["status"])
+except (OSError, ValueError, TypeError, AttributeError):
+    pass
+PY
+}
+
+legacy_service_invocation() {
+  local pid running_release invocation
+  pid=$(systemctl show --property=MainPID --value "$SERVICE" 2>/dev/null || true)
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  running_release=$(readlink -f "$PROC_ROOT/$pid/cwd" 2>/dev/null || true)
+  [[ "$running_release" == "$old_target" && -f "$running_release/lifecycle.py" ]] || return 1
+  # A watcher-capable release must never fall back to an uncorrelated SIGTERM.
+  if grep -q 'watch_update_checkpoint_requests' "$running_release/lifecycle.py"; then
+    return 1
+  fi
+  invocation=$(systemctl show --property=InvocationID --value "$SERVICE" 2>/dev/null || true)
+  [[ "$invocation" =~ ^[0-9a-fA-F]{32}$ ]] || return 1
+  printf '%s\n%s\n' "$pid" "$invocation"
 }
 
 if [[ "$telegram" == true ]]; then
@@ -139,6 +215,11 @@ PY
   python3 "$STATE_WRITER" running --request-id "$request_id" --old-rev "$old_rev" \
     --message "Güncelleme başladı; etkin sürüm korunuyor." || true
 fi
+if [[ "$telegram" == true ]]; then
+  checkpoint_id=$request_id
+else
+  checkpoint_id=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+fi
 
 set_result() {
   local outcome=$1 message=$2
@@ -166,9 +247,21 @@ rollback_and_fail() {
     if ! systemctl restart "$SERVICE"; then
       rollback_ok=false
       message="$message Previous release was selected, but its service did not report ready; inspect journalctl."
+    else
+      service_stopped=0
     fi
     switched=0
+  elif (( service_stopped )); then
+    systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+    if ! systemctl start "$SERVICE"; then
+      rollback_ok=false
+      message="$message The previous release stayed selected, but its service could not be started; inspect journalctl."
+    else
+      service_stopped=0
+    fi
   fi
+  remove_checkpoint_request
+  [[ -z "$legacy_log" ]] || rm -f -- "$legacy_log"
   rm -f -- "$TRANSACTION_FILE"
   # Write the terminal status before deleting the staged/candidate writer.
   set_result failed "$message"
@@ -182,8 +275,29 @@ rollback_and_fail() {
   if [[ "$rollback_ok" != true ]]; then
     systemctl --no-pager --full status "$SERVICE" || true
   fi
+  trap - EXIT
   exit 1
 }
+
+restore_service_if_interrupted() {
+  local exit_code=$?
+  trap - EXIT
+  if (( service_stopped )); then
+    if (( switched )); then
+      local restore_link="$APP_DIR/.current.exit-recovery.$$"
+      ln -s "$old_target" "$restore_link" && mv -Tf -- "$restore_link" "$CURRENT"
+      switched=0
+    fi
+    if ! systemctl is-active --quiet "$SERVICE"; then
+      systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+      systemctl start "$SERVICE" >/dev/null 2>&1 || true
+    fi
+  fi
+  remove_checkpoint_request
+  [[ -z "$legacy_log" ]] || rm -f -- "$legacy_log"
+  exit "$exit_code"
+}
+trap restore_service_if_interrupted EXIT
 
 recover_interrupted_switch() {
   [[ -s "$TRANSACTION_FILE" ]] || return 0
@@ -427,14 +541,84 @@ PY
     rollback_and_fail "Güncelleme recovery journal'ı güvenli yazılamadı; etkin sürüm korunuyor."
   fi
 fi
+if ! systemctl is-active --quiet "$SERVICE"; then
+  rollback_and_fail "Eski servis aktif değil; checkpoint doğrulanmadan release geçişi yapılmadı."
+fi
+if ! write_checkpoint_request; then
+  rollback_and_fail "Cursor checkpoint isteği güvenli yazılamadı; eski release çalışır durumda bırakıldı."
+fi
+checkpoint_status=""
+for ((attempt = 0; attempt < CHECKPOINT_WAIT_SECONDS * 4; attempt++)); do
+  checkpoint_status=$(checkpoint_result_status)
+  if [[ "$checkpoint_status" == succeeded || "$checkpoint_status" == failed ]]; then
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$checkpoint_status" == failed ]]; then
+  rollback_and_fail "Eski servis cursor checkpoint'ini reddetti (drain, config kilidi veya cursor yazımı başarısız); release geçişi iptal edildi."
+elif [[ "$checkpoint_status" != succeeded ]]; then
+  # Compatibility is deliberately limited to a positively identified legacy
+  # process. On watcher-capable releases a missing correlated response is a hard
+  # failure; it must never be reinterpreted as a legacy clean shutdown.
+  legacy_identity=""
+  legacy_identity=$(legacy_service_invocation || true)
+  if [[ -z "$legacy_identity" ]]; then
+    rollback_and_fail "Eşleşen cursor checkpoint yanıtı alınamadı ve çalışan sürüm güvenilir biçimde eski sürüm olarak doğrulanamadı; release geçişi iptal edildi. İlk kurulum için docs/indtkp-vps.md içindeki açık bootstrap yordamını kullanın."
+  fi
+  legacy_invocation=${legacy_identity#*$'\n'}
+  legacy_log=$(mktemp)
+  stop_started=$(date --utc --iso-8601=ns)
+  service_stopped=1
+  stop_rc=0
+  systemctl stop "$SERVICE" || stop_rc=$?
+  main_code=$(systemctl show --property=ExecMainCode --value "$SERVICE" 2>/dev/null || true)
+  main_status=$(systemctl show --property=ExecMainStatus --value "$SERVICE" 2>/dev/null || true)
+  unit_active=1
+  systemctl is-active --quiet "$SERVICE" || unit_active=0
+  journalctl --quiet --no-pager --output=cat --since "$stop_started" \
+    "_SYSTEMD_INVOCATION_ID=$legacy_invocation" >"$legacy_log" 2>/dev/null || true
+  if PYTHONPATH="$old_target${PYTHONPATH:+:$PYTHONPATH}" python3 - "$legacy_log" "$stop_rc" "$unit_active" "$main_code" "$main_status" <<'PY'
+import sys
+import updateflow
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+ok = updateflow.verify_legacy_shutdown_evidence(
+    text, legacy_confirmed=True, stop_succeeded=int(sys.argv[2]) == 0,
+    unit_inactive=int(sys.argv[3]) == 0,
+    main_code=int(sys.argv[4]) if sys.argv[4].isdigit() else -1,
+    main_status=int(sys.argv[5]) if sys.argv[5].isdigit() else -1,
+)
+sys.exit(0 if ok else 1)
+PY
+  then
+    checkpoint_status=succeeded
+    echo "Checkpoint request $checkpoint_id verified by legacy shutdown journal evidence."
+    rm -f -- "$legacy_log"
+    legacy_log=""
+  else
+    rollback_and_fail "Legacy kapanışında drain/cursor başarısı invocation-scoped journal kanıtıyla doğrulanamadı; release değişmedi ve eski servis yeniden başlatılıyor."
+  fi
+fi
+
+# The bot stays alive but pauses source intake after acknowledging the checkpoint.
+# Stop it while the old release is still selected; only a clean stop permits a switch.
+if (( ! service_stopped )); then
+  service_stopped=1
+  if ! systemctl stop "$SERVICE" || systemctl is-active --quiet "$SERVICE"; then
+    rollback_and_fail "Cursor checkpoint alındı ancak eski servis kontrollü biçimde durmadı; eski release korunuyor."
+  fi
+fi
+remove_checkpoint_request
+
 next_link="$APP_DIR/.current.next.$$"
 ln -s "$new_target" "$next_link"
 mv -Tf -- "$next_link" "$CURRENT"
 switched=1
-if ! systemctl restart "$SERVICE" || ! systemctl is-active --quiet "$SERVICE"; then
+if ! systemctl start "$SERVICE" || ! systemctl is-active --quiet "$SERVICE"; then
   rollback_and_fail "Yeni sürüm Telegram-ready durumuna ulaşamadı; eski sürüme dönülüyor."
 fi
 switched=0
+service_stopped=0
 rm -f -- "$TRANSACTION_FILE"
 set_result succeeded "Güncelleme tamamlandı; Telegram bağlantısı ve servis readiness doğrulandı."
 remove_active_request

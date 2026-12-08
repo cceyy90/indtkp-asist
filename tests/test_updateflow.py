@@ -34,6 +34,8 @@ class UpdateFlowTest(unittest.TestCase):
             mock.patch.object(updateflow, "PROCESSING_FILE", self.state / "update-request.processing.json"),
             mock.patch.object(updateflow, "TRANSACTION_FILE", self.state / "update-transaction.json"),
             mock.patch.object(updateflow, "STATUS_FILE", self.state / "update-status.json"),
+            mock.patch.object(updateflow, "CHECKPOINT_REQUEST_FILE", self.state / "update-checkpoint-request.json"),
+            mock.patch.object(updateflow, "CHECKPOINT_RESULT_FILE", self.state / "update-checkpoint-result.json"),
             mock.patch.object(updateflow, "LOCK_FILE", self.state / "update.lock"),
             mock.patch.object(updateflow, "NOTIFY_LOCK", self.state / "update-notify.lock"),
             mock.patch.object(updateflow, "GITHUB_SECRET_FILE", self.secret),
@@ -93,6 +95,49 @@ class UpdateFlowTest(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("çalışıyor", message)
 
+    def test_legacy_clean_stop_with_saved_cursor_and_completed_drain_is_accepted(self):
+        log = "Restart cursor kaydedildi: cursor checkpoint"
+        self.assertTrue(updateflow.verify_legacy_shutdown_evidence(
+            log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+        ))
+
+    def test_watcher_release_without_matching_ack_cannot_use_legacy_fallback(self):
+        self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+            "Restart cursor kaydedildi: cursor", legacy_confirmed=False,
+            stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+        ))
+
+    def test_legacy_drain_timeout_rejects_even_a_normal_zero_exit(self):
+        log = ("Restart drain 6s doldu — 1 uçuş + 0 poll görevi kaldı.\n"
+               "Restart cursor kaydedildi: cursor")
+        self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+            log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+        ))
+
+    def test_legacy_clean_exit_without_positive_cursor_or_complete_logs_fails_closed(self):
+        for log in (
+            "", "Restart cursor kaydı başarısız: disk",
+            "Restart cursor kaydedildi: cursor\nSuppressed 2 messages",
+        ):
+            with self.subTest(log=log):
+                self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+                    log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
+                ))
+        self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+            "Restart cursor kaydedildi: cursor", legacy_confirmed=True, stop_succeeded=True,
+            unit_inactive=True, main_code=1, main_status=9,
+        ))
+
+    def test_shared_maintenance_lock_refuses_live_checkpoint_transition(self):
+        self.state.mkdir(parents=True)
+        updateflow._atomic_json(updateflow.CHECKPOINT_REQUEST_FILE, {
+            "request_id": "3" * 32, "expires_at": 4_000_000_000,
+        })
+        lock_fd, message = updateflow.try_acquire_maintenance_lock()
+        self.assertIsNone(lock_fd)
+        self.assertIn("kurtarma bekliyor", message)
+        self.assertTrue(updateflow.CHECKPOINT_REQUEST_FILE.exists())
+
     def test_status_cli_only_mutates_matching_request_id(self):
         updateflow.STATUS_FILE.parent.mkdir(parents=True)
         updateflow.STATUS_FILE.write_text(json.dumps({"request_id": "abc", "status": "queued"}))
@@ -104,6 +149,39 @@ class UpdateFlowTest(unittest.TestCase):
         status = json.loads(updateflow.STATUS_FILE.read_text())
         self.assertEqual(status["status"], "succeeded")
         self.assertEqual(status["message"], "done")
+
+    def test_checkpoint_ack_is_correlated_to_the_current_request_id(self):
+        self.state.mkdir(parents=True)
+        request_id = "a" * 32
+        stale_id = "b" * 32
+        updateflow._atomic_json(updateflow.CHECKPOINT_REQUEST_FILE, {
+            "request_id": request_id, "expires_at": 4_000_000_000,
+        })
+        updateflow._atomic_json(updateflow.CHECKPOINT_RESULT_FILE, {
+            "request_id": stale_id, "status": "succeeded",
+        })
+
+        self.assertIsNone(updateflow.read_checkpoint_result(request_id))
+        self.assertFalse(updateflow.write_checkpoint_result(stale_id, "succeeded"))
+        self.assertTrue(updateflow.write_checkpoint_result(request_id, "succeeded", "cursor_saved"))
+        result = updateflow.read_checkpoint_result(request_id)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["reason"], "cursor_saved")
+
+    def test_checkpoint_reader_rejects_malformed_and_expired_ids_as_authority(self):
+        self.state.mkdir(parents=True)
+        updateflow._atomic_json(updateflow.CHECKPOINT_REQUEST_FILE, {
+            "request_id": "not-a-request-id", "expires_at": 4_000_000_000,
+        })
+        self.assertIsNone(updateflow.read_checkpoint_request())
+        updateflow._atomic_json(updateflow.CHECKPOINT_REQUEST_FILE, {
+            "request_id": "c" * 32, "expires_at": 1,
+        })
+        request = updateflow.read_checkpoint_request()
+        self.assertIsNotNone(request)
+        self.assertLess(request["expires_at"], 2)
+        self.assertFalse(updateflow.write_checkpoint_result("c" * 32, "succeeded"))
+        self.assertFalse(updateflow.write_checkpoint_result("d" * 32, "succeeded"))
 
     def test_preflight_details_extract_only_validation_errors(self):
         output = """Telegram config report
@@ -437,6 +515,51 @@ SORUNLAR:
         active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
         expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
         self.assertNotEqual(active.rsplit("/", 1)[-1], expected)
+
+    def test_checkpoint_failure_keeps_old_release_and_listener_active(self):
+        result = self._run_first_update_with_old_unit("checkpoint-fail")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cursor checkpoint'ini reddetti", result.stderr)
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertIn("SERVICE STATE\nactive", output)
+
+    def test_controlled_stop_failure_keeps_old_release_and_restarts_old_service(self):
+        result = self._run_first_update_with_old_unit("stop-fail")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cursor checkpoint alındı ancak eski servis kontrollü biçimde durmadı", result.stderr)
+        self.assertEqual(
+            output.split("SYSTEMCTL STOP CALLS")[-1].split("ETKIN RELEASE")[0].strip().splitlines(),
+            ["stop"],
+            "the updater must issue exactly one controlled stop command",
+        )
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertIn("SERVICE STATE\nactive", output)
+
+    def test_checkpoint_timeout_with_forced_stop_aborts_and_restores_old_service(self):
+        result = self._run_first_update_with_old_unit("checkpoint-timeout")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", result.stderr)
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertIn("SERVICE STATE\nactive", output)
+
+    def test_new_release_not_ready_automatically_rolls_back_to_old_listener(self):
+        result = self._run_first_update_with_old_unit("ready-fail")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Telegram-ready durumuna ulaşamadı", result.stderr)
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertIn("SERVICE STATE\nactive", output)
 
     def test_following_update_with_new_unit_returns_to_preferred_directory(self):
         # After the fallback run the new unit (LogsDirectory) is installed and the
