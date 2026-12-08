@@ -94,6 +94,11 @@ class VpsDeploymentTest(unittest.TestCase):
         # The recipient identity is the issuer DN + serial pair, not serial alone.
         self.assertIn('"issuer": issuer', backup_module)
         self.assertIn('_normalise_dn', backup_module)
+        # The DN is compared in its original order: reordering the RDN set would
+        # turn a different issuer into a match.
+        normalise_dn = backup_module[backup_module.index("def _normalise_dn"):backup_module.index("def validate_recipient_cert")]
+        self.assertNotIn("sorted(", normalise_dn)
+        self.assertIn('",".join(parts)', normalise_dn)
         self.assertIn('lines[index + 1].startswith("serialNumber:")', backup_module)
         # Durability is proven, never assumed: fsync errors abort the backup.
         self.assertIn("could not be flushed to disk", backup_module)

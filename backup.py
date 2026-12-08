@@ -200,15 +200,22 @@ def _normalise_dn(value: str) -> str:
     """Canonicalise a distinguished name for issuer comparison.
 
     ``openssl cms -cmsout -print`` and ``openssl x509 -issuer`` render the same
-    name with different spacing, so spacing is removed and the RDN set is
-    compared independent of print order.
+    name with different spacing (``C=TR`` versus ``C = TR``), so only those
+    presentation differences are removed: the attribute type is lowercased and
+    the ``=`` and separator spacing is normalised. The RDN **order is kept**,
+    because it is part of the identity: two names that carry the same
+    components in a different order are different issuers.
     """
     parts = []
     for rdn in value.split(","):
-        item = "".join(rdn.split()).lower()
-        if item:
-            parts.append(item)
-    return ",".join(sorted(parts))
+        key, separator, item = rdn.partition("=")
+        if not separator:
+            continue
+        key = "".join(key.split()).lower()
+        item = " ".join(item.split())
+        if key and item:
+            parts.append(f"{key}={item}")
+    return ",".join(parts)
 
 
 def validate_recipient_cert(path: str | Path, openssl_bin: str = OPENSSL_BIN) -> dict[str, str]:

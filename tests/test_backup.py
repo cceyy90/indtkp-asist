@@ -94,6 +94,14 @@ case "$sub" in
       echo "  algorithm: aes-256-gcm"
       exit 0
     fi
+    if [[ ${FAKE_OPENSSL_MODE:-} == reordered-issuer ]]; then
+      # Same components as the certificate, different RDN order: a different DN.
+      echo "        d.issuerAndSerialNumber:"
+      echo "          issuer: CN=indtkp-backup, O=Indtkp, C=TR"
+      echo "          serialNumber: 0xA1B2C3D4"
+      echo "  algorithm: aes-256-gcm"
+      exit 0
+    fi
     if [[ ${FAKE_OPENSSL_MODE:-} == wrong-cipher ]]; then
       echo "        d.issuerAndSerialNumber:"
       echo "          issuer: C = TR, O = Indtkp, CN = indtkp-backup"
@@ -200,7 +208,7 @@ class EncryptedBackupTest(unittest.TestCase):
         self.assertEqual(manifest["backup_file"], backup_path.name)
         self.assertEqual(manifest["recipient"]["serial"], "A1B2C3D4")
         self.assertEqual(
-            manifest["recipient"]["issuer"], "c=tr,cn=indtkp-backup,o=indtkp",
+            manifest["recipient"]["issuer"], "c=TR,o=Indtkp,cn=indtkp-backup",
         )
         self.assertEqual(len(manifest["sources"]), 4)
         self.assertEqual(
@@ -373,6 +381,15 @@ class EncryptedBackupTest(unittest.TestCase):
         self.assertIn("not addressed to the validated recipient", str(caught.exception))
         self.assertEqual(list(self.backups.iterdir()), [])
 
+    def test_ciphertext_with_reordered_issuer_components_aborts(self) -> None:
+        # Regression: normalising the RDN set order would let a name that only
+        # reorders the same components pass as the validated issuer.
+        self._mode("reordered-issuer")
+        with self.assertRaises(backup.BackupError) as caught:
+            self._create()
+        self.assertIn("not addressed to the validated recipient", str(caught.exception))
+        self.assertEqual(list(self.backups.iterdir()), [])
+
     def test_ciphertext_with_unexpected_algorithm_aborts(self) -> None:
         self._mode("wrong-cipher")
         with self.assertRaises(backup.BackupError) as caught:
@@ -412,11 +429,17 @@ class EncryptedBackupTest(unittest.TestCase):
     def test_recipient_identity_requires_issuer_and_serial(self) -> None:
         recipient = backup.validate_recipient_cert(self.cert, str(self.openssl))
         self.assertEqual(recipient["serial"], "A1B2C3D4")
-        self.assertEqual(recipient["issuer"], "c=tr,cn=indtkp-backup,o=indtkp")
-        # Issuer spacing/order differences must not matter.
+        self.assertEqual(recipient["issuer"], "c=TR,o=Indtkp,cn=indtkp-backup")
+        # Presentation differences (spacing around "=", around RDNs, key case)
+        # are normalised away...
         self.assertEqual(
+            backup._normalise_dn("C = TR, O = Indtkp, CN = indtkp-backup"),
+            backup._normalise_dn("c=TR,o=Indtkp,cn=indtkp-backup"),
+        )
+        # ...but the RDN order is part of the identity and must be preserved.
+        self.assertNotEqual(
             backup._normalise_dn("CN=indtkp-backup, O=Indtkp, C=TR"),
-            backup._normalise_dn("C=TR, O = Indtkp, CN = indtkp-backup"),
+            backup._normalise_dn("C=TR, O=Indtkp, CN=indtkp-backup"),
         )
 
     # --- kalicilik (fsync) ---
