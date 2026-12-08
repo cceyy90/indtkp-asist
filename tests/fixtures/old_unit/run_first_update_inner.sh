@@ -25,6 +25,19 @@ mount --bind "$WORK/etcdir" /etc/indtkp || exit 93
 printf 'DUMMY=1\n' > /etc/indtkp.env || exit 94
 printf 'GH_READ_TOKEN=dummy\n' > /etc/indtkp.github.env || exit 95
 chmod 0600 /etc/indtkp.github.env
+# Phase 2 yedek kapsamindaki kalici dosyalar (asla gercek /etc'ye yazilmaz).
+printf '{"control_chat":1}\n' > /etc/indtkp/config.json || exit 97
+printf '{"watches":[]}\n' > /etc/indtkp/product_watches.json || exit 97
+if [[ $TEST_MODE == backup-missing-source ]]; then
+  rm -f /etc/indtkp/config.json
+fi
+# Yalnizca ACIK sertifika taklit edilir; ozel anahtar hicbir zaman yok.
+case $TEST_MODE in
+  backup-missing-key) : ;;
+  backup-bad-key) printf 'not a certificate\n' > "$INDTKP_BACKUP_RECIPIENT" ;;
+  *) printf -- '-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n' > "$INDTKP_BACKUP_RECIPIENT" ;;
+esac
+[[ -e "$INDTKP_BACKUP_RECIPIENT" ]] && chown 0:0 "$INDTKP_BACKUP_RECIPIENT" && chmod 0644 "$INDTKP_BACKUP_RECIPIENT"
 mkdir -p /run/lock/indtkp
 mount --bind "$WORK/rw_lock/indtkp" /run/lock/indtkp || exit 96
 
@@ -74,6 +87,22 @@ say "ESKI RELEASE (beklenen: $OLD_REV)"
 echo "$OLD_REV"
 say "SERVICE STATE"
 cat /run/lock/indtkp/service.state
+say "YEDEK DIZINI (tercih edilen: $INDTKP_BACKUP_DIR)"
+_backup_dirs=("$INDTKP_BACKUP_DIR" "$APP/.git/indtkp-backups")
+for _dir in "${_backup_dirs[@]}"; do
+  if [[ -d $_dir ]]; then
+    printf '  %s -> %s %s\n' "$_dir" "$(stat -c '%U:%G' "$_dir")" "$(stat -c '%a' "$_dir")"
+    for _file in "$_dir"/*.cms "$_dir"/*.manifest.json; do
+      [[ -f $_file ]] || continue
+      printf '  %s -> %s %s %s B\n' "$(basename "$_file")" "$(stat -c '%U:%G' "$_file")" \
+        "$(stat -c '%a' "$_file")" "$(stat -c '%s' "$_file")"
+    done
+  else
+    printf '  %s -> yok\n' "$_dir"
+  fi
+done
+say "GECICI YEDEK DIZINI"
+find "$INDTKP_BACKUP_WORK_DIR" -mindepth 1 2>/dev/null | sed 's/^/  /'
 say "SYSTEMCTL STOP CALLS"
 cat /run/lock/indtkp/systemctl-stop.calls 2>/dev/null || true
 exit "$rc"

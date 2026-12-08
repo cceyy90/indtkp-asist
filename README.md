@@ -16,7 +16,7 @@ Dahili/harici kelime ve takip edilen grup listelerini Telegram'dan yönetebilirs
 | Konu | Dosya |
 |---|---|
 | Sıfırdan kurulum | [docs/kurulum.md](docs/kurulum.md) |
-| Ubuntu VPS'e kurulum, sırları sunucuda saklama, systemd ve güvenli güncelleme | [docs/indtkp-vps.md](docs/indtkp-vps.md) |
+| Ubuntu VPS'e kurulum, sırları sunucuda saklama, systemd, güvenli güncelleme ve şifreli kalıcı veri yedeği | [docs/indtkp-vps.md](docs/indtkp-vps.md) |
 | Nasıl çalışır, `config.json` ayarları | [docs/calisma-ve-ayarlar.md](docs/calisma-ve-ayarlar.md) |
 | Telegram komutları, liste düzenleme, `/analiz` | [docs/komutlar.md](docs/komutlar.md) |
 | Özel sohbetten yönetim, kişisel fırsatlar (DM) | [docs/ozel-sohbet-ve-dm.md](docs/ozel-sohbet-ve-dm.md) |

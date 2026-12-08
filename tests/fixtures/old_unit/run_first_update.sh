@@ -118,10 +118,11 @@ exit 0
 EOF
 cat > "$WORK/bin/systemd-run" <<'EOF'
 #!/bin/bash
-if [[ "$TEST_MODE" == success || "$TEST_MODE" == ready-fail || "$TEST_MODE" == checkpoint-fail || "$TEST_MODE" == checkpoint-timeout || "$TEST_MODE" == stop-fail ]]; then
-  echo "Telegram bağlantısı doğrulandı."
-  exit 0
-fi
+case "$TEST_MODE" in
+  success|ready-fail|checkpoint-fail|checkpoint-timeout|stop-fail|backup-*)
+    echo "Telegram bağlantısı doğrulandı."
+    exit 0 ;;
+esac
 if [[ "$TEST_MODE" == exit42 ]]; then
   # Cikti uretmeyen, sifir disi cikan on kontrol.
   exit 42
@@ -131,11 +132,70 @@ echo "✗ config.json → source_chats boş. En az bir kanal/grup eklenmeli."
 echo "✗ SESSION_STRING geçersiz (test)"
 exit 3
 EOF
+# Phase 2 icin sahte openssl: gercek anahtar/sertifika gerekmez. "Sifreleme"
+# duz arsivi kopyalar; boylece testler arsivin gercek icerigini denetleyebilir.
+cat > "$WORK/bin/openssl" <<'EOF'
+#!/bin/bash
+sub=${1:-}
+case "$sub" in
+  version) echo "OpenSSL fake (harness)"; exit 0 ;;
+  x509)
+    shift
+    for arg in "$@"; do
+      case "$arg" in
+        -checkend)
+          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
+          exit 0 ;;
+        -serial)
+          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
+          echo "serial=A1B2C3D4"
+          exit 0 ;;
+        -outform) printf 'FAKE-DER'; exit 0 ;;
+      esac
+    done
+    exit 0 ;;
+  cms)
+    args=("$@"); mode=""; inp=""; out=""
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      case "${args[i]}" in
+        -encrypt) mode=encrypt ;;
+        -cmsout) mode=print ;;
+        -in) inp=${args[i+1]} ;;
+        -out) out=${args[i+1]} ;;
+      esac
+    done
+    if [[ $mode == encrypt ]]; then
+      [[ ${FAKE_OPENSSL_MODE:-} == encrypt-fail ]] && exit 1
+      cp -- "$inp" "$out"
+      exit 0
+    fi
+    [[ ${FAKE_OPENSSL_MODE:-} == parse-error ]] && exit 1
+    if [[ ${FAKE_OPENSSL_MODE:-} == parse-fail ]]; then
+      echo "  algorithm: aes-256-gcm"
+      exit 0
+    fi
+    echo "    serialNumber: A1B2C3D4"
+    echo "  algorithm: aes-256-gcm"
+    exit 0 ;;
+esac
+exit 1
+EOF
 chmod +x "$WORK/bin/"*
 } >"$LOG" 2>&1 || { echo "HAZIRLIK HATASI"; cat "$LOG"; exit 1; }
 
 mkdir -p "$WORK/var_log_writable"
 export SRC WORK APP OLD_REV REPO TEST_MODE FIRST_UPDATE_UNIT
 if [[ "$TEST_MODE" == checkpoint-timeout ]]; then export INDTKP_CHECKPOINT_WAIT_SECONDS=1; fi
+# Yedek yollari sandbox icinde kalir: gercek /var/backups'a asla yazilmaz.
+export INDTKP_BACKUP_DIR=/var/log/indtkp-backups
+export INDTKP_BACKUP_WORK_DIR=/opt/indtkp-backup-work
+export INDTKP_BACKUP_RECIPIENT=/etc/indtkp-backup-recipient.pem
+case "$TEST_MODE" in
+  backup-bad-key) export FAKE_OPENSSL_MODE=bad-cert ;;
+  backup-encrypt-fail) export FAKE_OPENSSL_MODE=encrypt-fail ;;
+  backup-verify-fail) export FAKE_OPENSSL_MODE=parse-fail ;;
+  backup-missing-key) export INDTKP_BACKUP_RECIPIENT=/etc/indtkp-backup-recipient-absent.pem ;;
+  *) export FAKE_OPENSSL_MODE=ok ;;
+esac
 export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/bin"
 exec unshare -m --propagation private /usr/bin/bash "$(dirname "$0")/run_first_update_inner.sh"

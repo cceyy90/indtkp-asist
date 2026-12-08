@@ -25,7 +25,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y --no-install-recommends git python3 python3-venv python3-pip ca-certificates sudo
+apt-get install -y --no-install-recommends git python3 python3-venv python3-pip ca-certificates sudo openssl
 
 if ! getent group "$SERVICE_USER" >/dev/null; then groupadd --system "$SERVICE_USER"; fi
 if ! id "$SERVICE_USER" >/dev/null 2>&1; then
@@ -78,6 +78,49 @@ chmod 0700 "$FALLBACK_DIAGNOSTIC_DIR"
 if [[ $(stat -c '%U:%G %a' "$FALLBACK_DIAGNOSTIC_DIR") != "root:root 700" ]]; then
   echo "Refusing insecure fallback diagnostics directory: $FALLBACK_DIAGNOSTIC_DIR" >&2
   exit 1
+fi
+# Encrypted persistent-data backups (Phase 2). Only the PUBLIC recipient
+# certificate may ever exist on this host; the private key stays off-VPS (see
+# docs/indtkp-vps.md). The directory is root-only so the bot user can neither
+# read the ciphertext nor plant files the updater would trust.
+BACKUP_DIR=/var/backups/indtkp
+BACKUP_RECIPIENT=/etc/indtkp-backup-recipient.pem
+if [[ -L "$BACKUP_DIR" || ( -e "$BACKUP_DIR" && ! -d "$BACKUP_DIR" ) ]]; then
+  echo "Refusing insecure backup path (symlink or non-directory): $BACKUP_DIR" >&2
+  exit 1
+fi
+install -d -o root -g root -m 0700 "$BACKUP_DIR"
+chown root:root "$BACKUP_DIR"
+chmod 0700 "$BACKUP_DIR"
+if [[ $(stat -c '%U:%G %a' "$BACKUP_DIR") != "root:root 700" ]]; then
+  echo "Refusing insecure backup directory: $BACKUP_DIR" >&2
+  exit 1
+fi
+if [[ -L "$BACKUP_RECIPIENT" || ( -e "$BACKUP_RECIPIENT" && ! -f "$BACKUP_RECIPIENT" ) ]]; then
+  echo "Refusing insecure backup recipient path: $BACKUP_RECIPIENT" >&2
+  exit 1
+fi
+if [[ -f "$BACKUP_RECIPIENT" ]]; then
+  # Public material, but it must still be root-owned and not group/world-writable:
+  # a writable recipient file would let another user redirect the backups.
+  chown root:root "$BACKUP_RECIPIENT"
+  chmod 0644 "$BACKUP_RECIPIENT"
+  if [[ $(stat -c '%U:%G %a' "$BACKUP_RECIPIENT") != "root:root 644" ]]; then
+    echo "Refusing insecure backup recipient certificate: $BACKUP_RECIPIENT" >&2
+    exit 1
+  fi
+  if ! openssl x509 -in "$BACKUP_RECIPIENT" -noout -checkend 0 >/dev/null 2>&1; then
+    echo "Backup recipient certificate is not a valid, unexpired X.509 certificate: $BACKUP_RECIPIENT" >&2
+    echo "Install the PUBLIC certificate only; never copy the private key to this host." >&2
+    exit 1
+  fi
+  echo "Backup recipient certificate:"
+  openssl x509 -in "$BACKUP_RECIPIENT" -noout -subject -serial -fingerprint -sha256 2>/dev/null | sed 's/^/  /'
+else
+  echo "WARNING: no backup recipient certificate at $BACKUP_RECIPIENT." >&2
+  echo "         /guncelle and SSH updates will refuse to switch releases until the" >&2
+  echo "         PUBLIC certificate is installed (the private key stays off-VPS)." >&2
+  echo "         Follow the 'Şifreli kalıcı veri yedeği' section in docs/indtkp-vps.md." >&2
 fi
 if [[ ! -e "$STATE_DIR/update-notify.lock" ]]; then
   install -o root -g "$SERVICE_USER" -m 0660 /dev/null "$STATE_DIR/update-notify.lock"
@@ -172,3 +215,4 @@ echo "Status:  systemctl status indtkp --no-pager"
 echo "Logs:    journalctl -u indtkp -f"
 echo "Update:  bash /opt/indtkp/deploy/update.sh (SSH) or /guncelle (authorized Telegram admin)"
 echo "GH key:  /etc/indtkp.github.env (root:root 0600; rotate with configure-github-token.sh --replace)"
+echo "Backup:  $BACKUP_DIR (root:root 0700; encrypted to $BACKUP_RECIPIENT)"

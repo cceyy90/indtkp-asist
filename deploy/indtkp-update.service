@@ -28,7 +28,14 @@ LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE
 AmbientCapabilities=
-ReadWritePaths=/opt/indtkp /etc/indtkp /run/lock/indtkp
+# Encrypted persistent-data backups (Phase 2) live in a root-only directory the
+# bot user can neither read nor write. The "-" keeps an upgrade from failing when
+# the directory does not exist yet; the updater then falls back to another
+# root-owned path and that backup is still verified before any release switch.
+ReadWritePaths=/opt/indtkp /etc/indtkp /run/lock/indtkp -/var/backups/indtkp
+# Root-only tmpfs for the short-lived plaintext archive during one backup.
+RuntimeDirectory=indtkp-update
+RuntimeDirectoryMode=0700
 # systemd creates this root:root 0700 directory when missing and mounts it
 # writable; the bot user never gets access to the preflight captures.
 LogsDirectory=indtkp-update

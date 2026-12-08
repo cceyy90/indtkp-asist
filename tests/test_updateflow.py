@@ -516,6 +516,73 @@ SORUNLAR:
         expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
         self.assertNotEqual(active.rsplit("/", 1)[-1], expected)
 
+    def test_update_creates_encrypted_backup_before_release_switch(self):
+        # End-to-end: the real updater backs up the four persistent files, keeps
+        # the ciphertext root-only, and only then switches the active release.
+        result = self._run_first_update_with_old_unit("success")
+        output = result.stdout
+        self.assertEqual(result.returncode, 0, output + result.stderr)
+        self.assertIn("Encrypted persistent-data backup verified: backup=indtkp-backup-", output)
+        # Old unit: /var/log is read-only, so the root-only fallback inside .git
+        # is used. It is invisible to `git status` and unwritable for the bot.
+        self.assertRegex(output, r"indtkp-backups -> root:root 700")
+        self.assertRegex(
+            output, r"indtkp-backup-\d{8}T\d{6}Z-[0-9a-f]{8}\.cms -> root:root 600 \d+ B",
+        )
+        self.assertRegex(output, r"\.cms\.manifest\.json -> root:root 600 \d+ B")
+        # No plaintext archive survives the backup.
+        self.assertIn("GECICI YEDEK DIZINI\n\n### SYSTEMCTL STOP CALLS", output)
+        # The switch happened only after the verified backup.
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertNotEqual(active.rsplit("/", 1)[-1], expected)
+        # No secret material leaks into the updater log.
+        self.assertNotIn("GH_READ_TOKEN=dummy", output + result.stderr)
+
+    def test_backup_failure_aborts_and_keeps_old_release_and_service(self):
+        scenarios = (
+            ("backup-missing-key", "backup recipient certificate is missing"),
+            ("backup-bad-key", "backup recipient certificate is invalid or expired"),
+            ("backup-missing-source", "persistent file is missing"),
+            ("backup-encrypt-fail", "CMS encryption failed"),
+            ("backup-verify-fail", "not addressed to the validated recipient certificate"),
+        )
+        for mode, reason in scenarios:
+            with self.subTest(mode=mode):
+                result = self._run_first_update_with_old_unit(mode)
+                output = result.stdout
+                self.assertNotEqual(result.returncode, 0, output + result.stderr)
+                self.assertIn(
+                    "Şifreli kalıcı veri yedeği oluşturulamadı veya doğrulanamadı", result.stderr,
+                )
+                self.assertIn(reason, result.stderr)
+                # Exactly one controlled stop; the release never switched.
+                self.assertEqual(
+                    output.split("SYSTEMCTL STOP CALLS")[-1].strip().splitlines(),
+                    ["stop"],
+                )
+                active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+                expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+                self.assertEqual(active.rsplit("/", 1)[-1], expected)
+                self.assertIn("SERVICE STATE\nactive", output)
+                # No encrypted backup was published for a rejected run.
+                self.assertNotIn(".cms ->", output)
+                self.assertIn("GECICI YEDEK DIZINI\n\n### SYSTEMCTL STOP CALLS", output)
+                # Failure output carries no file contents or secrets.
+                self.assertNotIn("GH_READ_TOKEN=dummy", output + result.stderr)
+
+    def test_backup_failure_on_new_unit_keeps_old_release(self):
+        # Same contract when the installed unit already grants the backup path.
+        result = self._run_first_update_with_old_unit("backup-encrypt-fail", unit="new")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("CMS encryption failed", result.stderr)
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertIn("SERVICE STATE\nactive", output)
+        self.assertNotIn(".cms ->", output)
+
     def test_checkpoint_failure_keeps_old_release_and_listener_active(self):
         result = self._run_first_update_with_old_unit("checkpoint-fail")
         output = result.stdout

@@ -53,6 +53,50 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("d /run/lock/indtkp 0750 root indtkp -", tmpfiles)
         self.assertIn("f /run/lock/indtkp/update.lock 0660 root indtkp -", tmpfiles)
 
+    def test_encrypted_backup_is_root_only_and_precedes_the_release_switch(self):
+        root = Path(__file__).resolve().parents[1]
+        service = (root / "deploy" / "indtkp-update.service").read_text(encoding="utf-8")
+        bot_service = (root / "deploy" / "telegram-filter.service").read_text(encoding="utf-8")
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+        # The updater may write the backup directory; the bot user never may.
+        self.assertIn("-/var/backups/indtkp", service)
+        self.assertNotIn("/var/backups", bot_service)
+        # Short-lived plaintext lives in a root-only tmpfs owned by the unit.
+        self.assertIn("RuntimeDirectory=indtkp-update", service)
+        self.assertIn("RuntimeDirectoryMode=0700", service)
+
+        # Ordering: verified checkpoint -> controlled stop -> backup -> switch.
+        stop = script.index('if ! systemctl stop "$SERVICE" || systemctl is-active')
+        backup_step = script.index('python3 "$new_target/backup.py"')
+        switch = script.index('next_link="$APP_DIR/.current.next.$$"')
+        self.assertLess(stop, backup_step)
+        self.assertLess(backup_step, switch)
+
+        # Backup failure aborts through the existing rollback path, which keeps
+        # the old release and restarts the old service.
+        failure_block = script[backup_step:switch]
+        self.assertIn("rollback_and_fail", failure_block)
+        self.assertIn("remove_plaintext_backup", failure_block)
+        self.assertIn("remove_plaintext_backup", script[script.index("rollback_and_fail() {"):])
+        self.assertIn("remove_plaintext_backup", script[script.index("restore_service_if_interrupted() {"):])
+
+        # Public-key encryption only: nothing on the VPS decrypts a backup.
+        self.assertNotIn("-decrypt", script)
+        self.assertNotIn("INDTKP_BACKUP_PRIVATE_KEY", script + service + installer)
+        self.assertIn("INDTKP_BACKUP_RECIPIENT", script)
+        self.assertIn("INDTKP_BACKUP_DIR", script)
+
+        # Installer provisions the root-only directory and validates the public
+        # certificate (and never generates or copies a private key).
+        self.assertIn('BACKUP_DIR=/var/backups/indtkp', installer)
+        self.assertIn('BACKUP_RECIPIENT=/etc/indtkp-backup-recipient.pem', installer)
+        self.assertIn('install -d -o root -g root -m 0700 "$BACKUP_DIR"', installer)
+        self.assertIn('openssl x509 -in "$BACKUP_RECIPIENT" -noout -checkend 0', installer)
+        self.assertNotIn("genpkey", installer)
+        self.assertNotIn("keyout", installer)
+
     def test_update_is_credential_helper_free_and_journal_precedes_switch(self):
         root = Path(__file__).resolve().parents[1]
         script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
