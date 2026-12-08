@@ -138,7 +138,13 @@ cat > "$WORK/bin/openssl" <<'EOF'
 #!/bin/bash
 sub=${1:-}
 case "$sub" in
-  version) echo "OpenSSL fake (harness)"; exit 0 ;;
+  version)
+    if [[ ${FAKE_OPENSSL_MODE:-} == old-openssl ]]; then
+      echo "OpenSSL 1.1.1w  11 Sep 2023"
+      exit 0
+    fi
+    echo "OpenSSL 3.0.20 7 Apr 2026 (Library: OpenSSL 3.0.20 7 Apr 2026)"
+    exit 0 ;;
   x509)
     shift
     for arg in "$@"; do
@@ -149,6 +155,10 @@ case "$sub" in
         -serial)
           [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
           echo "serial=A1B2C3D4"
+          exit 0 ;;
+        -issuer)
+          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
+          echo "issuer=C = TR, O = Indtkp, CN = indtkp-backup"
           exit 0 ;;
         -outform) printf 'FAKE-DER'; exit 0 ;;
       esac
@@ -174,7 +184,9 @@ case "$sub" in
       echo "  algorithm: aes-256-gcm"
       exit 0
     fi
-    echo "    serialNumber: A1B2C3D4"
+    echo "        d.issuerAndSerialNumber:"
+    echo "          issuer: C=TR, O=Indtkp, CN=indtkp-backup"
+    echo "          serialNumber: 0xA1B2C3D4"
     echo "  algorithm: aes-256-gcm"
     exit 0 ;;
 esac
@@ -195,6 +207,7 @@ case "$TEST_MODE" in
   backup-encrypt-fail) export FAKE_OPENSSL_MODE=encrypt-fail ;;
   backup-verify-fail) export FAKE_OPENSSL_MODE=parse-fail ;;
   backup-missing-key) export INDTKP_BACKUP_RECIPIENT=/etc/indtkp-backup-recipient-absent.pem ;;
+  backup-old-openssl) export FAKE_OPENSSL_MODE=old-openssl ;;
   *) export FAKE_OPENSSL_MODE=ok ;;
 esac
 export PATH="$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/sbin:/bin"

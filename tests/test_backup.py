@@ -32,7 +32,15 @@ FAKE_OPENSSL = """#!/bin/bash
 sub=${1:-}
 case "$sub" in
   version)
-    echo "OpenSSL fake (test harness)"
+    if [[ ${FAKE_OPENSSL_MODE:-} == old-openssl ]]; then
+      echo "OpenSSL 1.1.1w  11 Sep 2023"
+      exit 0
+    fi
+    if [[ ${FAKE_OPENSSL_MODE:-} == libressl ]]; then
+      echo "LibreSSL 3.7.3"
+      exit 0
+    fi
+    echo "OpenSSL 3.0.20 7 Apr 2026 (Library: OpenSSL 3.0.20 7 Apr 2026)"
     exit 0 ;;
   x509)
     shift
@@ -44,6 +52,10 @@ case "$sub" in
         -serial)
           [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
           echo "serial=A1B2C3D4"
+          exit 0 ;;
+        -issuer)
+          [[ ${FAKE_OPENSSL_MODE:-} == bad-cert ]] && exit 1
+          echo "issuer=C = TR, O = Indtkp, CN = indtkp-backup"
           exit 0 ;;
         -outform)
           printf 'FAKE-DER'
@@ -72,23 +84,26 @@ case "$sub" in
     fi
     [[ ${FAKE_OPENSSL_MODE:-} == parse-error ]] && exit 1
     if [[ ${FAKE_OPENSSL_MODE:-} == parse-fail ]]; then
-      echo "CMS: ContentInfo"
       echo "  algorithm: aes-256-gcm"
       exit 0
     fi
-    if [[ ${FAKE_OPENSSL_MODE:-} == wrong-recipient ]]; then
-      echo "    serialNumber: FFFFFFFFFFFFFFFF"
+    if [[ ${FAKE_OPENSSL_MODE:-} == wrong-issuer ]]; then
+      echo "        d.issuerAndSerialNumber:"
+      echo "          issuer: C=DE, O=Other, CN=indtkp-backup"
+      echo "          serialNumber: 0xA1B2C3D4"
       echo "  algorithm: aes-256-gcm"
       exit 0
     fi
     if [[ ${FAKE_OPENSSL_MODE:-} == wrong-cipher ]]; then
-      echo "    serialNumber: A1B2C3D4"
+      echo "        d.issuerAndSerialNumber:"
+      echo "          issuer: C = TR, O = Indtkp, CN = indtkp-backup"
+      echo "          serialNumber: 0xA1B2C3D4"
       echo "  algorithm: aes-128-cbc"
       exit 0
     fi
-    echo "CMS: ContentInfo"
-    echo "  recipientInfos:"
-    echo "    serialNumber: A1B2C3D4"
+    echo "        d.issuerAndSerialNumber:"
+    echo "          issuer: C=TR, O=Indtkp, CN=indtkp-backup"
+    echo "          serialNumber: 0xA1B2C3D4"
     echo "  algorithm: aes-256-gcm"
     exit 0 ;;
 esac
@@ -184,6 +199,9 @@ class EncryptedBackupTest(unittest.TestCase):
         self.assertEqual(manifest["format"], "indtkp-encrypted-backup/1")
         self.assertEqual(manifest["backup_file"], backup_path.name)
         self.assertEqual(manifest["recipient"]["serial"], "A1B2C3D4")
+        self.assertEqual(
+            manifest["recipient"]["issuer"], "c=tr,cn=indtkp-backup,o=indtkp",
+        )
         self.assertEqual(len(manifest["sources"]), 4)
         self.assertEqual(
             [entry["path"] for entry in manifest["sources"]], list(self.sources),
@@ -346,11 +364,14 @@ class EncryptedBackupTest(unittest.TestCase):
             self._create()
         self.assertIn("not addressed to the validated recipient", str(caught.exception))
 
-    def test_ciphertext_for_another_recipient_aborts(self) -> None:
-        self._mode("wrong-recipient")
+    def test_ciphertext_for_another_issuer_with_same_serial_aborts(self) -> None:
+        # The serial alone is not an identity: another certificate can share it,
+        # so the recipient's issuer DN must match as well.
+        self._mode("wrong-issuer")
         with self.assertRaises(backup.BackupError) as caught:
             self._create()
         self.assertIn("not addressed to the validated recipient", str(caught.exception))
+        self.assertEqual(list(self.backups.iterdir()), [])
 
     def test_ciphertext_with_unexpected_algorithm_aborts(self) -> None:
         self._mode("wrong-cipher")
@@ -362,7 +383,112 @@ class EncryptedBackupTest(unittest.TestCase):
         empty = self.work / "empty.cms"
         empty.touch()
         with self.assertRaises(backup.BackupError):
-            backup.verify_encrypted(empty, "A1B2C3D4", str(self.openssl))
+            backup.verify_encrypted(
+                empty, {"issuer": "c=tr,cn=indtkp-backup,o=indtkp", "serial": "A1B2C3D4"},
+                str(self.openssl),
+            )
+
+    # --- OpenSSL surum uyumlulugu ---
+
+    def test_openssl_3_or_newer_is_required(self) -> None:
+        self._mode("old-openssl")
+        with self.assertRaises(backup.BackupError) as caught:
+            self._create()
+        self.assertIn("AES-256-GCM", str(caught.exception))
+        self.assertIn("3.0.0 or newer", str(caught.exception))
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+    def test_unknown_tls_library_is_rejected(self) -> None:
+        self._mode("libressl")
+        with self.assertRaises(backup.BackupError) as caught:
+            self._create()
+        self.assertIn("unsupported OpenSSL build", str(caught.exception))
+
+    def test_supported_version_is_recorded_in_the_manifest(self) -> None:
+        _, manifest_path = self._create()
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertIn("OpenSSL 3.0.20", manifest["openssl"])
+
+    def test_recipient_identity_requires_issuer_and_serial(self) -> None:
+        recipient = backup.validate_recipient_cert(self.cert, str(self.openssl))
+        self.assertEqual(recipient["serial"], "A1B2C3D4")
+        self.assertEqual(recipient["issuer"], "c=tr,cn=indtkp-backup,o=indtkp")
+        # Issuer spacing/order differences must not matter.
+        self.assertEqual(
+            backup._normalise_dn("CN=indtkp-backup, O=Indtkp, C=TR"),
+            backup._normalise_dn("C=TR, O = Indtkp, CN = indtkp-backup"),
+        )
+
+    # --- kalicilik (fsync) ---
+
+    def test_ciphertext_is_flushed_before_publication_and_directory_after(self) -> None:
+        order = []
+        real_link = os.link
+        real_fsync_file = backup._fsync_file
+        real_fsync_dir = backup._fsync_dir
+
+        def spy_link(*args, **kwargs):
+            order.append("link")
+            return real_link(*args, **kwargs)
+
+        def spy_fsync_file(*args, **kwargs):
+            order.append("fsync_file")
+            return real_fsync_file(*args, **kwargs)
+
+        def spy_fsync_dir(*args, **kwargs):
+            order.append("fsync_dir")
+            return real_fsync_dir(*args, **kwargs)
+
+        with mock.patch.object(backup.os, "link", side_effect=spy_link), \
+                mock.patch.object(backup, "_fsync_file", side_effect=spy_fsync_file), \
+                mock.patch.object(backup, "_fsync_dir", side_effect=spy_fsync_dir):
+            self._create()
+
+        self.assertEqual(order[0], "fsync_file", "ciphertext must be flushed before its final name")
+        self.assertIn("link", order)
+        self.assertGreaterEqual(order.count("fsync_dir"), 2, "directory must be flushed after link and manifest")
+
+    def test_fsync_failure_aborts_and_leaves_no_backup(self) -> None:
+        with mock.patch.object(backup.os, "fsync", side_effect=OSError(5, "Input/output error")):
+            with self.assertRaises(backup.BackupError) as caught:
+                self._create()
+        self.assertIn("flushed to disk", str(caught.exception))
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(self.plaintext.exists())
+
+    def test_directory_flush_failure_discards_the_published_backup(self) -> None:
+        calls = {"count": 0}
+        real_fsync_dir = backup._fsync_dir
+
+        def failing_fsync_dir(directory):
+            calls["count"] += 1
+            if calls["count"] >= 1:
+                raise backup.BackupError("backup directory could not be flushed to disk (OSError)")
+            return real_fsync_dir(directory)
+
+        with mock.patch.object(backup, "_fsync_dir", side_effect=failing_fsync_dir):
+            with self.assertRaises(backup.BackupError) as caught:
+                self._create()
+        self.assertIn("could not be stored durably", str(caught.exception))
+        self.assertEqual(list(self.backups.iterdir()), [])
+
+    def test_manifest_write_failure_removes_the_incomplete_backup(self) -> None:
+        with mock.patch.object(backup, "_write_manifest", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(backup.BackupError) as caught:
+                self._create()
+        self.assertIn("could not be stored durably", str(caught.exception))
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertFalse(self.plaintext.exists())
+
+    def test_success_is_only_reported_after_durability_checks(self) -> None:
+        backup_path, manifest_path = self._create()
+        # Both files exist, both are flushed and both are 0600 after success.
+        for path in (backup_path, manifest_path):
+            self.assertTrue(path.exists())
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        # No temporary artefacts remain, so the success really was final.
+        self.assertEqual(sorted(entry.name for entry in self.backups.iterdir()),
+                         sorted([backup_path.name, manifest_path.name]))
 
     # --- 10. gecici acik arsiv temizligi ---
 
@@ -449,6 +575,12 @@ class RealOpensslRoundTripTest(unittest.TestCase):
         self.plaintext = self.root / "work.tar"
         self.key = self.root / "key.pem"
         self.cert = self.root / "cert.pem"
+        release = subprocess.run(
+            ["openssl", "version"], capture_output=True, text=True, timeout=60,
+        ).stdout.strip()
+        major = release.split()[1].split(".")[0] if len(release.split()) > 1 else ""
+        if not release.startswith("OpenSSL ") or not major.isdigit() or int(major) < 3:
+            self.skipTest(f"CMS AES-256-GCM needs OpenSSL 3.0+ (found: {release or 'none'})")
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
              "-subj", "/CN=indtkp-backup-test", "-keyout", str(self.key), "-out", str(self.cert)],

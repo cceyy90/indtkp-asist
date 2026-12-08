@@ -21,6 +21,7 @@ import io
 import json
 import os
 import pwd
+import re
 import secrets
 import signal
 import stat
@@ -41,6 +42,11 @@ BACKUP_SOURCES = (
     "/etc/indtkp/config.json",
     "/etc/indtkp/product_watches.json",
 )
+# CMS AuthEnvelopedData (AES-256-GCM inside CMS) only exists from OpenSSL 3.0;
+# older builds reject AEAD ciphers in `openssl cms -encrypt`, so the updater
+# refuses to run on them instead of producing an unprotected archive.
+MIN_OPENSSL_VERSION = (3, 0, 0)
+OPENSSL_VERSION_PATTERN = re.compile(r"^OpenSSL\s+(\d+)\.(\d+)\.(\d+)")
 BACKUP_DIR_POLICY = "root:root 0700"
 BACKUP_FILE_MODE = 0o600
 ENCRYPTED_SUFFIX = ".cms"
@@ -68,15 +74,34 @@ def _run_openssl(openssl_bin: str, args: list[str]) -> subprocess.CompletedProce
         raise BackupError(f"openssl could not be executed ({type(exc).__name__})") from exc
 
 
-def _fsync_dir(directory: Path) -> None:
+def _fsync_file(path: Path) -> None:
+    """Flush a regular file to disk; a backup is not durable without this."""
     try:
-        dir_fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise BackupError(f"file could not be opened for flushing ({type(exc).__name__}): {path}") from exc
+    try:
+        os.fsync(descriptor)
+    except OSError as exc:
+        raise BackupError(f"file could not be flushed to disk ({type(exc).__name__}): {path}") from exc
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush a directory entry change; an unflushed rename is not durable.
+
+    Errors are never ignored: if durability cannot be proven the caller must
+    treat the backup as failed and abort the update.
+    """
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError as exc:
+        raise BackupError(f"backup directory could not be opened for flushing ({type(exc).__name__}): {directory}") from exc
     try:
         os.fsync(dir_fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise BackupError(f"backup directory could not be flushed to disk ({type(exc).__name__}): {directory}") from exc
     finally:
         os.close(dir_fd)
 
@@ -148,6 +173,44 @@ def _cleanup_stale_temp_files(directory: Path) -> None:
                 pass
 
 
+def require_openssl_version(openssl_bin: str = OPENSSL_BIN) -> str:
+    """Fail closed unless the OpenSSL build can produce CMS AES-256-GCM.
+
+    ``openssl cms -encrypt`` gained AuthEnvelopedData (AEAD) support in 3.0;
+    1.1.1 and older refuse AES-GCM recipients outright.
+    """
+    result = _run_openssl(openssl_bin, ["version"])
+    if result.returncode != 0:
+        raise BackupError(f"openssl version could not be read (exit {result.returncode})")
+    text = result.stdout.decode("utf-8", errors="replace").strip()
+    match = OPENSSL_VERSION_PATTERN.match(text)
+    if not match:  # LibreSSL, BoringSSL or an unknown build
+        raise BackupError(f"unsupported OpenSSL build: {text.splitlines()[0][:80] if text else 'no output'}")
+    version = tuple(int(part) for part in match.groups())
+    if version < MIN_OPENSSL_VERSION:
+        minimum = ".".join(str(part) for part in MIN_OPENSSL_VERSION)
+        raise BackupError(
+            f"OpenSSL {match.group(0).split()[1]} cannot encrypt CMS AES-256-GCM; "
+            f"version {minimum} or newer is required"
+        )
+    return text
+
+
+def _normalise_dn(value: str) -> str:
+    """Canonicalise a distinguished name for issuer comparison.
+
+    ``openssl cms -cmsout -print`` and ``openssl x509 -issuer`` render the same
+    name with different spacing, so spacing is removed and the RDN set is
+    compared independent of print order.
+    """
+    parts = []
+    for rdn in value.split(","):
+        item = "".join(rdn.split()).lower()
+        if item:
+            parts.append(item)
+    return ",".join(sorted(parts))
+
+
 def validate_recipient_cert(path: str | Path, openssl_bin: str = OPENSSL_BIN) -> dict[str, str]:
     """Validate the public recipient certificate; return its identity.
 
@@ -181,9 +244,17 @@ def validate_recipient_cert(path: str | Path, openssl_bin: str = OPENSSL_BIN) ->
             serial = text[len("serial="):].strip().upper()
     if not serial:
         raise BackupError(f"backup recipient certificate has no usable serial: {cert_path}")
+    issuer_out = _run_openssl(openssl_bin, ["x509", "-in", str(cert_path), "-noout", "-issuer"])
+    if issuer_out.returncode != 0:
+        raise BackupError(f"backup recipient certificate issuer could not be read: {cert_path}")
+    issuer_text = issuer_out.stdout.decode("utf-8", errors="replace").strip()
+    issuer = _normalise_dn(issuer_text.split("=", 1)[1]) if issuer_text.startswith("issuer=") else ""
+    if not issuer:
+        raise BackupError(f"backup recipient certificate has no usable issuer: {cert_path}")
     return {
         "cert_sha256": hashlib.sha256(der.stdout).hexdigest(),
         "serial": serial,
+        "issuer": issuer,
     }
 
 
@@ -319,14 +390,15 @@ def encrypt_archive(
 
 
 def verify_encrypted(
-    encrypted_path: str | Path, expected_serial: str, openssl_bin: str = OPENSSL_BIN,
+    encrypted_path: str | Path, recipient: dict[str, str], openssl_bin: str = OPENSSL_BIN,
 ) -> None:
     """Prove the envelope parses and is addressed to the validated recipient.
 
     Full decryptability can only be proven with the private key, which must
     never reach this server. The strongest check available here is a complete
-    ASN.1 parse of the CMS structure, a match of the recipient serial against
-    the validated certificate, and confirmation of the requested cipher.
+    ASN.1 parse of the CMS structure, a match of the recipient identity
+    (issuer distinguished name plus serial number) against the validated
+    certificate, and confirmation of the requested cipher.
     """
     try:
         if os.stat(encrypted_path).st_size == 0:
@@ -339,22 +411,21 @@ def verify_encrypted(
     if result.returncode != 0:
         raise BackupError(f"encrypted backup structure could not be parsed (openssl exit {result.returncode})")
     text = result.stdout.decode("utf-8", errors="replace")
-    serials = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("serialNumber:"):
-            serials.append(stripped.split(":", 1)[1].strip().removeprefix("0x").upper())
-    if expected_serial.upper() not in serials:
+    lines = [line.strip() for line in text.splitlines()]
+    recipients: list[tuple[str, str]] = []
+    for index, line in enumerate(lines[:-1]):
+        # issuer and serial are printed as one adjacent pair per recipient.
+        if line.startswith("issuer:") and lines[index + 1].startswith("serialNumber:"):
+            recipients.append((
+                _normalise_dn(line.split(":", 1)[1]),
+                lines[index + 1].split(":", 1)[1].strip().removeprefix("0x").upper(),
+            ))
+    expected = (recipient["issuer"], recipient["serial"].upper())
+    if expected not in recipients:
+        # The serial alone is not an identity: another certificate can share it.
         raise BackupError("encrypted backup is not addressed to the validated recipient certificate")
     if "aes-256-gcm" not in text:
         raise BackupError("encrypted backup does not use the required AES-256-GCM cipher")
-
-
-def _openssl_version(openssl_bin: str) -> str:
-    result = _run_openssl(openssl_bin, ["version"])
-    if result.returncode != 0:
-        return "unknown"
-    return result.stdout.decode("utf-8", errors="replace").strip() or "unknown"
 
 
 def _write_manifest(directory: Path, backup_name: str, manifest: dict[str, Any]) -> Path:
@@ -383,38 +454,56 @@ def _write_manifest(directory: Path, backup_name: str, manifest: dict[str, Any])
 def _finalize_encrypted_backup(
     directory: Path, encrypted_temp_path: Path, manifest: dict[str, Any],
 ) -> tuple[Path, Path]:
-    """Move the verified ciphertext into place without ever overwriting.
+    """Publish the verified ciphertext durably and without ever overwriting.
 
-    The final name is claimed with ``os.link`` so an existing backup can
-    never be replaced. If the manifest cannot be written, the encrypted
-    backup is removed again: a backup without its manifest is not complete.
+    Order matters: the ciphertext is flushed before its final name is claimed,
+    the directory entry is flushed afterwards, and the manifest is written and
+    flushed last. Any failure past the link removes the incomplete backup, so a
+    caller never sees a partially durable backup as success.
     """
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     for _ in range(MAX_FINALIZE_ATTEMPTS):
         backup_name = f"indtkp-backup-{timestamp}-{secrets.token_hex(4)}{ENCRYPTED_SUFFIX}"
         final_path = directory / backup_name
+        manifest_path = directory / f"{backup_name}{MANIFEST_SUFFIX}"
+        # Durability before publication: the data must be on disk before the
+        # final name can reference it.
+        _fsync_file(encrypted_temp_path)
         try:
             os.link(encrypted_temp_path, final_path)
         except FileExistsError:
             continue
         except OSError as exc:
             raise BackupError(f"could not store the encrypted backup ({type(exc).__name__})") from exc
+        manifest["backup_file"] = backup_name
+        try:
+            _fsync_dir(directory)
+            manifest_path = _write_manifest(directory, backup_name, manifest)
+        except (BackupError, OSError) as exc:
+            _discard_incomplete_backup(final_path, manifest_path)
+            raise BackupError(
+                f"encrypted backup could not be stored durably ({type(exc).__name__})"
+            ) from exc
         try:
             os.unlink(encrypted_temp_path)
         except OSError:
             pass
-        _fsync_dir(directory)
-        manifest["backup_file"] = backup_name
-        try:
-            manifest_path = _write_manifest(directory, backup_name, manifest)
-        except OSError as exc:
-            try:
-                final_path.unlink()
-            except OSError:
-                pass
-            raise BackupError(f"could not write the backup manifest ({type(exc).__name__})") from exc
         return final_path, manifest_path
     raise BackupError("could not allocate a unique backup filename")
+
+
+def _discard_incomplete_backup(*paths: Path) -> None:
+    """Remove a backup whose manifest or directory entry could not be made durable."""
+    for path in paths:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    for directory in {path.parent for path in paths}:
+        try:
+            _fsync_dir(directory)
+        except BackupError:
+            pass
 
 
 def create_backup(
@@ -433,6 +522,7 @@ def create_backup(
     plaintext = Path(plaintext_path)
     _ACTIVE_PLAINTEXT = plaintext
     try:
+        openssl_version = require_openssl_version(openssl_bin)
         directory = ensure_backup_dir(backup_dir)
         _cleanup_stale_temp_files(directory)
         recipient = validate_recipient_cert(recipient_cert, openssl_bin)
@@ -445,14 +535,14 @@ def create_backup(
         encrypted_temp = Path(temp_name)
         try:
             encrypt_archive(plaintext, recipient_cert, encrypted_temp, openssl_bin)
-            verify_encrypted(encrypted_temp, recipient["serial"], openssl_bin)
+            verify_encrypted(encrypted_temp, recipient, openssl_bin)
             manifest = {
                 "format": "indtkp-encrypted-backup/1",
                 "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "encrypted_sha256": hashlib.sha256(encrypted_temp.read_bytes()).hexdigest(),
                 "archive_sha256": hashlib.sha256(plaintext.read_bytes()).hexdigest(),
                 "recipient": recipient,
-                "openssl": _openssl_version(openssl_bin),
+                "openssl": openssl_version,
                 "sources": [
                     {
                         "path": source["path"],

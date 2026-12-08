@@ -84,6 +84,26 @@ class VpsDeploymentTest(unittest.TestCase):
 
         # Public-key encryption only: nothing on the VPS decrypts a backup.
         self.assertNotIn("-decrypt", script)
+        # CMS AES-256-GCM needs OpenSSL 3.0+; the installer checks it up front and
+        # the updater re-checks on every run, so an old build fails closed.
+        self.assertIn("openssl_major -lt 3", installer)
+        self.assertIn("OpenSSL 3.0 or newer is required", installer)
+        backup_module = (root / "backup.py").read_text(encoding="utf-8")
+        self.assertIn("MIN_OPENSSL_VERSION = (3, 0, 0)", backup_module)
+        self.assertIn("require_openssl_version", backup_module)
+        # The recipient identity is the issuer DN + serial pair, not serial alone.
+        self.assertIn('"issuer": issuer', backup_module)
+        self.assertIn('_normalise_dn', backup_module)
+        self.assertIn('lines[index + 1].startswith("serialNumber:")', backup_module)
+        # Durability is proven, never assumed: fsync errors abort the backup.
+        self.assertIn("could not be flushed to disk", backup_module)
+        fsync_dir = backup_module[backup_module.index("def _fsync_dir"):backup_module.index("def _dir_policy_violation")]
+        self.assertNotIn("pass", fsync_dir)
+        self.assertIn("raise BackupError", fsync_dir)
+        # A backup is only published after the ciphertext was flushed.
+        finalize = backup_module[backup_module.index("def _finalize_encrypted_backup"):]
+        self.assertLess(finalize.index("_fsync_file"), finalize.index("os.link"))
+        self.assertIn("_discard_incomplete_backup", finalize)
         self.assertNotIn("INDTKP_BACKUP_PRIVATE_KEY", script + service + installer)
         self.assertIn("INDTKP_BACKUP_RECIPIENT", script)
         self.assertIn("INDTKP_BACKUP_DIR", script)
@@ -96,6 +116,19 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn('openssl x509 -in "$BACKUP_RECIPIENT" -noout -checkend 0', installer)
         self.assertNotIn("genpkey", installer)
         self.assertNotIn("keyout", installer)
+
+        # The documented key-pair command must produce a passphrase-protected
+        # private key and must never accept a passphrase on the command line.
+        docs = (root / "docs" / "indtkp-vps.md").read_text(encoding="utf-8")
+        key_section = docs[docs.index("### Anahtar üretimi ve kurulumu"):docs.index("### Saklama ve bütünlük")]
+        command_start = key_section.index("openssl req -x509")
+        command = key_section[command_start:key_section.index("```", command_start)]
+        self.assertIn("-keyout indtkp-backup-key.pem", command)
+        self.assertNotIn("-nodes", command)
+        self.assertNotIn("-passout", command)
+        self.assertNotIn("-passin", command)
+        self.assertIn("OpenSSL 3.0", docs)
+        self.assertIn("parola", key_section.lower())
 
     def test_update_is_credential_helper_free_and_journal_precedes_switch(self):
         root = Path(__file__).resolve().parents[1]

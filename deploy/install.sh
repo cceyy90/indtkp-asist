@@ -79,10 +79,21 @@ if [[ $(stat -c '%U:%G %a' "$FALLBACK_DIAGNOSTIC_DIR") != "root:root 700" ]]; th
   echo "Refusing insecure fallback diagnostics directory: $FALLBACK_DIAGNOSTIC_DIR" >&2
   exit 1
 fi
-# Encrypted persistent-data backups (Phase 2). Only the PUBLIC recipient
-# certificate may ever exist on this host; the private key stays off-VPS (see
-# docs/indtkp-vps.md). The directory is root-only so the bot user can neither
-# read the ciphertext nor plant files the updater would trust.
+# Encrypted persistent-data backups (Phase 2). `openssl cms -encrypt` only
+# supports AES-256-GCM recipients (CMS AuthEnvelopedData) from OpenSSL 3.0;
+# 1.1.1 and older refuse AEAD ciphers, so updates would fail closed there.
+openssl_release=$(openssl version 2>/dev/null || true)
+openssl_major=${openssl_release#OpenSSL }
+openssl_major=${openssl_major%%.*}
+if [[ $openssl_release != "OpenSSL "* || ! $openssl_major =~ ^[0-9]+$ || $openssl_major -lt 3 ]]; then
+  echo "OpenSSL 3.0 or newer is required for encrypted backups (found: ${openssl_release:-none})." >&2
+  echo "Without it the updater cannot create a verified backup and refuses to switch releases." >&2
+  exit 1
+fi
+echo "OpenSSL: $openssl_release"
+# Only the PUBLIC recipient certificate may ever exist on this host; the private
+# key stays off-VPS (see docs/indtkp-vps.md). The directory is root-only so the
+# bot user can neither read the ciphertext nor plant files the updater would trust.
 BACKUP_DIR=/var/backups/indtkp
 BACKUP_RECIPIENT=/etc/indtkp-backup-recipient.pem
 if [[ -L "$BACKUP_DIR" || ( -e "$BACKUP_DIR" && ! -d "$BACKUP_DIR" ) ]]; then

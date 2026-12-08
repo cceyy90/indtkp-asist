@@ -86,18 +86,27 @@ Dosyaların içeriği, sahibi, grubu ve izin modu arşivde saklanır. Dört dosy
 - Bu nedenle şifreleme sonrası doğrulama, özel anahtar gerektirmeden yapılır: üretilen CMS zarfının ASN.1 yapısı eksiksiz ayrıştırılır, alıcı seri numarası doğrulanmış sertifikayla eşleştirilir ve şifre algoritmasının AES-256-GCM olduğu kontrol edilir. Kriptografik olarak çözülebilirlik yalnızca özel anahtarın bulunduğu makinede kanıtlanabilir; bu yüzden operatörün ara sıra bir yedeği gerçekten açabildiğini doğrulaması önerilir.
 - Açık metin arşiv yalnızca saniyeler boyunca yaşar: systemd'nin root'a özel tmpfs dizininde (`/run/indtkp-update`, `0700`) tutulur, başarı/hata durumunda hemen silinir ve süreç kesilse bile birim durduğunda tmpfs ile birlikte yok olur.
 
+### Gereken OpenSSL sürümü
+
+- **OpenSSL 3.0 veya üzeri zorunludur.** CMS içinde AES-256-GCM (`AuthEnvelopedData`) desteği OpenSSL 3.0 ile geldi; 1.1.1 ve öncesi `openssl cms -encrypt` çağrısında AEAD şifrelerini reddeder.
+- Ubuntu 22.04 ve 24.04 varsayılan olarak uygun sürümü getirir (`openssl version` ile kontrol et).
+- `deploy/install.sh` bu kontrolü yapar: sürüm 3.0'dan eskiyse veya bilinmeyen bir TLS kütüphanesi (LibreSSL gibi) görürse açık hatayla durur. Updater da aynı kontrolü her çalıştırmada yapar; uygun olmayan sürümde yedek alınmaz ve release geçişi reddedilir.
+
 ### Anahtar üretimi ve kurulumu (VPS dışında)
 
-Anahtar çiftini **VPS'te değil**, yedekleri saklayacağın kendi makinen/çevrimdışı ortamında üret:
+Anahtar çiftini **VPS'te değil**, yedekleri saklayacağın kendi makinen/çevrimdışı ortamında üret. Özel anahtar **parola korumalı** üretilir; komut `-nodes` (parolasız) kullanmaz ve parolayı komut satırından/ortam değişkeninden almaz — parolayı yalnızca interaktif istemde, ekranda görünmeden girersin:
 
 ```bash
-openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
+openssl req -x509 -newkey rsa:4096 -days 3650 -sha256 \
   -subj "/CN=indtkp-backup" \
   -keyout indtkp-backup-key.pem \
   -out indtkp-backup-recipient.pem
 ```
 
-- `indtkp-backup-key.pem` özel anahtardır: parola yöneticisi, donanım anahtarı veya çevrimdışı medyada sakla. **Sunucuya, depoya, sohbete koyma.**
+- Komut iki kez `Enter PEM pass phrase:` istemi gösterir. Uzun ve benzersiz bir parola seç; parolayı özel anahtar dosyasından **ayrı** bir yerde (parola yöneticisi, donanım anahtarı) sakla.
+- `-nodes` / `-passout` / `-passin` kullanma: bunlar özel anahtarı parolasız bırakır ya da parolayı komut satırına, kabuk geçmişine ve loglara yazar.
+- `indtkp-backup-key.pem` özel anahtardır: yalnızca çevrimdışı/parola korumalı ortamda kalsın. **Hiçbir koşulda VPS'e kopyalama (`scp` dahil), Git deposuna ekleme, PR'a/sohbete yapıştırma veya `~/.ssh` benzeri yedeklenen dizinlerde tutma.** Özel anahtar kaybolursa eski yedekler açılamaz.
+- Yedeği açarken (`openssl cms -decrypt -inkey indtkp-backup-key.pem`) parola yine interaktif olarak sorulur; parolayı komut satırına yazma.
 - `indtkp-backup-recipient.pem` yalnızca açık sertifikadır ve VPS'e şu şekilde kurulur:
 
 ```bash
@@ -116,6 +125,8 @@ Sertifikayı yenilerken eski özel anahtarı **sakla**: eski yedekler yalnızca 
 - Yedekler `/var/backups/indtkp` altında tutulur (`root:root`, `0700`). Bot kullanıcısı bu dizini okuyamaz veya yazamaz.
 - Bu sürümden **önce** kurulmuş bir birimin ilk güncellemesinde updater `/var/backups` dizinine yazamaz; o tek çalıştırmada yedek yine root'a özel `/opt/indtkp/.git/indtkp-backups` dizinine yazılır (bot yazamaz, `git status` etkilenmez). Tercih edilen yola dönmek için yeni birimin kurulması, yani `sudo bash /opt/indtkp/deploy/install.sh` çalıştırılması gerekir.
 - Dosya adı zaman damgası ve rastgele kimlik içerir: `indtkp-backup-YYYYMMDDTHHMMSSZ-<8 hex>.cms`. Var olan bir yedeğin üzerine yazılmaz.
+- Kalıcılık doğrulanır: şifreli dosya son isimle yayınlanmadan **önce** `fsync` edilir, yayınlandıktan ve manifest yazıldıktan sonra dizin `fsync` edilir. Bu adımlardan biri başarısızsa yarım kalan yedek silinir, yedek başarısız sayılır ve güncelleme durur; yani "başarılı" yanıtı yalnız disk kalıcılığı kanıtlandıktan sonra döner.
+- Zarfın doğru alıcıya gittiği yalnız seri numarasıyla değil, **alıcı issuer (DN) + seri numarası** çiftiyle doğrulanır; aynı seri numarasını taşıyan başka bir sertifika kabul edilmez.
 - Her yedeğin yanında `.manifest.json` bütünlük kaydı vardır: şifreli dosyanın SHA-256'sı, açık arşivin SHA-256'sı, alıcı sertifikanın parmak izi/seri numarası, OpenSSL sürümü ve her kaynak dosyanın yol/izin/sahip/SHA-256 bilgisi. Manifest dosya içeriği taşımaz.
 - Bu aşamada otomatik retention/pruning yoktur; eski yedekler elle yönetilir. Yedekler yalnızca sunucuda durur, otomatik off-site aktarım yoktur; sunucunun kaybına karşı bu tek kopya yeterli değildir.
 - Bu sürümde otomatik geri yükleme (`/gerial`) **yoktur**.
@@ -129,7 +140,7 @@ openssl cms -decrypt -inform DER -in indtkp-backup-<zaman>-<id>.cms \
 tar -tvf restored.tar
 ```
 
-Geri yükleme gerekiyorsa arşivdeki izin ve sahiplikleri koruyarak aç (`tar -xpf`) ve servisi yeniden başlat. Bu adım elle yapılır; bot tarafında otomatik bir geri yükleme akışı yoktur.
+`openssl cms -decrypt` özel anahtarın parolasını interaktif olarak sorar; parolayı komut satırına ekleme. Geri yükleme gerekiyorsa arşivdeki izin ve sahiplikleri koruyarak aç (`tar -xpf`) ve servisi yeniden başlat. Bu adım elle yapılır; bot tarafında otomatik bir geri yükleme akışı yoktur.
 
 ### Test ve yerel deneme
 

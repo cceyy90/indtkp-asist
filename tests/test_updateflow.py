@@ -546,6 +546,7 @@ SORUNLAR:
             ("backup-missing-source", "persistent file is missing"),
             ("backup-encrypt-fail", "CMS encryption failed"),
             ("backup-verify-fail", "not addressed to the validated recipient certificate"),
+            ("backup-old-openssl", "version 3.0.0 or newer is required"),
         )
         for mode, reason in scenarios:
             with self.subTest(mode=mode):
