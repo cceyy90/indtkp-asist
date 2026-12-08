@@ -77,8 +77,9 @@ case "$cmd" in
     fi
     exit 1 ;;
   stop)
+    printf 'stop\n' >> /run/lock/indtkp/systemctl-stop.calls
     echo inactive > /run/lock/indtkp/service.state
-    if [[ "$TEST_MODE" == checkpoint-timeout ]]; then exit 1; fi
+    if [[ "$TEST_MODE" == checkpoint-timeout || "$TEST_MODE" == stop-fail ]]; then exit 1; fi
     exit 0 ;;
   start|restart)
     current=$(basename "$(readlink -f /opt/indtkp/current)")
@@ -117,7 +118,7 @@ exit 0
 EOF
 cat > "$WORK/bin/systemd-run" <<'EOF'
 #!/bin/bash
-if [[ "$TEST_MODE" == success || "$TEST_MODE" == ready-fail || "$TEST_MODE" == checkpoint-fail || "$TEST_MODE" == checkpoint-timeout ]]; then
+if [[ "$TEST_MODE" == success || "$TEST_MODE" == ready-fail || "$TEST_MODE" == checkpoint-fail || "$TEST_MODE" == checkpoint-timeout || "$TEST_MODE" == stop-fail ]]; then
   echo "Telegram bağlantısı doğrulandı."
   exit 0
 fi

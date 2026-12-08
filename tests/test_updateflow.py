@@ -526,6 +526,21 @@ SORUNLAR:
         self.assertEqual(active.rsplit("/", 1)[-1], expected)
         self.assertIn("SERVICE STATE\nactive", output)
 
+    def test_controlled_stop_failure_keeps_old_release_and_restarts_old_service(self):
+        result = self._run_first_update_with_old_unit("stop-fail")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cursor checkpoint alındı ancak eski servis kontrollü biçimde durmadı", result.stderr)
+        self.assertEqual(
+            output.split("SYSTEMCTL STOP CALLS")[-1].split("ETKIN RELEASE")[0].strip().splitlines(),
+            ["stop"],
+            "the updater must issue exactly one controlled stop command",
+        )
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertIn("SERVICE STATE\nactive", output)
+
     def test_checkpoint_timeout_with_forced_stop_aborts_and_restores_old_service(self):
         result = self._run_first_update_with_old_unit("checkpoint-timeout")
         output = result.stdout
