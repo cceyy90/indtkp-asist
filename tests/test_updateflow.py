@@ -530,7 +530,7 @@ SORUNLAR:
         result = self._run_first_update_with_old_unit("checkpoint-timeout")
         output = result.stdout
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("kontrollü kapanış da doğrulanmadı", result.stderr)
+        self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", result.stderr)
         active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
         expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
         self.assertEqual(active.rsplit("/", 1)[-1], expected)
