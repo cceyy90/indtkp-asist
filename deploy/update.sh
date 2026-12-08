@@ -96,6 +96,8 @@ switched=0
 service_stopped=0
 candidate_created=0
 legacy_log=""
+backup_plaintext=""
+backup_work_temp=""
 
 remove_active_request() {
   if [[ -n "$ACTIVE_REQUEST" ]]; then
@@ -105,6 +107,46 @@ remove_active_request() {
 
 remove_checkpoint_request() {
   rm -f -- "$CHECKPOINT_REQUEST" "$CHECKPOINT_RESULT"
+}
+
+# The plaintext archive only exists for the duration of one backup. backup.py
+# removes it on success, error and SIGINT/SIGTERM; these paths cover an abort
+# or interrupt that happens between those points.
+remove_plaintext_backup() {
+  if [[ -n "${backup_plaintext:-}" && -e "$backup_plaintext" ]]; then
+    rm -f -- "$backup_plaintext"
+  fi
+  # A temporary work directory is removed entirely; the sandbox's own
+  # /run/indtkp-update is managed by systemd and left in place.
+  if [[ -n "${backup_work_temp:-}" ]]; then
+    rm -rf -- "$backup_work_temp"
+    backup_work_temp=""
+  fi
+}
+
+# Prepare a directory this updater alone can use: real directory, root:root,
+# mode 0700, and actually writable by this sandbox. A unit installed before
+# Phase 2 grants write access only to the release tree, so the caller can fall
+# back to another root-owned path instead of failing the whole update.
+prepare_root_only_dir() {
+  local dir=$1 probe created=0
+  [[ -n "$dir" && ! -L "$dir" ]] || return 1
+  if [[ ! -d "$dir" ]]; then
+    mkdir -p -- "$dir" 2>/dev/null || return 1
+    created=1
+  fi
+  [[ -d "$dir" && ! -L "$dir" ]] || return 1
+  # Only a directory this run created is normalized. An existing one must
+  # already match the policy: blindly chowning/chmodding an operator-supplied
+  # path (e.g. a typo pointing at /etc) would be destructive.
+  if (( created )); then
+    chown 0:0 -- "$dir" 2>/dev/null || return 1
+    chmod 0700 -- "$dir" 2>/dev/null || return 1
+  fi
+  [[ $(stat -c '%u:%g:%a' -- "$dir" 2>/dev/null || true) == 0:0:700 ]] || return 1
+  probe=$(mktemp -- "$dir/.probe.XXXXXX" 2>/dev/null) || return 1
+  rm -f -- "$probe"
+  return 0
 }
 
 write_checkpoint_request() {
@@ -238,6 +280,7 @@ cleanup_stage() {
 rollback_and_fail() {
   local message=$1
   local rollback_ok=true
+  remove_plaintext_backup
   if (( switched )); then
     echo "Candidate failed Telegram readiness; restoring previous release $old_rev." >&2
     local restore_link="$APP_DIR/.current.rollback.$$"
@@ -282,6 +325,7 @@ rollback_and_fail() {
 restore_service_if_interrupted() {
   local exit_code=$?
   trap - EXIT
+  remove_plaintext_backup
   if (( service_stopped )); then
     if (( switched )); then
       local restore_link="$APP_DIR/.current.exit-recovery.$$"
@@ -609,6 +653,48 @@ if (( ! service_stopped )); then
   fi
 fi
 remove_checkpoint_request
+
+# ---- Phase 2: encrypted persistent-data backup -----------------------------
+# The cursor checkpoint is verified and the old service is stopped, but the
+# symlink still selects the old release. Back up the four persistent files now;
+# any failure aborts here, so the old release stays selected and the EXIT/rollback
+# paths restart the old service. Only a verified backup permits the switch.
+BACKUP_DIR=${INDTKP_BACKUP_DIR:-/var/backups/indtkp}
+BACKUP_RECIPIENT=${INDTKP_BACKUP_RECIPIENT:-/etc/indtkp-backup-recipient.pem}
+BACKUP_WORK_DIR=${INDTKP_BACKUP_WORK_DIR:-/run/indtkp-update}
+if ! prepare_root_only_dir "$BACKUP_DIR"; then
+  # A unit installed before Phase 2 grants write access only to the release
+  # tree. Git's metadata directory is root-owned, invisible to `git status`, and
+  # never writable by the bot user, so it is an acceptable fallback for this run;
+  # the next update loads the unit from the new release and uses the preferred
+  # path again.
+  BACKUP_DIR="$APP_DIR/.git/indtkp-backups"
+  if ! prepare_root_only_dir "$BACKUP_DIR"; then
+    rollback_and_fail "Şifreli yedek dizini root'a özel olarak hazırlanamadı; release değiştirilmedi. Sebep: $BACKUP_DIR yazılamıyor veya güvenli izinlerde değil."
+  fi
+fi
+if ! prepare_root_only_dir "$BACKUP_WORK_DIR"; then
+  backup_work_temp=$(mktemp -d "${TMPDIR:-/tmp}/indtkp-backup.XXXXXX" 2>/dev/null || true)
+  BACKUP_WORK_DIR=$backup_work_temp
+  if [[ -z "$BACKUP_WORK_DIR" ]] || ! prepare_root_only_dir "$BACKUP_WORK_DIR"; then
+    rollback_and_fail "Geçici şifreleme dizini güvenli biçimde hazırlanamadı; release değiştirilmedi."
+  fi
+fi
+backup_plaintext="$BACKUP_WORK_DIR/backup-plaintext.tar"
+backup_output=""
+if ! backup_output=$(python3 "$new_target/backup.py" \
+  --plaintext "$backup_plaintext" \
+  --backup-dir "$BACKUP_DIR" \
+  --recipient "$BACKUP_RECIPIENT" 2>&1); then
+  # backup.py only reports paths, exit codes and exception types; file contents,
+  # tokens and key material never reach this message or the update status file.
+  backup_reason=$(printf '%s' "$backup_output" | tr -d '\r' | tr '\n' ' ')
+  backup_reason=${backup_reason:0:240}
+  [[ -n "$backup_reason" ]] || backup_reason="neden bildirilmedi"
+  rollback_and_fail "Şifreli kalıcı veri yedeği oluşturulamadı veya doğrulanamadı; release değiştirilmedi. Sebep: $backup_reason"
+fi
+remove_plaintext_backup
+echo "Encrypted persistent-data backup verified: ${backup_output%%$'\n'*}"
 
 next_link="$APP_DIR/.current.next.$$"
 ln -s "$new_target" "$next_link"

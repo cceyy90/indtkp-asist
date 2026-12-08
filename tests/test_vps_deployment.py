@@ -53,6 +53,88 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("d /run/lock/indtkp 0750 root indtkp -", tmpfiles)
         self.assertIn("f /run/lock/indtkp/update.lock 0660 root indtkp -", tmpfiles)
 
+    def test_encrypted_backup_is_root_only_and_precedes_the_release_switch(self):
+        root = Path(__file__).resolve().parents[1]
+        service = (root / "deploy" / "indtkp-update.service").read_text(encoding="utf-8")
+        bot_service = (root / "deploy" / "telegram-filter.service").read_text(encoding="utf-8")
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+        # The updater may write the backup directory; the bot user never may.
+        self.assertIn("-/var/backups/indtkp", service)
+        self.assertNotIn("/var/backups", bot_service)
+        # Short-lived plaintext lives in a root-only tmpfs owned by the unit.
+        self.assertIn("RuntimeDirectory=indtkp-update", service)
+        self.assertIn("RuntimeDirectoryMode=0700", service)
+
+        # Ordering: verified checkpoint -> controlled stop -> backup -> switch.
+        stop = script.index('if ! systemctl stop "$SERVICE" || systemctl is-active')
+        backup_step = script.index('python3 "$new_target/backup.py"')
+        switch = script.index('next_link="$APP_DIR/.current.next.$$"')
+        self.assertLess(stop, backup_step)
+        self.assertLess(backup_step, switch)
+
+        # Backup failure aborts through the existing rollback path, which keeps
+        # the old release and restarts the old service.
+        failure_block = script[backup_step:switch]
+        self.assertIn("rollback_and_fail", failure_block)
+        self.assertIn("remove_plaintext_backup", failure_block)
+        self.assertIn("remove_plaintext_backup", script[script.index("rollback_and_fail() {"):])
+        self.assertIn("remove_plaintext_backup", script[script.index("restore_service_if_interrupted() {"):])
+
+        # Public-key encryption only: nothing on the VPS decrypts a backup.
+        self.assertNotIn("-decrypt", script)
+        # CMS AES-256-GCM needs OpenSSL 3.0+; the installer checks it up front and
+        # the updater re-checks on every run, so an old build fails closed.
+        self.assertIn("openssl_major -lt 3", installer)
+        self.assertIn("OpenSSL 3.0 or newer is required", installer)
+        backup_module = (root / "backup.py").read_text(encoding="utf-8")
+        self.assertIn("MIN_OPENSSL_VERSION = (3, 0, 0)", backup_module)
+        self.assertIn("require_openssl_version", backup_module)
+        # The recipient identity is the issuer DN + serial pair, not serial alone.
+        self.assertIn('"issuer": issuer', backup_module)
+        self.assertIn('_normalise_dn', backup_module)
+        # The DN is compared in its original order: reordering the RDN set would
+        # turn a different issuer into a match.
+        normalise_dn = backup_module[backup_module.index("def _normalise_dn"):backup_module.index("def validate_recipient_cert")]
+        self.assertNotIn("sorted(", normalise_dn)
+        self.assertIn('",".join(parts)', normalise_dn)
+        self.assertIn('lines[index + 1].startswith("serialNumber:")', backup_module)
+        # Durability is proven, never assumed: fsync errors abort the backup.
+        self.assertIn("could not be flushed to disk", backup_module)
+        fsync_dir = backup_module[backup_module.index("def _fsync_dir"):backup_module.index("def _dir_policy_violation")]
+        self.assertNotIn("pass", fsync_dir)
+        self.assertIn("raise BackupError", fsync_dir)
+        # A backup is only published after the ciphertext was flushed.
+        finalize = backup_module[backup_module.index("def _finalize_encrypted_backup"):]
+        self.assertLess(finalize.index("_fsync_file"), finalize.index("os.link"))
+        self.assertIn("_discard_incomplete_backup", finalize)
+        self.assertNotIn("INDTKP_BACKUP_PRIVATE_KEY", script + service + installer)
+        self.assertIn("INDTKP_BACKUP_RECIPIENT", script)
+        self.assertIn("INDTKP_BACKUP_DIR", script)
+
+        # Installer provisions the root-only directory and validates the public
+        # certificate (and never generates or copies a private key).
+        self.assertIn('BACKUP_DIR=/var/backups/indtkp', installer)
+        self.assertIn('BACKUP_RECIPIENT=/etc/indtkp-backup-recipient.pem', installer)
+        self.assertIn('install -d -o root -g root -m 0700 "$BACKUP_DIR"', installer)
+        self.assertIn('openssl x509 -in "$BACKUP_RECIPIENT" -noout -checkend 0', installer)
+        self.assertNotIn("genpkey", installer)
+        self.assertNotIn("keyout", installer)
+
+        # The documented key-pair command must produce a passphrase-protected
+        # private key and must never accept a passphrase on the command line.
+        docs = (root / "docs" / "indtkp-vps.md").read_text(encoding="utf-8")
+        key_section = docs[docs.index("### Anahtar üretimi ve kurulumu"):docs.index("### Saklama ve bütünlük")]
+        command_start = key_section.index("openssl req -x509")
+        command = key_section[command_start:key_section.index("```", command_start)]
+        self.assertIn("-keyout indtkp-backup-key.pem", command)
+        self.assertNotIn("-nodes", command)
+        self.assertNotIn("-passout", command)
+        self.assertNotIn("-passin", command)
+        self.assertIn("OpenSSL 3.0", docs)
+        self.assertIn("parola", key_section.lower())
+
     def test_update_is_credential_helper_free_and_journal_precedes_switch(self):
         root = Path(__file__).resolve().parents[1]
         script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")

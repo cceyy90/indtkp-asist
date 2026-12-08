@@ -68,13 +68,91 @@ Telegram bot süreci GitHub PAT'ını almaz. Root updater token dosyasını yaln
 
 İlk `/tokenyenile` Telegram'dan mümkün değildir: bot kapalıyken Telegram mesajını alacak güvenilir listener yoktur. İlk private-repo klonu ve ilk root-owned token kurulumu için tek seferlik SSH/console veya user-data/cloud-init provisioning gerekir. Sonraki token değişimleri ve normal kod güncellemeleri Telegram'dan yapılır; SSH ve sağlayıcı paneli gerekmez. Yeni VPS oluşturma, ağ/SSH anahtarını verme ve kurtarma gibi sağlayıcı işlemleri yine sağlayıcının API/panel/console imkanına bağlıdır; bunu uygulama kurulum betiği ortadan kaldıramaz. Paneli azaltmak için cloud-init/IaC varsa kullan; aksi hâlde yalnız sunucuyu oluşturup SSH anahtarı tanımlamak için paneli kullan.
 
+## Şifreli kalıcı veri yedeği
+
+`/guncelle` her seferinde, cursor checkpoint'i doğrulanıp eski servis kontrollü biçimde durdurulduktan **sonra** ve `current` symlink'i yeni release'e geçirilmeden **önce** kalıcı verilerin şifreli bir kopyasını alır. Kapsam yalnızca şu dört dosyadır:
+
+- `/etc/indtkp.env`
+- `/etc/indtkp.github.env`
+- `/etc/indtkp/config.json`
+- `/etc/indtkp/product_watches.json`
+
+Dosyaların içeriği, sahibi, grubu ve izin modu arşivde saklanır. Dört dosyadan biri eksik, okunamaz veya arşive eksik girmişse güncelleme **ilerlemez**: eski release seçili kalır, eski servis yeniden başlatılır, sonuç Telegram'a başarısız olarak bildirilir. Yedek, release geçişini denetleyen bir ön koşuldur; sessizce atlanmaz.
+
+### Şifreleme modeli
+
+- Şifreleme **açık anahtarlıdır** (OpenSSL CMS, AES-256-GCM). VPS'te yalnızca herkese açık alıcı sertifikası bulunur.
+- **Özel anahtar VPS'e asla kopyalanmaz.** Yedeği açmak için özel anahtar kendi bilgisayarında (veya çevrimdışı bir ortamda) durur.
+- Bu nedenle şifreleme sonrası doğrulama, özel anahtar gerektirmeden yapılır: üretilen CMS zarfının ASN.1 yapısı eksiksiz ayrıştırılır, alıcı seri numarası doğrulanmış sertifikayla eşleştirilir ve şifre algoritmasının AES-256-GCM olduğu kontrol edilir. Kriptografik olarak çözülebilirlik yalnızca özel anahtarın bulunduğu makinede kanıtlanabilir; bu yüzden operatörün ara sıra bir yedeği gerçekten açabildiğini doğrulaması önerilir.
+- Açık metin arşiv yalnızca saniyeler boyunca yaşar: systemd'nin root'a özel tmpfs dizininde (`/run/indtkp-update`, `0700`) tutulur, başarı/hata durumunda hemen silinir ve süreç kesilse bile birim durduğunda tmpfs ile birlikte yok olur.
+
+### Gereken OpenSSL sürümü
+
+- **OpenSSL 3.0 veya üzeri zorunludur.** CMS içinde AES-256-GCM (`AuthEnvelopedData`) desteği OpenSSL 3.0 ile geldi; 1.1.1 ve öncesi `openssl cms -encrypt` çağrısında AEAD şifrelerini reddeder.
+- Ubuntu 22.04 ve 24.04 varsayılan olarak uygun sürümü getirir (`openssl version` ile kontrol et).
+- `deploy/install.sh` bu kontrolü yapar: sürüm 3.0'dan eskiyse veya bilinmeyen bir TLS kütüphanesi (LibreSSL gibi) görürse açık hatayla durur. Updater da aynı kontrolü her çalıştırmada yapar; uygun olmayan sürümde yedek alınmaz ve release geçişi reddedilir.
+
+### Anahtar üretimi ve kurulumu (VPS dışında)
+
+Anahtar çiftini **VPS'te değil**, yedekleri saklayacağın kendi makinen/çevrimdışı ortamında üret. Özel anahtar **parola korumalı** üretilir; komut `-nodes` (parolasız) kullanmaz ve parolayı komut satırından/ortam değişkeninden almaz — parolayı yalnızca interaktif istemde, ekranda görünmeden girersin:
+
+```bash
+openssl req -x509 -newkey rsa:4096 -days 3650 -sha256 \
+  -subj "/CN=indtkp-backup" \
+  -keyout indtkp-backup-key.pem \
+  -out indtkp-backup-recipient.pem
+```
+
+- Komut iki kez `Enter PEM pass phrase:` istemi gösterir. Uzun ve benzersiz bir parola seç; parolayı özel anahtar dosyasından **ayrı** bir yerde (parola yöneticisi, donanım anahtarı) sakla.
+- `-nodes` / `-passout` / `-passin` kullanma: bunlar özel anahtarı parolasız bırakır ya da parolayı komut satırına, kabuk geçmişine ve loglara yazar.
+- `indtkp-backup-key.pem` özel anahtardır: yalnızca çevrimdışı/parola korumalı ortamda kalsın. **Hiçbir koşulda VPS'e kopyalama (`scp` dahil), Git deposuna ekleme, PR'a/sohbete yapıştırma veya `~/.ssh` benzeri yedeklenen dizinlerde tutma.** Özel anahtar kaybolursa eski yedekler açılamaz.
+- Yedeği açarken (`openssl cms -decrypt -inkey indtkp-backup-key.pem`) parola yine interaktif olarak sorulur; parolayı komut satırına yazma.
+- `indtkp-backup-recipient.pem` yalnızca açık sertifikadır ve VPS'e şu şekilde kurulur:
+
+```bash
+scp indtkp-backup-recipient.pem vps:/tmp/
+sudo install -o root -g root -m 0644 /tmp/indtkp-backup-recipient.pem /etc/indtkp-backup-recipient.pem
+rm -f /tmp/indtkp-backup-recipient.pem
+sudo openssl x509 -in /etc/indtkp-backup-recipient.pem -noout -fingerprint -sha256
+```
+
+Yerel makinedeki parmak iziyle karşılaştır. `deploy/install.sh` bu dosyayı ve izinlerini doğrular; dosya yoksa kurulum uyarır ve bu durumda `/guncelle` release geçişini reddeder. Sertifika yoksa, bozuksa, süresi geçmişse, root'a ait değilse veya grup/dünya tarafından yazılabiliyorsa yedek alınmaz ve güncelleme durur.
+
+Sertifikayı yenilerken eski özel anahtarı **sakla**: eski yedekler yalnızca o anahtarla açılabilir.
+
+### Saklama ve bütünlük
+
+- Yedekler `/var/backups/indtkp` altında tutulur (`root:root`, `0700`). Bot kullanıcısı bu dizini okuyamaz veya yazamaz.
+- Bu sürümden **önce** kurulmuş bir birimin ilk güncellemesinde updater `/var/backups` dizinine yazamaz; o tek çalıştırmada yedek yine root'a özel `/opt/indtkp/.git/indtkp-backups` dizinine yazılır (bot yazamaz, `git status` etkilenmez). Tercih edilen yola dönmek için yeni birimin kurulması, yani `sudo bash /opt/indtkp/deploy/install.sh` çalıştırılması gerekir.
+- Dosya adı zaman damgası ve rastgele kimlik içerir: `indtkp-backup-YYYYMMDDTHHMMSSZ-<8 hex>.cms`. Var olan bir yedeğin üzerine yazılmaz.
+- Kalıcılık doğrulanır: şifreli dosya son isimle yayınlanmadan **önce** `fsync` edilir, yayınlandıktan ve manifest yazıldıktan sonra dizin `fsync` edilir. Bu adımlardan biri başarısızsa yarım kalan yedek silinir, yedek başarısız sayılır ve güncelleme durur; yani "başarılı" yanıtı yalnız disk kalıcılığı kanıtlandıktan sonra döner.
+- Zarfın doğru alıcıya gittiği yalnız seri numarasıyla değil, **alıcı issuer (DN) + seri numarası** çiftiyle doğrulanır; aynı seri numarasını taşıyan başka bir sertifika kabul edilmez.
+- Her yedeğin yanında `.manifest.json` bütünlük kaydı vardır: şifreli dosyanın SHA-256'sı, açık arşivin SHA-256'sı, alıcı sertifikanın issuer/seri numarası, OpenSSL sürümü ve her kaynak dosyanın yol + izin (uid/gid) + SHA-256 bilgisi. Manifest dosya içeriği taşımaz; sahip/grup adları ve boyutlar arşiv başlıklarında durur.
+- Bu aşamada otomatik retention/pruning yoktur; eski yedekler elle yönetilir. Yedekler yalnızca sunucuda durur, otomatik off-site aktarım yoktur; sunucunun kaybına karşı bu tek kopya yeterli değildir.
+- Bu sürümde otomatik geri yükleme (`/gerial`) **yoktur**.
+
+### Elle doğrulama ve açma (kendi makinen)
+
+```bash
+scp vps:/var/backups/indtkp/indtkp-backup-<zaman>-<id>.cms .
+openssl cms -decrypt -inform DER -in indtkp-backup-<zaman>-<id>.cms \
+  -inkey indtkp-backup-key.pem -out restored.tar
+tar -tvf restored.tar
+```
+
+`openssl cms -decrypt` özel anahtarın parolasını interaktif olarak sorar; parolayı komut satırına ekleme. Geri yükleme gerekiyorsa arşivdeki izin ve sahiplikleri koruyarak aç (`tar -xpf`) ve servisi yeniden başlat. Bu adım elle yapılır; bot tarafında otomatik bir geri yükleme akışı yoktur.
+
+### Test ve yerel deneme
+
+Updater şu ortam değişkenlerini dikkate alır: `INDTKP_BACKUP_DIR` (varsayılan `/var/backups/indtkp`), `INDTKP_BACKUP_RECIPIENT` (varsayılan `/etc/indtkp-backup-recipient.pem`), `INDTKP_BACKUP_WORK_DIR` (varsayılan `/run/indtkp-update`), `INDTKP_OPENSSL_BIN` (varsayılan `openssl`). Bunlar yalnızca test/yerel deneme içindir; üretimde varsayılanlar kullanılır.
+
 ## Güvenli güncelleme ve geri alma
 
 - Güncelleme öncesi config, Telegram secrets, ürün takipleri ve diğer kalıcı state `/etc/indtkp` altında; release içerikleri `/opt/indtkp/releases/<SHA>` altında ayrıdır. Güncellemeler `.venv`'i de release başına oluşturur.
-- Root updater yalnızca gerektiği kadar yazma alanına sahiptir (`/opt/indtkp`, `/etc/indtkp`, `/run/lock/indtkp`), `NoNewPrivileges`, kernel korumaları, daraltılmış capability set ve ağ aileleri ile çalışır. User bot için sudo izni yalnız sabit no-argument token-rotation launcher'ına verilmiştir.
+- Root updater yalnızca gerektiği kadar yazma alanına sahiptir (`/opt/indtkp`, `/etc/indtkp`, `/run/lock/indtkp`, `/var/backups/indtkp`), `NoNewPrivileges`, kernel korumaları, daraltılmış capability set ve ağ aileleri ile çalışır. User bot için sudo izni yalnız sabit no-argument token-rotation launcher'ına verilmiştir.
 - Güncelleme isteği ve atomik transaction journal kesinti boyunca diskte kalır. Açılışta Path unit pending request'i tekrar işler: symlink eski release'teyse eski servis hazır tutulur ve yarım aday iptal edilir; yeni release seçilmişse READY doğrulanır, başarısızsa eski symlink geri getirilip servis yeniden başlatılır. Sonuç, Telegram bağlantısı tekrar hazır olduğunda bildirilir.
 - Her güncelleme, botun değiştiremeyeceği root-owned `/run/lock/indtkp/update.lock` ile `/restart` ve `/tokenyenile` ile serileştirilir. systemd-tmpfiles kilit yolunu her açılışta kurar; `/restart` yalnız cursor kaydedip servisi yeniden başlatır, GitHub kodu çekmez.
-- Yeni release `--check` ön kontrolünden geçmezse veya `READY=1` bildirmezse etkin symlink değiştirilmez/geri alınır. SSH yedek komutu: `sudo bash /opt/indtkp/current/deploy/update.sh`.
+- Yeni release `--check` ön kontrolünden geçmezse, şifreli kalıcı veri yedeği alınamaz/doğrulanamazsa veya `READY=1` bildirmezse etkin symlink değiştirilmez/geri alınır. Yedek adımı checkpoint sonrası, servis durdurulmuşken ve release geçişinden önce çalışır. SSH yedek komutu: `sudo bash /opt/indtkp/current/deploy/update.sh`.
 - **İlk kurulum/bootstrap:** Henüz etkin release yoksa güncelleme komutunu çalıştırmayın. `docs/indtkp-vps.md` içindeki ilk kurulum yordamı (`deploy/install.sh`) başlangıç release'ini doğrudan kurar; ardından `sudo systemctl start indtkp.service` ile başlatın. Normal güncelleme ancak bu sürüm servis olarak çalışırken yapılır. Mevcut eski bir servis kapanış kanıtı (aynı systemd invocation'ına ait başarılı cursor günlüğü ve temiz drain) sağlayamıyorsa updater fail-closed davranır; bunu exit 0 varsayarak aşmayın. Böyle eski sistemlerde güncelleme öncesi operatör tarafından denetlenmiş, ayrıca planlanmış bir migration/bootstrap gerekir.
 - Servis `SIGTERM` aldığında dinlemeyi bırakır, devam eden işleri kısa süre boşaltır ve kaynak cursor'larını kalıcı config'e yazar; systemd daha sonra durdurabilir veya yeniden başlatabilir.
 - Hatalı kod sonrası önceki sürüme dönmek gerekirse, eski commit değeri `git -C /opt/indtkp reflog` ile bulunabilir. Normal kullanıcının bunu yapması beklenmez; update başarısızlığı çıktısını saklayıp yardım iste.
