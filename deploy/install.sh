@@ -47,6 +47,37 @@ cleanup_installer() {
 }
 trap cleanup_installer EXIT
 
+validate_release_access() {
+  local release=$1 bad_path
+  local path
+  for path in "$APP_DIR" "$RELEASES" "$release" "$release/.venv" "$release/.venv/bin"; do
+    if ! runuser -u "$SERVICE_USER" -- test -x "$path"; then
+      echo "Release directory is not traversable by $SERVICE_USER: $path" >&2
+      return 1
+    fi
+  done
+  if ! runuser -u "$SERVICE_USER" -- test -x "$release/.venv/bin/python"; then
+    echo "Release Python executable is not executable by $SERVICE_USER: $release/.venv/bin/python" >&2
+    return 1
+  fi
+  if ! bad_path=$(runuser -u "$SERVICE_USER" -- find "$release" -type d \( ! -readable -o ! -executable \) -print -quit); then
+    echo "Release tree cannot be traversed by $SERVICE_USER: $release" >&2
+    return 1
+  fi
+  if [[ -n "$bad_path" ]]; then
+    echo "Release directory is not traversable by $SERVICE_USER: $bad_path" >&2
+    return 1
+  fi
+  if ! bad_path=$(runuser -u "$SERVICE_USER" -- find "$release" -type f ! -readable -print -quit); then
+    echo "Release tree cannot be read by $SERVICE_USER: $release" >&2
+    return 1
+  fi
+  if [[ -n "$bad_path" ]]; then
+    echo "Release file is not readable by $SERVICE_USER: $bad_path" >&2
+    return 1
+  fi
+}
+
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   echo "Run as root: sudo bash $APP_DIR/deploy/install.sh" >&2
   exit 1
@@ -81,7 +112,12 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
   useradd --system --gid "$SERVICE_USER" --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
 
-mkdir -p "$STATE_DIR" "$RELEASES"
+mkdir -p "$STATE_DIR"
+# Release code must be traversable by the service account even when the caller
+# (e.g. converge) has a restrictive umask. Keep state directories outside this
+# scoped block so their existing explicit security modes remain unchanged.
+(umask 022; mkdir -p "$RELEASES")
+chmod 0755 "$RELEASES"
 chmod 0750 "$STATE_DIR"
 # Preflight diagnostics belong to root only; the bot user must not be able to
 # enter this directory, so it cannot remove or replace root-owned captures.
@@ -244,20 +280,27 @@ elif [[ -e "$RELEASE_DIR" || -L "$RELEASE_DIR" ]]; then
 fi
 if [[ ! -d "$RELEASE_DIR" ]]; then
   echo "Extracting release $SOURCE_REV..."
-  STAGE_DIR=$(mktemp -d "$RELEASES/.stage-install.XXXXXX")
-  # mktemp creates 0700; the release must stay traversable by the service user.
-  chmod 0755 "$STAGE_DIR"
-  if ! git -C "$APP_DIR" archive "$SOURCE_REV" | tar -x -C "$STAGE_DIR"; then
-    echo "Could not extract the verified release." >&2
-    exit 1
-  fi
-  python3 -m venv "$STAGE_DIR/.venv"
-  "$STAGE_DIR/.venv/bin/python" -m pip install --disable-pip-version-check --upgrade pip
-  "$STAGE_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -r "$STAGE_DIR/requirements.txt"
+  STAGE_DIR=$(umask 022; mktemp -d "$RELEASES/.stage-install.XXXXXX")
+  # The complete release build has a deliberately narrow umask scope. Do not
+  # change the installer's umask globally: secret and diagnostic temp files
+  # below retain their explicit 0600/0700 policies.
+  (
+    umask 022
+    # mktemp starts at 0700; release code must be traversable by indtkp.
+    chmod 0755 "$STAGE_DIR"
+    if ! git -C "$APP_DIR" archive "$SOURCE_REV" | tar -x -C "$STAGE_DIR"; then
+      echo "Could not extract the verified release." >&2
+      exit 1
+    fi
+    python3 -m venv "$STAGE_DIR/.venv"
+    "$STAGE_DIR/.venv/bin/python" -m pip install --disable-pip-version-check --upgrade pip
+    "$STAGE_DIR/.venv/bin/python" -m pip install --disable-pip-version-check -r "$STAGE_DIR/requirements.txt"
+  )
   chown -R root:root "$STAGE_DIR"
   mv -- "$STAGE_DIR" "$RELEASE_DIR"
   STAGE_DIR=""
 fi
+validate_release_access "$RELEASE_DIR"
 
 # Shared lock/config paths shipped by the verified release.
 install -o root -g root -m 0644 "$RELEASE_DIR/deploy/indtkp-tmpfiles.conf" /etc/tmpfiles.d/indtkp.conf

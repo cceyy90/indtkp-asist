@@ -62,7 +62,11 @@ if [[ -n "$(git -C "$APP_DIR" status --porcelain)" ]]; then
   exit 1
 fi
 
-mkdir -p "$STATE_DIR" "$RELEASES"
+mkdir -p "$STATE_DIR"
+# Release code is public to the service account; normalize only this code parent
+# and do not relax the inherited umask for state or temporary files.
+(umask 022; mkdir -p "$RELEASES")
+chmod 0755 "$RELEASES"
 LOCK_FILE=/run/lock/indtkp/update.lock
 if [[ -L /run/lock/indtkp || ! -d /run/lock/indtkp || -L "$LOCK_FILE" || ! -f "$LOCK_FILE" ]]; then
   echo "Refusing unsafe/missing shared maintenance lock: $LOCK_FILE" >&2
@@ -277,6 +281,36 @@ set_result() {
 cleanup_stage() {
   if [[ -n "$stage" && -d "$stage" && "$stage" == "$RELEASES"/.stage-* ]]; then
     rm -rf -- "$stage"
+  fi
+}
+
+validate_release_access() {
+  local release=$1 bad_path path
+  for path in "$APP_DIR" "$RELEASES" "$release" "$release/.venv" "$release/.venv/bin"; do
+    if ! runuser -u "$SERVICE_USER" -- test -x "$path"; then
+      echo "Release directory is not traversable by $SERVICE_USER: $path" >&2
+      return 1
+    fi
+  done
+  if ! runuser -u "$SERVICE_USER" -- test -x "$release/.venv/bin/python"; then
+    echo "Release Python executable is not executable by $SERVICE_USER: $release/.venv/bin/python" >&2
+    return 1
+  fi
+  if ! bad_path=$(runuser -u "$SERVICE_USER" -- find "$release" -type d \( ! -readable -o ! -executable \) -print -quit); then
+    echo "Release tree cannot be traversed by $SERVICE_USER: $release" >&2
+    return 1
+  fi
+  if [[ -n "$bad_path" ]]; then
+    echo "Release directory is not traversable by $SERVICE_USER: $bad_path" >&2
+    return 1
+  fi
+  if ! bad_path=$(runuser -u "$SERVICE_USER" -- find "$release" -type f ! -readable -print -quit); then
+    echo "Release tree cannot be read by $SERVICE_USER: $release" >&2
+    return 1
+  fi
+  if [[ -n "$bad_path" ]]; then
+    echo "Release file is not readable by $SERVICE_USER: $bad_path" >&2
+    return 1
   fi
 }
 
@@ -528,16 +562,22 @@ if [[ -e "$new_target" ]]; then
   fi
 fi
 if [[ "$reuse_candidate" != true ]]; then
-  mkdir -m 0755 "$stage"
-  if ! git -C "$APP_DIR" archive "$new_rev" | tar -x -C "$stage"; then
-    rollback_and_fail "Yeni kod release dizinine çıkarılamadı; etkin sürüm korunuyor."
+  # Keep 022 limited to code extraction and environment construction. The
+  # updater's request/backup/diagnostic files retain their explicit modes.
+  if ! (
+    umask 022
+    mkdir -m 0755 "$stage"
+    if ! git -C "$APP_DIR" archive "$new_rev" | tar -x -C "$stage"; then
+      exit 1
+    fi
+    python3 -m venv "$stage/.venv"
+    "$stage/.venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r "$stage/requirements.txt" >/dev/null
+  ); then
+    rollback_and_fail "Yeni kod release veya Python ortamı oluşturulamadı; etkin sürüm korunuyor."
   fi
-  if ! python3 -m venv "$stage/.venv"; then
-    rollback_and_fail "Yeni release için Python ortamı oluşturulamadı; etkin sürüm korunuyor."
-  fi
-  if ! "$stage/.venv/bin/python" -m pip install --disable-pip-version-check --no-cache-dir -r "$stage/requirements.txt" >/dev/null; then
-    rollback_and_fail "Yeni sürüm bağımlılıkları yüklenemedi; etkin sürüm korunuyor."
-  fi
+fi
+if ! validate_release_access "$stage"; then
+  rollback_and_fail "Yeni release ağacı indtkp kullanıcısı tarafından okunamıyor veya çalıştırılamıyor; etkin sürüm korunuyor."
 fi
 # Preflight captures live in a separate root-controlled directory, never under
 # the bot-writable state path, so the service user cannot delete or replace them.
