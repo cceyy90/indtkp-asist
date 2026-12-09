@@ -166,7 +166,10 @@ class VpsDeploymentTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         service = (root / "deploy" / "indtkp-update.service").read_text(encoding="utf-8")
         self.assertNotIn("EnvironmentFile=/etc/indtkp.github.env", service)
-        self.assertIn("CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE", service)
+        self.assertIn(
+            "CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID",
+            service,
+        )
         self.assertIn("NoNewPrivileges=true", service)
         self.assertIn("ReadWritePaths=/opt/indtkp /etc/indtkp /run/lock/indtkp", service)
         self.assertIn("LogsDirectory=indtkp-update", service)

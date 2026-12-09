@@ -26,7 +26,11 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE
+# CAP_SETUID/CAP_SETGID are required by validate_release_access(): runuser
+# drops to the service account via setuid(2)/setgid(2)/setgroups(2), and a
+# bounding set without them makes it fail with "cannot set groups", rolling
+# back every update. NoNewPrivileges and everything else stay unchanged.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID
 AmbientCapabilities=
 # Encrypted persistent-data backups (Phase 2) live in a root-only directory the
 # bot user can neither read nor write. The "-" keeps an upgrade from failing when

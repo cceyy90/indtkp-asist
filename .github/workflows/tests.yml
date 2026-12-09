@@ -21,6 +21,8 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
         run: python -m unittest discover -s tests -v
+      - name: Systemd sandbox runuser regresyon testi (root)
+        run: sudo "$(command -v python)" -m unittest discover -s tests -p "test_update_sandbox.py" -v
       - name: Depodaki config.json'ı doğrula
         env:
           API_ID: "12345678"
