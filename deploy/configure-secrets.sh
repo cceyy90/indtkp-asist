@@ -11,8 +11,18 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   echo "Run with sudo: sudo bash $0 [--replace]" >&2
   exit 1
 fi
-if [[ ! -x "$APP_DIR/.venv/bin/python" ]]; then
-  echo "Missing $APP_DIR/.venv. Run deploy/install.sh first." >&2
+# The installer never creates a virtualenv in the Git checkout; each release has
+# its own (.venv). Prefer the release this copy belongs to, then the active one.
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+RELEASE_ROOT=""
+if [[ -x "$SCRIPT_DIR/../.venv/bin/python" && -f "$SCRIPT_DIR/../generate_session.py" ]]; then
+  RELEASE_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
+elif [[ -x "$APP_DIR/current/.venv/bin/python" && -f "$APP_DIR/current/generate_session.py" ]]; then
+  RELEASE_ROOT=$(readlink -f "$APP_DIR/current")
+fi
+if [[ -z "$RELEASE_ROOT" ]]; then
+  echo "No installed release environment found under $APP_DIR/releases." >&2
+  echo "Run the installer first: sudo bash $APP_DIR/deploy/install.sh" >&2
   exit 1
 fi
 replace=false
@@ -20,7 +30,7 @@ if [[ ${1:-} == --replace ]]; then replace=true; fi
 if [[ -e "$ENV_FILE" && "$replace" != true ]]; then
   if grep -q '^SESSION_STRING=.' "$ENV_FILE"; then
     echo "$ENV_FILE already has a Telegram session; leaving existing secrets unchanged."
-    echo "To replace them deliberately: sudo bash $APP_DIR/deploy/configure-secrets.sh --replace"
+    echo "To replace them deliberately: sudo bash $APP_DIR/current/deploy/configure-secrets.sh --replace"
     exit 0
   fi
   echo "$ENV_FILE exists but has no SESSION_STRING; use --replace to reconfigure credentials." >&2
@@ -62,8 +72,8 @@ chmod 0640 "$tmp_env"
 
 # Telegram OTP / two-step password are entered interactively. The session string
 # is written directly to the protected env file and is never printed to terminal.
-API_ID="$api_id" API_HASH="$api_hash" "$APP_DIR/.venv/bin/python" \
-  "$APP_DIR/generate_session.py" --write-env "$tmp_env"
+API_ID="$api_id" API_HASH="$api_hash" "$RELEASE_ROOT/.venv/bin/python" \
+  "$RELEASE_ROOT/generate_session.py" --write-env "$tmp_env"
 chown root:"$SERVICE_USER" "$tmp_env"
 chmod 0640 "$tmp_env"
 install -o root -g "$SERVICE_USER" -m 0640 "$tmp_env" "$ENV_FILE"

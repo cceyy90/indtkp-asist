@@ -27,7 +27,7 @@ Bu, GitHub hesabının parolası değildir.
    sudo bash /opt/indtkp/deploy/install.sh
    ```
 
-   Klonlama sırasında GitHub kullanıcı adı sorulursa GitHub kullanıcı adını; parola sorulursa **Fine-grained PAT'ı** yaz. Parola terminalde görünmez. PAT'ı komuta veya URL'ye ekleme.
+   Klonlama sırasında GitHub kullanıcı adı sorulursa GitHub kullanıcı adını; parola sorulursa **Fine-grained PAT'ı** yaz. Parola terminalde görünmez. PAT'ı komuta veya URL'ye ekleme. Kurulum betiği `origin/main`'i fetch edip yalnız o commit'ten kurulum yapar; istemde PAT'ı yeniden isteyebilir ve fetch başarısız olursa hiçbir şey kurmadan durur.
 4. Kurulum betiği sırayla Telegram `API_ID`, `API_HASH`, gerekiyorsa bildirim botu token'ı ve Telegram giriş bilgilerini ister. Telegram giriş kodu ve varsa iki aşamalı doğrulama parolasını yalnızca bu güvenilir VPS terminaline gir. Ardından kurucu, aynı GitHub PAT'ını ikinci kez gizli istemde alır ve `main` salt-okunur erişimini doğrular. PAT, root korumalı dosyaya kaydedilir; botun Telegram süreci bu PAT'ı almaz.
 5. Kurulum bittiğinde `indtkp` servisi çalışır. Telegram'da `/durum` ile bağlantıyı kontrol et. Kurulum veya kimlik doğrulama başarısızsa tekrar denemeden önce terminaldeki hata mesajını incele; gizli değerleri kimseye gönderme.
 
@@ -40,6 +40,8 @@ Bu, GitHub hesabının parolası değildir.
 - **`/tokenyenile`** — Yalnız yetkili adminin botla yaptığı **özel sohbette** gönder. Bot hazır olduğunu söyledikten sonra yeni Fine-grained PAT'ı ayrı, tek mesaj olarak gönder. 5 dakika içinde gönderilmelidir. Bot önce mesajı silmeyi dener, erişim veya Telegram sınırlamaları nedeniyle silme garanti değildir. Token mesajı sohbet geçmişinde, bildirim önizlemesinde veya başka cihazlarda kalabilir; bunu gizli bilgi gibi koru. Başarısız doğrulamada eski token korunur. Yeni token doğrulandıktan sonra GitHub'da eski token'ı iptal etmeden önce `/guncelle` ile yeni token'ı sınayabilirsin.
 
 Güncelleme, yeniden başlatma ve token değişimi aynı bakım kilidiyle çakışmaya karşı korunur. İşlem sürerken yeniden komut gönderme; botun sonucunu bekle.
+
+Systemd birimlerini veya helper'ları yenilemek için etkin release'in kurucusunu çalıştır: `sudo bash /opt/indtkp/current/deploy/install.sh`. Bu komut da yalnız doğrulanmış GitHub `main` dosyalarını kurar ve çalışan release'i kendiliğinden değiştirmez. Bu düzeltmeden önce kurulmuş bir sunucuda ilk geçiş için [VPS kılavuzundaki](indtkp-vps.md) "Bu değişiklikten önce kurulmuş sunucu" yordamını kullan.
 
 ## Yedek: saklanacak üç dosya
 

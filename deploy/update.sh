@@ -34,14 +34,14 @@ STATE_WRITER="$APP_DIR/current/updateflow.py"
 ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 MODE=${1:-manual}
 if [[ "$MODE" != manual && "$MODE" != --telegram ]]; then
-  echo "Usage: bash $APP_DIR/deploy/update.sh [--telegram]" >&2
+  echo "Usage: bash $APP_DIR/current/deploy/update.sh [--telegram]" >&2
   exit 2
 fi
 telegram=false
 [[ "$MODE" == --telegram ]] && telegram=true
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  echo "Run with sudo: sudo bash $APP_DIR/deploy/update.sh" >&2
+  echo "Run with sudo: sudo bash $APP_DIR/current/deploy/update.sh" >&2
   exit 1
 fi
 if [[ ! -d "$APP_DIR/.git" || ! -s "$ENV_FILE" || ! -x "$ASKPASS" ]]; then
@@ -49,7 +49,7 @@ if [[ ! -d "$APP_DIR/.git" || ! -s "$ENV_FILE" || ! -x "$ASKPASS" ]]; then
   exit 1
 fi
 if [[ ! -L "$CURRENT" || ! -d "$RELEASES" ]]; then
-  echo "Release layout is not installed; run deploy/install.sh first." >&2
+  echo "Release layout is not installed; run deploy/install.sh from the Git checkout first." >&2
   exit 1
 fi
 remote=$(git -C "$APP_DIR" remote get-url origin)
@@ -354,6 +354,11 @@ restore_service_if_interrupted() {
     echo "$recovery_error" >&2
     set_result failed "$recovery_error"
     (( exit_code != 0 )) || exit_code=1
+  elif (( recovery_restored )) && [[ "$telegram" != true ]]; then
+    # A manual/SSH run has no request to report to. The old release is running
+    # again, so drop the journal instead of alarming the next run.
+    rm -f -- "$TRANSACTION_FILE" || echo "Kesintiye uğrayan güncelleme transaction kaydı temizlenemedi." >&2
+    (( exit_code != 0 )) || exit_code=1
   elif (( recovery_restored )) && [[ "$telegram" == true && -n "$request_id" ]]; then
     # Publish the terminal result before clearing the request and transaction.
     # If the status write fails, leave both for the existing recovery path.
@@ -395,7 +400,12 @@ except Exception:
     raise SystemExit(1)
 PY
   )
-  if (( ${#txn_fields[@]} != 4 )) || [[ "${txn_fields[0]}" != "$request_id" ]]; then
+  # A Telegram run must match its queued request. A manual/SSH journal (for
+  # example the one-time --converge transition) carries no request id and is
+  # accepted on its own structural validation, so an interrupted switch is never
+  # mistaken for "nothing to recover".
+  if (( ${#txn_fields[@]} != 4 )) || \
+    { [[ "$telegram" == true ]] && [[ "${txn_fields[0]}" != "$request_id" ]]; }; then
     set_result failed "Önceki güncelleme işleminin journal'ı okunamadı; otomatik release değişikliği yapılmadı. SSH ile kurtarma kontrolü gerekli."
     remove_active_request
     echo "Invalid update transaction journal; active release left untouched." >&2
@@ -433,7 +443,7 @@ PY
     exit 0
   fi
   if [[ "$active" == "$txn_old" ]]; then
-    local msg="VPS kesintisi release geçişini yarıda bıraktı; önceki sürüm etkin bırakıldı. /guncelle ile yeniden deneyin."
+    local msg="VPS kesintisi release geçişini yarıda bıraktı; önceki sürüm etkin bırakıldı. Güncellemeyi yeniden çalıştırın (/guncelle ya da SSH)."
     if ! systemctl is-active --quiet "$SERVICE"; then
       systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
       if ! systemctl restart "$SERVICE"; then
@@ -454,9 +464,7 @@ PY
   exit 1
 }
 
-if [[ "$telegram" == true ]]; then
-  recover_interrupted_switch
-fi
+recover_interrupted_switch
 if [[ ! -s "$TOKEN_FILE" || -L "$TOKEN_FILE" || $(stat -c '%u:%g:%a' "$TOKEN_FILE" 2>/dev/null || true) != "0:0:600" ]]; then
   set_result failed "GitHub token dosyası eksik veya güvenli izinlerde değil; etkin release değişmedi. SSH ya da Telegram /tokenyenile ile düzeltin."
   remove_active_request
@@ -602,10 +610,15 @@ fi
 stage=""
 candidate_created=1
 STATE_WRITER="$new_target/updateflow.py"
-if [[ "$telegram" == true ]]; then
-  if ! python3 - "$TRANSACTION_FILE" "$request_id" "$old_target" "$new_target" "$new_rev" <<'PY'
+# The journal is written for manual/SSH runs as well. A power loss right after
+# the atomic switch leaves no process to run the EXIT handler, so the next
+# updater invocation must be able to verify the switched release or roll it
+# back instead of reporting "already up to date". Telegram runs keep their own
+# request id; manual runs use the generated checkpoint id.
+if ! python3 - "$TRANSACTION_FILE" "$checkpoint_id" "$old_target" "$new_target" "$new_rev" "$new_target" <<'PY'
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[6])
 from updateflow import _atomic_json
 _atomic_json(Path(sys.argv[1]), {
     "request_id": sys.argv[2],
@@ -614,9 +627,8 @@ _atomic_json(Path(sys.argv[1]), {
     "new_rev": sys.argv[5],
 })
 PY
-  then
-    rollback_and_fail "Güncelleme recovery journal'ı güvenli yazılamadı; etkin sürüm korunuyor."
-  fi
+then
+  rollback_and_fail "Güncelleme recovery journal'ı güvenli yazılamadı; etkin sürüm korunuyor."
 fi
 if ! systemctl is-active --quiet "$SERVICE"; then
   rollback_and_fail "Eski servis aktif değil; checkpoint doğrulanmadan release geçişi yapılmadı."

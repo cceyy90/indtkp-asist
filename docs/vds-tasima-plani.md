@@ -564,8 +564,8 @@ Actions'ı sonradan kapatma adımı **yok**; kapalı kalır. Cloudflare Worker e
 **Kod güncelleme akışı ("GitHub'da düzelt → VPS'te çek"):**
 
 ```bash
-# indtkp için hazır ve doğrulamalı güncelleme aracı:
-sudo bash /opt/indtkp/deploy/update.sh
+# indtkp için hazır ve doğrulamalı güncelleme aracı (etkin release üzerinden):
+sudo bash /opt/indtkp/current/deploy/update.sh
 ```
 
 Bu araç `main` dalını çeker, önceki commit'i saklar, config/secrets kontrolü yapar ve
