@@ -255,11 +255,18 @@ def verify_legacy_shutdown_evidence(
     hard rejection even though those versions subsequently exit with status zero.
     The caller must fetch logs for the captured systemd InvocationID and supply
     the stop/exit facts; missing or incomplete evidence fails closed.
+
+    Exit acceptance is intentionally narrow: a clean exit (CLD_EXITED/0) is
+    accepted, and a systemd stop kill (CLD_KILLED SIGTERM/SIGKILL) is accepted
+    only together with the positive cursor-saved log and no drain/failure
+    markers. Other exits/crashes remain a hard rejection.
     """
     text = str(journal_text or "")
     if not legacy_confirmed:
         return False
-    if not stop_succeeded or not unit_inactive or main_code != 1 or main_status != 0:
+    clean_exit = (main_code == 1 and main_status == 0)
+    killed_by_stop = (main_code == 2 and main_status in (9, 15))
+    if not stop_succeeded or not unit_inactive or not (clean_exit or killed_by_stop):
         return False
     if "Restart cursor kaydedildi:" not in text:
         return False

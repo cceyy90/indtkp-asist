@@ -413,15 +413,22 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("watch_update_checkpoint_requests", legacy_fn)
 
         # verify_legacy_shutdown_evidence() only exists in the new candidate
-        # release's updateflow.py; importing updateflow from $old_target or cwd
-        # raises AttributeError during converge from a legacy checkout/release.
+        # release's updateflow.py. Load it by explicit file path so a stale
+        # checkout cwd or an ambient/old-release updateflow.py can never be
+        # imported instead. Import/load errors must be diagnosed, not treated as
+        # legacy-shutdown success.
         fallback_start = script.index("elif [[ \"$checkpoint_status\" != succeeded ]]; then")
         fallback_end = script.index("\nfi\n", fallback_start) + 4
         fallback_block = script[fallback_start:fallback_end]
         self.assertNotIn("old_target", fallback_block)
         self.assertNotIn("PYTHONPATH=", fallback_block)
         self.assertIn('"$new_target"', fallback_block)
-        self.assertIn("sys.path.insert(0, sys.argv[6])", fallback_block)
+        self.assertIn("importlib.util.spec_from_file_location", fallback_block)
+        self.assertIn('os.path.join(target, "updateflow.py")', fallback_block)
+        self.assertNotIn("sys.path.insert", fallback_block)
+        self.assertIn("LEGACY_VERIFY_IMPORT_ERROR", fallback_block)
+        self.assertIn("LEGACY_VERIFY_RUNTIME_ERROR", fallback_block)
+        self.assertIn("verify_rc=$?", fallback_block)
 
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -553,6 +560,347 @@ class VpsDeploymentTest(unittest.TestCase):
             self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "active")
             self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", rollback_file.read_text(encoding="utf-8"))
 
+    def test_real_vps_converge_legacy_fallback_is_safe_and_diagnosed(self):
+        """Real-VPS transition: old running release lacks the helper and watcher;
+        the new candidate is the only trusted helper source.
+
+        Exercises the real update.sh fallback block as a subprocess with temp
+        release dirs and fake systemd/journal tools. Covers: legacy no-checkpoint
+        service, explicit candidate helper loading, stale cwd/old-release shadowing,
+        successful verification, missing/wrong journal evidence rollback, and
+        explicit import-error diagnosis.
+        """
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+        install = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+        # Installer must hand the transition to the verified new release updater.
+        self.assertIn('bash "$RELEASE_DIR/deploy/update.sh"', install)
+
+        # The installer prepares the verified new release from git archive (real subprocess).
+        verified = Path(tempfile.mkdtemp())
+        try:
+            subprocess.run(
+                ["bash", "-lc", f'git -C "{root}" archive HEAD | tar -x -C "{verified}"'],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertTrue((verified / "updateflow.py").is_file())
+            self.assertIn("def verify_legacy_shutdown_evidence",
+                          (verified / "updateflow.py").read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(verified, ignore_errors=True)
+
+        # Reuse checks must reject incomplete candidates (bot.py+venv alone is not enough).
+        self.assertIn('-f "$RELEASE_DIR/updateflow.py"', install)
+        self.assertIn('-f "$RELEASE_DIR/backup.py"', install)
+        self.assertIn('-f "$RELEASE_DIR/deploy/update.sh"', install)
+        self.assertIn('-f "$new_target/updateflow.py"', script)
+        self.assertIn('-f "$new_target/backup.py"', script)
+        self.assertIn('-f "$new_target/deploy/update.sh"', script)
+
+        legacy_fn_start = script.index("legacy_service_invocation() {")
+        legacy_fn = script[legacy_fn_start:script.index("\n}\n", legacy_fn_start) + 3]
+        fallback_start = script.index("elif [[ \"$checkpoint_status\" != succeeded ]]; then")
+        fallback_end = script.index("\nfi\n", fallback_start) + 4
+        fallback_block = script[fallback_start:fallback_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            old_target = work / "releases" / "oldrev"
+            new_target = work / "releases" / "newrev"
+            stubs = work / "stubs"
+            proc_root = work / "proc" / "4242"
+            cwd_dir = work / "cwd"
+            old_target.mkdir(parents=True)
+            new_target.mkdir(parents=True)
+            stubs.mkdir()
+            proc_root.mkdir(parents=True)
+            cwd_dir.mkdir()
+            (proc_root / "cwd").symlink_to(old_target)
+
+            # Old active release: legacy lifecycle (no watcher) and an old
+            # updateflow.py that predates verify_legacy_shutdown_evidence.
+            (old_target / "lifecycle.py").write_text(
+                "# legacy lifecycle without checkpoint watcher\n", encoding="utf-8")
+            (old_target / "updateflow.py").write_text(
+                "# legacy updateflow without verify_legacy_shutdown_evidence\n", encoding="utf-8")
+            # New verified release carries the real helper.
+            shutil.copyfile(root / "updateflow.py", new_target / "updateflow.py")
+            # A stale checkout copy in cwd must never be imported.
+            (cwd_dir / "updateflow.py").write_text(
+                "# stale checkout updateflow without verify_legacy_shutdown_evidence\n", encoding="utf-8")
+
+            journal_file = work / "journal.txt"
+            state_file = work / "service.state"
+            rollback_file = work / "rollback.msg"
+            invocation = "0123456789abcdef0123456789abcdef"
+
+            (stubs / "systemctl").write_text(
+                "#!/bin/sh\n"
+                "cmd=${1:-}\n"
+                'case "$cmd" in\n'
+                '  show)\n'
+                '    case "$*" in\n'
+                '      *MainPID*) echo 4242 ;;\n'
+                f'      *InvocationID*) echo "{invocation}" ;;\n'
+                '      *ExecMainCode*) echo 1 ;;\n'
+                '      *ExecMainStatus*) echo 0 ;;\n'
+                '    esac\n'
+                '    exit 0 ;;\n'
+                '  stop)\n'
+                f'    echo inactive > "{state_file}"\n'
+                '    exit 0 ;;\n'
+                '  is-active)\n'
+                f'    [ "$(cat "{state_file}")" = active ] && exit 0 || exit 1 ;;\n'
+                'esac\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            (stubs / "journalctl").write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                f'  *"_SYSTEMD_INVOCATION_ID={invocation}"*) cat "{journal_file}" ;;\n'
+                '  *--sync*) exit 0 ;;\n'
+                'esac\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            (stubs / "systemctl").chmod(0o755)
+            (stubs / "journalctl").chmod(0o755)
+
+            harness = work / "run_fallback.sh"
+            harness.write_text(
+                "\n".join([
+                    "set -euo pipefail",
+                    'SERVICE=indtkp.service',
+                    f'PROC_ROOT="{work / "proc"}"',
+                    f'old_target="{old_target}"',
+                    f'new_target="{new_target}"',
+                    'checkpoint_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+                    'checkpoint_status="timeout"',
+                    'service_stopped=0',
+                    'legacy_log=""',
+                    f'rollback_and_fail() {{ printf "%s\\n" "$1" > "{rollback_file}"; exit 1; }}',
+                    legacy_fn,
+                    "if false; then :;",
+                    fallback_block,
+                    'printf "status=%s\\n" "$checkpoint_status"',
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+
+            base_env = dict(os.environ)
+            base_env["PATH"] = f"{stubs}:{base_env.get('PATH', '')}"
+            # Ambient PYTHONPATH pointing at the old release must not shadow the candidate.
+            base_env["PYTHONPATH"] = str(old_target)
+
+            # 0) Checkpoint flow works: when the old service acks the checkpoint,
+            #    the legacy fallback is never taken and the service is not stopped.
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("", encoding="utf-8")
+            rollback_file.unlink(missing_ok=True)
+            no_legacy_harness = work / "run_checkpoint_success.sh"
+            no_legacy_harness.write_text(
+                "\n".join([
+                    "set -euo pipefail",
+                    'SERVICE=indtkp.service',
+                    f'PROC_ROOT="{work / "proc"}"',
+                    f'old_target="{old_target}"',
+                    f'new_target="{new_target}"',
+                    'checkpoint_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+                    'checkpoint_status="succeeded"',
+                    'service_stopped=0',
+                    'legacy_log=""',
+                    f'rollback_and_fail() {{ printf "%s\\n" "$1" > "{rollback_file}"; exit 1; }}',
+                    legacy_fn,
+                    "if false; then :;",
+                    fallback_block,
+                    'printf "status=%s stopped=%s\\n" "$checkpoint_status" "$service_stopped"',
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            cp_ok = subprocess.run(
+                ["bash", str(no_legacy_harness)], capture_output=True, text=True, env=base_env, cwd=cwd_dir,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
+            self.assertIn("status=succeeded", cp_ok.stdout)
+            self.assertIn("stopped=0", cp_ok.stdout)
+            self.assertFalse(rollback_file.exists())
+
+            # 1) Clean legacy shutdown with positive cursor evidence succeeds via
+            #    the candidate's updateflow.py (even with stale cwd/PYTHONPATH).
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            accepted = subprocess.run(
+                ["bash", str(harness)], capture_output=True, text=True, env=base_env, cwd=cwd_dir,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertIn("status=succeeded", accepted.stdout)
+            self.assertNotIn("AttributeError", accepted.stderr)
+            self.assertNotIn("ImportError", accepted.stderr)
+            self.assertNotIn("LEGACY_VERIFY_IMPORT_ERROR", accepted.stderr)
+            self.assertFalse(rollback_file.exists())
+
+            # 2) A watcher-capable old service must fail closed (no stop, no
+            #    legacy fallback) when no correlated ack arrives.
+            rollback_file.unlink(missing_ok=True)
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            (old_target / "lifecycle.py").write_text(
+                "def watch_update_checkpoint_requests(): pass\n", encoding="utf-8")
+            watcher_res = subprocess.run(
+                ["bash", str(harness)], capture_output=True, text=True, env=base_env, cwd=cwd_dir,
+            )
+            self.assertNotEqual(watcher_res.returncode, 0)
+            self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "active")
+            self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", rollback_file.read_text(encoding="utf-8"))
+            # Restore legacy lifecycle for the remaining legacy-fallback checks.
+            (old_target / "lifecycle.py").write_text(
+                "# legacy lifecycle without checkpoint watcher\n", encoding="utf-8")
+
+            # 3) Missing/wrong journal evidence fails closed and restarts old service.
+            for bad_journal in (
+                "",
+                "Restart drain 6s doldu — 1 uçuş + 0 poll görevi kaldı.\nRestart cursor kaydedildi: cursor\n",
+                "Restart cursor kaydı başarısız: disk\n",
+                "Restart cursor kaydedildi: cursor\nSuppressed 2 messages\n",
+            ):
+                with self.subTest(journal=bad_journal):
+                    rollback_file.unlink(missing_ok=True)
+                    state_file.write_text("active\n", encoding="utf-8")
+                    journal_file.write_text(bad_journal, encoding="utf-8")
+                    rejected = subprocess.run(
+                        ["bash", str(harness)], capture_output=True, text=True, env=base_env, cwd=cwd_dir,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertNotIn("LEGACY_VERIFY_IMPORT_ERROR", rejected.stderr)
+                    self.assertTrue(rollback_file.exists())
+                    self.assertIn(
+                        "Legacy kapanışında drain/cursor başarısı invocation-scoped journal kanıtıyla doğrulanamadı",
+                        rollback_file.read_text(encoding="utf-8"),
+                    )
+
+            # 1b) SIGKILL after cursor save is accepted (disconnect hung, systemd
+            #     enforced stop timeout) — cursor proof is the safety boundary.
+            rollback_file.unlink(missing_ok=True)
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            kill_stub = stubs / "systemctl.kill"
+            kill_stub.write_text(
+                "#!/bin/sh\n"
+                "cmd=${1:-}\n"
+                'case "$cmd" in\n'
+                '  show)\n'
+                '    case "$*" in\n'
+                '      *MainPID*) echo 4242 ;;\n'
+                f'      *InvocationID*) echo "{invocation}" ;;\n'
+                '      *ExecMainCode*) echo 2 ;;\n'
+                '      *ExecMainStatus*) echo 9 ;;\n'
+                '    esac\n'
+                '    exit 0 ;;\n'
+                '  stop)\n'
+                f'    echo inactive > "{state_file}"\n'
+                '    exit 0 ;;\n'
+                '  is-active)\n'
+                f'    [ "$(cat "{state_file}")" = active ] && exit 0 || exit 1 ;;\n'
+                'esac\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            kill_stub.chmod(0o755)
+            kill_env = dict(base_env)
+            kill_env["PATH"] = f"{stubs}:{kill_env.get('PATH', '')}"
+            # Use the kill stub by putting a wrapper first on PATH.
+            kill_dir = work / "killstubs"
+            kill_dir.mkdir()
+            (kill_dir / "systemctl").symlink_to(kill_stub)
+            (kill_dir / "journalctl").symlink_to(stubs / "journalctl")
+            kill_env["PATH"] = f"{kill_dir}:{base_env.get('PATH', '')}"
+            killed = subprocess.run(
+                ["bash", str(harness)], capture_output=True, text=True, env=kill_env, cwd=cwd_dir,
+            )
+            self.assertEqual(killed.returncode, 0, killed.stderr)
+            self.assertIn("status=succeeded", killed.stdout)
+            self.assertFalse(rollback_file.exists())
+
+            # 4) Broken candidate helper (missing function) is diagnosed explicitly;
+            #    it must NOT be treated as legacy-shutdown success.
+            rollback_file.unlink(missing_ok=True)
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            broken_target = work / "releases" / "brokenrev"
+            broken_target.mkdir()
+            (broken_target / "updateflow.py").write_text("# missing verify_legacy_shutdown_evidence\n", encoding="utf-8")
+            broken_harness = work / "run_fallback_broken.sh"
+            broken_harness.write_text(
+                "\n".join([
+                    "set -euo pipefail",
+                    'SERVICE=indtkp.service',
+                    f'PROC_ROOT="{work / "proc"}"',
+                    f'old_target="{old_target}"',
+                    f'new_target="{broken_target}"',
+                    'checkpoint_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+                    'checkpoint_status="timeout"',
+                    'service_stopped=0',
+                    'legacy_log=""',
+                    f'rollback_and_fail() {{ printf "%s\\n" "$1" > "{rollback_file}"; exit 1; }}',
+                    legacy_fn,
+                    "if false; then :;",
+                    fallback_block,
+                    'printf "status=%s\\n" "$checkpoint_status"',
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            broken = subprocess.run(
+                ["bash", str(broken_harness)], capture_output=True, text=True, env=base_env, cwd=cwd_dir,
+            )
+            self.assertNotEqual(broken.returncode, 0)
+            self.assertIn("LEGACY_VERIFY_IMPORT_ERROR", broken.stderr)
+            self.assertIn("AttributeError", broken.stderr)
+            self.assertNotIn("status=succeeded", broken.stdout)
+            self.assertTrue(rollback_file.exists())
+            self.assertIn("aday release içindeki updateflow.py doğrulanamadı/yüklenemedi", rollback_file.read_text(encoding="utf-8"))
+
+            # 4b) Missing updateflow.py file in candidate is diagnosed explicitly.
+            rollback_file.unlink(missing_ok=True)
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            missing_target = work / "releases" / "missingrev"
+            missing_target.mkdir()
+            # no updateflow.py at all
+            missing_harness = work / "run_fallback_missing.sh"
+            missing_harness.write_text(
+                "\n".join([
+                    "set -euo pipefail",
+                    'SERVICE=indtkp.service',
+                    f'PROC_ROOT="{work / "proc"}"',
+                    f'old_target="{old_target}"',
+                    f'new_target="{missing_target}"',
+                    'checkpoint_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+                    'checkpoint_status="timeout"',
+                    'service_stopped=0',
+                    'legacy_log=""',
+                    f'rollback_and_fail() {{ printf "%s\\n" "$1" > "{rollback_file}"; exit 1; }}',
+                    legacy_fn,
+                    "if false; then :;",
+                    fallback_block,
+                    'printf "status=%s\\n" "$checkpoint_status"',
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+            missing = subprocess.run(
+                ["bash", str(missing_harness)], capture_output=True, text=True, env=base_env, cwd=cwd_dir,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("LEGACY_VERIFY_IMPORT_ERROR", missing.stderr)
+            self.assertNotIn("status=succeeded", missing.stdout)
+            self.assertTrue(rollback_file.exists())
+            self.assertIn("aday release içindeki updateflow.py doğrulanamadı/yüklenemedi", rollback_file.read_text(encoding="utf-8"))
+
     def test_update_unit_file_name_matches_installed_unit(self):
         root = Path(__file__).resolve().parents[1]
         deploy = root / "deploy"
@@ -683,7 +1031,11 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertNotIn('if [[ "$telegram" == true ]]; then\n  recover_interrupted_switch', script)
         self.assertIn("\nrecover_interrupted_switch\n", script)
         self.assertIn('"$checkpoint_id" "$old_target" "$new_target" "$new_rev" "$new_target"', script)
-        self.assertIn("sys.path.insert(0, sys.argv[6])", script)
+        # Helper imports use explicit file-path loading (never sys.path search)
+        # so a stale cwd/old-release updateflow.py cannot be imported.
+        self.assertIn("importlib.util.spec_from_file_location", script)
+        self.assertIn('os.path.join(target, "updateflow.py")', script)
+        self.assertNotIn("sys.path.insert", script)
         # Recovery precedes the fetch and the "already up to date" shortcut, so a
         # crash after the switch can never be swallowed as a no-op update.
         self.assertLess(

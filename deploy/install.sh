@@ -229,7 +229,13 @@ fi
 
 # ---- Release tree from the verified commit ---------------------------------
 RELEASE_DIR="$RELEASES/$SOURCE_REV"
-if [[ -d "$RELEASE_DIR" && ! -L "$RELEASE_DIR" && -x "$RELEASE_DIR/.venv/bin/python" && -f "$RELEASE_DIR/bot.py" ]]; then
+if [[ -d "$RELEASE_DIR" && ! -L "$RELEASE_DIR" \
+      && -x "$RELEASE_DIR/.venv/bin/python" \
+      && -f "$RELEASE_DIR/bot.py" \
+      && -f "$RELEASE_DIR/updateflow.py" \
+      && -f "$RELEASE_DIR/backup.py" \
+      && -f "$RELEASE_DIR/deploy/update.sh" \
+      && -f "$RELEASE_DIR/deploy/install.sh" ]]; then
   echo "Reusing verified release tree: $RELEASE_DIR"
 elif [[ -e "$RELEASE_DIR" || -L "$RELEASE_DIR" ]]; then
   # Never install files out of a half-built or unexpected tree.
