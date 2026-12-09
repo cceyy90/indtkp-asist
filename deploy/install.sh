@@ -180,8 +180,12 @@ if [[ -s "$TOKEN_FILE" ]]; then
     exit 1
   fi
   # The PAT reaches Git only through this short-lived askpass helper; it is never
-  # placed in the remote URL, on a command line, or in Git output.
-  ASKPASS_TMP=$(mktemp /run/indtkp-install-askpass.XXXXXX)
+  # placed in the remote URL, on a command line, or in Git output. It is created
+  # under /root (root-only, executable filesystem) and kept 0700: /run is a
+  # noexec mount on the target VPS, so Git cannot execute an askpass helper
+  # placed there even with the right mode. The installer's EXIT trap removes it
+  # on every exit, success or failure.
+  ASKPASS_TMP=$(mktemp /root/indtkp-install-askpass.XXXXXX)
   cat >"$ASKPASS_TMP" <<'ASKPASS'
 #!/bin/sh
 case "${1:-}" in

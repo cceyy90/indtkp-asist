@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,129 @@ import preflight  # noqa: E402
 import startup  # noqa: E402
 import systemd_notify  # noqa: E402
 from generate_session import write_session_to_env  # noqa: E402
+
+
+def _run_installer_askpass_scenario(*, use_run_template=False, git_fail=False):
+    """Execute the installer's askpass/token-fetch block under a simulated VPS
+    mount policy: /run is a noexec mount (the kernel refuses to execute anything
+    on it, as on the target VPS) while the root home is root-only but
+    executable. The block and the installer's own EXIT-trap cleanup are
+    extracted verbatim from deploy/install.sh, so the real code is exercised.
+    """
+    root = Path(__file__).resolve().parents[1]
+    installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+    # The installer's cleanup function and EXIT trap, verbatim.
+    setup_start = installer.index('ASKPASS_TMP=""\nSTAGE_DIR=""\nSUDOERS_TMP=""\n')
+    setup_end = installer.index("\n", installer.index("trap cleanup_installer EXIT")) + 1
+    setup_block = installer[setup_start:setup_end]
+    # The token-verification askpass block, verbatim.
+    ask_start = installer.index("ASKPASS_TMP=$(mktemp")
+    ask_end = installer.index(
+        'rm -f -- "$ASKPASS_TMP"\n  ASKPASS_TMP=""\n  unset GH_READ_TOKEN', ask_start,
+    )
+    ask_end += len('rm -f -- "$ASKPASS_TMP"\n  ASKPASS_TMP=""\n  unset GH_READ_TOKEN')
+    ask_block = installer[ask_start:ask_end]
+    if use_run_template:
+        # Recreate the old /run placement against the simulated noexec mount.
+        ask_block = ask_block.replace("mktemp /root/", "mktemp /run/")
+
+    token = "ghp_test_fixture_token"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        stub_dir = work / "stubs"
+        stub_dir.mkdir()
+        real_mktemp = shutil.which("mktemp")
+        (stub_dir / "mktemp").write_text(
+            "#!/bin/sh\n"
+            "# Simulated VPS mount policy: templates under /run land on the\n"
+            "# noexec mount; templates under /root land on the executable,\n"
+            "# root-only home.\n"
+            "set -eu\n"
+            "template=${1:?}\n"
+            f'real="{real_mktemp}"\n'
+            'case "$template" in\n'
+            '  /run/*)  exec "$real" "$SIM_NOEXEC_DIR/$(basename "$template")" ;;\n'
+            '  /root/*) exec "$real" "$SIM_ROOT_HOME/$(basename "$template")" ;;\n'
+            '  *)       exec "$real" "$template" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        (stub_dir / "git").write_text(
+            "#!/bin/sh\n"
+            "# Emulates Git's HTTPS credential prompts against GIT_ASKPASS while\n"
+            "# enforcing the simulated mount policy: anything under the noexec\n"
+            "# directory refuses to execute, exactly like the kernel would.\n"
+            "set -eu\n"
+            "obs=${STUB_OBS:?}\n"
+            "askpass=${GIT_ASKPASS:-}\n"
+            'case "$askpass" in\n'
+            '  "$SIM_NOEXEC_DIR"/*)\n'
+            '    echo "askpass=$askpass exec=noexec-denied" >>"$obs"\n'
+            "    exit 1 ;;\n"
+            "esac\n"
+            'if [ "${STUB_GIT_FAIL:-0}" = "1" ]; then\n'
+            '  if [ -f "$askpass" ]; then state=present; else state=missing; fi\n'
+            '  echo "askpass=$askpass exec=skipped fetch=failed file=$state" >>"$obs"\n'
+            "  exit 1\n"
+            "fi\n"
+            'if [ ! -f "$askpass" ] || [ ! -x "$askpass" ]; then\n'
+            '  echo "askpass=$askpass exec=not-executable" >>"$obs"\n'
+            "  exit 1\n"
+            "fi\n"
+            "# Execute the helper exactly like Git would for each HTTPS prompt.\n"
+            'user=$("$askpass" "Username for \'https://github.com\'")\n'
+            'pass=$("$askpass" "Password for \'https://github.com\'")\n'
+            'mode=$(stat -c \'%a\' "$askpass")\n'
+            'if [ "$user" != "x-access-token" ] || [ "$pass" != "${EXPECTED_TOKEN:?}" ]; then\n'
+            '  echo "askpass=$askpass exec=wrong-answer mode=$mode" >>"$obs"\n'
+            "  exit 1\n"
+            "fi\n"
+            'echo "askpass=$askpass exec=ok mode=$mode" >>"$obs"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_dir / "mktemp").chmod(0o755)
+        (stub_dir / "git").chmod(0o755)
+
+        harness = work / "harness.sh"
+        harness.write_text(
+            "\n".join([
+                "set -euo pipefail",
+                f'WORK="{work}"',
+                'APP_DIR="$WORK/app"',
+                'RELEASES="$WORK/releases"',
+                f'GH_READ_TOKEN="{token}"',
+                'export EXPECTED_TOKEN="$GH_READ_TOKEN" \\',
+                '  SIM_NOEXEC_DIR="$WORK/noexec-run" \\',
+                '  SIM_ROOT_HOME="$WORK/root-home" \\',
+                '  STUB_OBS="$WORK/obs.log" \\',
+                '  STUB_GIT_FAIL="${STUB_GIT_FAIL:-0}"',
+                'export PATH="$WORK/stubs:$PATH"',
+                'mkdir -p "$SIM_NOEXEC_DIR" "$SIM_ROOT_HOME"',
+                setup_block.rstrip("\n"),
+                ask_block.rstrip("\n"),
+                "",
+            ]),
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["STUB_GIT_FAIL"] = "1" if git_fail else "0"
+        proc = subprocess.run(
+            ["bash", str(harness)], capture_output=True, text=True, env=env,
+        )
+        obs_path = work / "obs.log"
+        obs = obs_path.read_text(encoding="utf-8") if obs_path.exists() else ""
+        root_home = work / "root-home"
+        noexec_dir = work / "noexec-run"
+        return SimpleNamespace(
+            proc=proc,
+            obs=obs,
+            root_home=str(root_home),
+            noexec_dir=str(noexec_dir),
+            leftover_root=sorted(p.name for p in root_home.iterdir()),
+            leftover_noexec=sorted(p.name for p in noexec_dir.iterdir()),
+        )
 
 
 class VpsDeploymentTest(unittest.TestCase):
@@ -341,6 +466,60 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn('bash "$RELEASE_DIR/deploy/update.sh"', installer)
         self.assertEqual(installer.count("mv -Tf --"), 1)
         self.assertIn('ln -s "$RELEASE_DIR" "$link_tmp"', installer)
+
+    def test_installer_askpass_is_created_off_the_noexec_run_mount(self):
+        root = Path(__file__).resolve().parents[1]
+        installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+        # /run is a noexec mount on the target VPS: Git cannot execute an
+        # askpass helper placed there even with the right mode. The helper must
+        # be created on an executable, root-only filesystem (the root home) and
+        # stay root-only 0700.
+        self.assertIn("ASKPASS_TMP=$(mktemp /root/", installer)
+        self.assertNotIn("mktemp /run/", installer)
+        self.assertNotIn("/run/indtkp-install-askpass", installer)
+        self.assertIn('chmod 0700 "$ASKPASS_TMP"', installer)
+        # The PAT still reaches Git only through the helper's environment,
+        # never on a command line, remote URL or in log output.
+        self.assertIn('GH_READ_TOKEN="$GH_READ_TOKEN" GIT_ASKPASS="$ASKPASS_TMP"', installer)
+        self.assertNotRegex(installer, r"echo [^\n]*GH_READ_TOKEN")
+
+        # Simulated noexec /run: the same block with the old /run template is
+        # refused execution and reproduces the reported fetch failure ...
+        simulated = _run_installer_askpass_scenario(use_run_template=True)
+        self.assertNotEqual(simulated.proc.returncode, 0)
+        self.assertIn("exec=noexec-denied", simulated.obs)
+        self.assertIn(
+            "Could not fetch origin/main with the stored GitHub token.",
+            simulated.proc.stderr,
+        )
+        # ... while the shipped template runs from the executable root-only
+        # home, answering Git's prompts with the environment token.
+        fixed = _run_installer_askpass_scenario()
+        self.assertEqual(fixed.proc.returncode, 0, fixed.proc.stderr)
+        self.assertIn("exec=ok mode=700", fixed.obs)
+        self.assertTrue(fixed.obs.startswith(f"askpass={fixed.root_home}/"), fixed.obs)
+        self.assertEqual(fixed.leftover_root, [])
+        self.assertEqual(fixed.leftover_noexec, [])
+
+    def test_installer_askpass_temp_is_cleaned_up_on_every_exit(self):
+        # Success removes the helper immediately; failure leaves removal to the
+        # installer's EXIT trap. Both exits must leave nothing behind.
+        fixed = _run_installer_askpass_scenario()
+        self.assertEqual(fixed.proc.returncode, 0, fixed.proc.stderr)
+        self.assertEqual(fixed.leftover_root, [])
+        self.assertEqual(fixed.leftover_noexec, [])
+
+        failed = _run_installer_askpass_scenario(git_fail=True)
+        self.assertEqual(failed.proc.returncode, 1)
+        # The helper existed during the failed fetch ...
+        self.assertIn("fetch=failed file=present", failed.obs)
+        self.assertIn(
+            "Could not fetch origin/main with the stored GitHub token.",
+            failed.proc.stderr,
+        )
+        # ... and the EXIT trap removed it.
+        self.assertEqual(failed.leftover_root, [])
+        self.assertEqual(failed.leftover_noexec, [])
 
     def test_manual_runs_write_and_recover_the_update_journal(self):
         root = Path(__file__).resolve().parents[1]
