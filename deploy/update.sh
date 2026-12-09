@@ -883,7 +883,24 @@ fi
 switched=0
 service_stopped=0
 rm -f -- "$TRANSACTION_FILE"
-set_result succeeded "Güncelleme tamamlandı; Telegram bağlantısı ve servis readiness doğrulandı."
+cleanup_status_written=true
+if [[ "$telegram" == true && -n "$request_id" ]]; then
+  if ! python3 "$STATE_WRITER" succeeded --request-id "$request_id" \
+    --old-rev "$old_rev" --new-rev "$new_rev" \
+    --message "Güncelleme tamamlandı; Telegram bağlantısı ve servis readiness doğrulandı."; then
+    cleanup_status_written=false
+    echo "Başarılı güncelleme Telegram durum bildirimi yazılamadı; eski release temizliği atlandı." >&2
+  fi
+fi
 remove_active_request
 echo "Updated indtkp: $old_release_rev -> $new_rev (systemd READY=1)."
+# Pruning is intentionally after READY=1, transaction closure, and the terminal
+# Telegram status write. Recovery/rollback paths exit earlier and never prune.
+if [[ "$cleanup_status_written" == true ]]; then
+  python3 "$new_target/deploy/prune-releases.py" \
+    "$RELEASES" "$CURRENT" "$old_target" "$TRANSACTION_FILE" || \
+    echo "Release cleanup helper failed; update remains successful." >&2
+else
+  echo "Release cleanup skipped because the success status was not recorded." >&2
+fi
 systemctl --no-pager --full status "$SERVICE"

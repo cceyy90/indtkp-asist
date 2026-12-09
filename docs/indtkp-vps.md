@@ -65,7 +65,7 @@ sudo systemctl stop indtkp          # durdur
 sudo bash /opt/indtkp/current/deploy/update.sh  # SSH yedek güncelleme yolu
 ```
 
-`/guncelle` yalnızca `admin_user_id` yetkili hesabından çalışır ve kurulu `indtkp-update.path` bir root-owned updater'ı tetikler. Güncelleme sırasında lock alınır; token Git URL'sine/komut satırına/loga yazılmaz ve bot servisinin environment'ına verilmez. Eski release, yeni release Telegram'a bağlanıp systemd `READY=1` bildirene kadar saklanır; hata olursa symlink eski release'e çevrilip servis yeniden başlatılır. Sonuç Telegram'a iletilir. SSH yedek yolu: `sudo bash /opt/indtkp/current/deploy/update.sh`. Telegram'daki `/restart` yalnız cursor'ı kaydedip bağlantıyı kapatır; kod güncellemesi yapmaz.
+`/guncelle` yalnızca `admin_user_id` yetkili hesabından çalışır ve kurulu `indtkp-update.path` bir root-owned updater'ı tetikler. Güncelleme sırasında lock alınır; token Git URL'sine/komut satırına/loga yazılmaz ve bot servisinin environment'ına verilmez. Eski release, yeni release Telegram'a bağlanıp systemd `READY=1` bildirene kadar saklanır; hata olursa symlink eski release'e çevrilip servis yeniden başlatılır. Başarılı güncellemenin transaction kaydı kapatılıp Telegram sonucu yazıldıktan sonra, yalnız güvenle doğrulanmış eski release dizinleri arasından temizleme yapılır; aktif ve en az iki önceki release tutulur. Belirsiz release yerleşimi veya temizleme hatası güncelleme sonucunu değiştirmez ve temizleme atlanır. Sonuç Telegram'a iletilir. SSH yedek yolu: `sudo bash /opt/indtkp/current/deploy/update.sh`. Telegram'daki `/restart` yalnız cursor'ı kaydedip bağlantıyı kapatır; kod güncellemesi yapmaz.
 
 ## Sır ve ayar yönetimi
 
