@@ -475,6 +475,15 @@ SORUNLAR:
         finally:
             subprocess.run(["/usr/bin/rm", "-rf", str(work)], capture_output=True)
 
+    def _assert_persistent_state_preserved(self, output):
+        state = output.split("### PERSISTENT STATE\n", 1)[1].split("\n###", 1)[0]
+        for name in ("indtkp.env", "indtkp.github.env", "config.json",
+                     "product_watches.json", "test.session", "test.key"):
+            self.assertIn(f"{name}: preserved", state)
+        starts = output.split("### CREDENTIALS AT START\n", 1)[1].split("\n###", 1)[0].splitlines()
+        self.assertTrue(starts, "a service start/restart should have been attempted")
+        self.assertTrue(all(value == "preserved" for value in starts), starts)
+
     def test_first_update_survives_old_unit_without_logs_directory(self):
         # The installed unit predates LogsDirectory: /var/log stays read-only and
         # only /opt/indtkp is writable. A failed preflight must still produce a
@@ -506,6 +515,7 @@ SORUNLAR:
         result = self._run_first_update_with_old_unit("success")
         output = result.stdout
         self.assertEqual(result.returncode, 0, output + result.stderr)
+        self._assert_persistent_state_preserved(output)
         self.assertIn("OK: /var/log salt-okunur", output)
         self.assertRegex(output, r"indtkp-update-diagnostics -> root:root 700")
         # Success keeps no capture at all and leaves no temporary file.
@@ -553,6 +563,7 @@ SORUNLAR:
                 result = self._run_first_update_with_old_unit(mode)
                 output = result.stdout
                 self.assertNotEqual(result.returncode, 0, output + result.stderr)
+                self._assert_persistent_state_preserved(output)
                 self.assertIn(
                     "Şifreli kalıcı veri yedeği oluşturulamadı veya doğrulanamadı", result.stderr,
                 )
@@ -624,10 +635,83 @@ SORUNLAR:
         output = result.stdout
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Telegram-ready durumuna ulaşamadı", result.stderr)
+        self._assert_persistent_state_preserved(output)
         active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
         expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
         self.assertEqual(active.rsplit("/", 1)[-1], expected)
         self.assertIn("SERVICE STATE\nactive", output)
+
+    def test_interruption_after_candidate_start_restarts_old_process(self):
+        result = self._run_first_update_with_old_unit("interrupt-after-start")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0, output + result.stderr)
+        self._assert_persistent_state_preserved(output)
+        expected = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        running = output.split("RUNNING RELEASE")[-1].splitlines()[1].strip()
+        calls = output.split("SYSTEMCTL START CALLS")[-1].split("###")[0].strip().splitlines()
+        self.assertEqual(active.rsplit("/", 1)[-1], expected)
+        self.assertEqual(running, expected, "the old process, not merely its symlink, must be active")
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("start "))
+        self.assertEqual(calls[1], "restart " + expected)
+        self.assertIn("SERVICE STATE\nactive", output)
+
+    def test_interruption_or_error_during_switch_restores_old_release(self):
+        for mode in ("switch-interrupt", "switch-mv-fail"):
+            with self.subTest(mode=mode):
+                result = self._run_first_update_with_old_unit(mode)
+                output = result.stdout
+                self.assertNotEqual(result.returncode, 0, output + result.stderr)
+                self._assert_persistent_state_preserved(output)
+                old = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+                active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+                running = output.split("RUNNING RELEASE")[-1].splitlines()[1].strip()
+                self.assertEqual(active.rsplit("/", 1)[-1], old)
+                self.assertEqual(running, old)
+                self.assertIn("restart " + old, output)
+                self.assertIn("SERVICE STATE\nactive", output)
+
+    def test_telegram_interruption_after_start_reports_rollback_and_cleans_request(self):
+        result = self._run_first_update_with_old_unit("telegram-interrupt-after-start")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0, output + result.stderr)
+        self._assert_persistent_state_preserved(output)
+        old = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        running = output.split("RUNNING RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], old)
+        self.assertEqual(running, old)
+        self.assertIn("SERVICE STATE\nactive", output)
+        status = output.split("### UPDATE STATUS\n", 1)[1].split("\n###", 1)[0]
+        self.assertTrue(status.startswith("failed\n"), status)
+        self.assertIn("Güncelleme kesintiye uğradı; eski release geri seçildi", status)
+        records = output.split("### UPDATE RECORDS\n", 1)[1].split("\n###", 1)[0]
+        self.assertIn("update-request.json: absent", records)
+        self.assertIn("update-request.processing.json: absent", records)
+        self.assertIn("update-transaction.json: absent", records)
+
+    def test_old_service_restart_failure_is_reported_to_telegram_status(self):
+        for mode in ("telegram-ready-fail-old-fail", "telegram-interrupt-after-start-old-fail"):
+            with self.subTest(mode=mode):
+                result = self._run_first_update_with_old_unit(mode)
+                output = result.stdout
+                self.assertNotEqual(result.returncode, 0, output + result.stderr)
+                self._assert_persistent_state_preserved(output)
+                old = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+                active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+                self.assertEqual(active.rsplit("/", 1)[-1], old)
+                self.assertIn("SERVICE STATE\ninactive", output)
+                status = output.split("### UPDATE STATUS\n", 1)[1].split("\n###", 1)[0]
+                self.assertTrue(status.startswith("failed\n"), status)
+                if "ready-fail" in mode:
+                    self.assertIn("Previous release was selected, but its service did not report ready", status)
+                else:
+                    self.assertIn("servis yeniden başlatılamadı", status)
+                    self.assertIn("servis yeniden başlatılamadı", result.stderr)
+                    records = output.split("### UPDATE RECORDS\n", 1)[1].split("\n###", 1)[0]
+                    self.assertIn("update-request.json: present", records)
+                    self.assertIn("update-transaction.json: present", records)
 
     def test_following_update_with_new_unit_returns_to_preferred_directory(self):
         # After the fallback run the new unit (LogsDirectory) is installed and the

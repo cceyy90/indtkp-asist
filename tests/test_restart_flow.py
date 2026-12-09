@@ -261,6 +261,14 @@ class RestartFlowTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(rt.shutdown_prepared)
                     self.assertTrue(appstate.RESTARTING)
                     self.assertEqual(self.persist_calls, 1)
+                    # The checkpoint pauses new source handling while retaining
+                    # the existing connection until the updater stops the unit.
+                    self.assertEqual(rt.client.disconnect_calls, 0)
+                    appstate.SOURCE_IDS = {123}
+                    event = SimpleNamespace(chat_id=123, id=456, raw_text="deal")
+                    with mock.patch.object(listener, "process_source_event", new=mock.AsyncMock()) as process:
+                        await listener.on_new_message(rt, event)
+                    process.assert_not_awaited()
                     request_path.unlink()
                     for _ in range(100):
                         if not appstate.RESTARTING:
