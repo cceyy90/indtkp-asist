@@ -195,7 +195,9 @@ PY
 }
 
 legacy_service_invocation() {
-  local pid running_release invocation
+  local pid running_release invocation invocation_after
+  invocation=$(systemctl show --property=InvocationID --value "$SERVICE" 2>/dev/null || true)
+  [[ "$invocation" =~ ^[0-9a-fA-F]{32}$ ]] || return 1
   pid=$(systemctl show --property=MainPID --value "$SERVICE" 2>/dev/null || true)
   [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
   running_release=$(readlink -f "$PROC_ROOT/$pid/cwd" 2>/dev/null || true)
@@ -204,8 +206,9 @@ legacy_service_invocation() {
   if grep -q 'watch_update_checkpoint_requests' "$running_release/lifecycle.py"; then
     return 1
   fi
-  invocation=$(systemctl show --property=InvocationID --value "$SERVICE" 2>/dev/null || true)
-  [[ "$invocation" =~ ^[0-9a-fA-F]{32}$ ]] || return 1
+  # Confirm the same invocation is still active after we inspected the PID/cwd.
+  invocation_after=$(systemctl show --property=InvocationID --value "$SERVICE" 2>/dev/null || true)
+  [[ "$invocation_after" == "$invocation" ]] || return 1
   printf '%s\n%s\n' "$pid" "$invocation"
 }
 
@@ -509,7 +512,12 @@ stage="$RELEASES/.stage-$new_rev-$$"
 new_target="$RELEASES/$new_rev"
 reuse_candidate=false
 if [[ -e "$new_target" ]]; then
-  if [[ -d "$new_target" && -x "$new_target/.venv/bin/python" && -f "$new_target/bot.py" ]]; then
+  if [[ -d "$new_target" && ! -L "$new_target" \
+        && -x "$new_target/.venv/bin/python" \
+        && -f "$new_target/bot.py" \
+        && -f "$new_target/updateflow.py" \
+        && -f "$new_target/backup.py" \
+        && -f "$new_target/deploy/update.sh" ]]; then
     # Power loss after stage promotion but before the journal: reuse this inactive,
     # root-owned release and rerun the checks before any symlink switch.
     stage="$new_target"
@@ -537,10 +545,18 @@ fi
 # /var/log read-only, so the directory must also prove this process can write.
 STATE_WRITER="$stage/updateflow.py"
 if ! "$stage/.venv/bin/python" - "$stage" "$DIAGNOSTIC_DIR" <<'PY'
+import importlib.util
+import os
 import sys
-sys.path.insert(0, sys.argv[1])
-from updateflow import ensure_writable_preflight_diagnostic_dir
-ensure_writable_preflight_diagnostic_dir(sys.argv[2])
+
+target = sys.argv[1]
+path = os.path.join(target, "updateflow.py")
+spec = importlib.util.spec_from_file_location("updateflow_candidate", path)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"updateflow.py could not be loaded from {path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.ensure_writable_preflight_diagnostic_dir(sys.argv[2])
 PY
 then
   # An older installed unit only grants the release tree, so use the same
@@ -548,10 +564,18 @@ then
   # shipped in the new release and then uses the preferred path again. Neither
   # location is reachable by the bot user.
   if ! "$stage/.venv/bin/python" - "$stage" "$FALLBACK_DIAGNOSTIC_DIR" <<'PY'
+import importlib.util
+import os
 import sys
-sys.path.insert(0, sys.argv[1])
-from updateflow import ensure_writable_preflight_diagnostic_dir
-ensure_writable_preflight_diagnostic_dir(sys.argv[2])
+
+target = sys.argv[1]
+path = os.path.join(target, "updateflow.py")
+spec = importlib.util.spec_from_file_location("updateflow_candidate", path)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"updateflow.py could not be loaded from {path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.ensure_writable_preflight_diagnostic_dir(sys.argv[2])
 PY
   then
     rollback_and_fail "Root-only tanı dizini ($DIAGNOSTIC_DIR veya $FALLBACK_DIAGNOSTIC_DIR) güvenli şekilde hazırlanamadı; etkin sürüm korunuyor."
@@ -577,10 +601,18 @@ else
   preflight_exit=$?
   diagnostic_log=$preflight_log
   if retained_log=$("$stage/.venv/bin/python" - "$preflight_log" "$DIAGNOSTIC_DIR" "$new_rev" "$stage" 2>/dev/null <<'PY'
+import importlib.util
+import os
 import sys
-sys.path.insert(0, sys.argv[4])
-from updateflow import retain_preflight_log
-print(retain_preflight_log(sys.argv[1], sys.argv[2], sys.argv[3]))
+
+target = sys.argv[4]
+path = os.path.join(target, "updateflow.py")
+spec = importlib.util.spec_from_file_location("updateflow_candidate", path)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"updateflow.py could not be loaded from {path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(mod.retain_preflight_log(sys.argv[1], sys.argv[2], sys.argv[3]))
 PY
   ); then
     diagnostic_log=$retained_log
@@ -590,15 +622,23 @@ PY
     chmod 0600 "$preflight_log" || true
   fi
   preflight_details=$("$stage/.venv/bin/python" - "$diagnostic_log" "$stage" "$preflight_exit" <<'PY' 2>/dev/null
+import importlib.util
+import os
 import sys
 from pathlib import Path
-sys.path.insert(0, sys.argv[2])
-from updateflow import preflight_failure_details
+
+target = sys.argv[2]
+path = os.path.join(target, "updateflow.py")
+spec = importlib.util.spec_from_file_location("updateflow_candidate", path)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"updateflow.py could not be loaded from {path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
 try:
     output = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 except OSError:
     output = ""
-print(preflight_failure_details(output, diagnostic_path=sys.argv[1], exit_code=int(sys.argv[3])))
+print(mod.preflight_failure_details(output, diagnostic_path=sys.argv[1], exit_code=int(sys.argv[3])))
 PY
   ) || preflight_details="Ön kontrol beklenmeyen bir hatayla başarısız oldu; traceback Telegram'a aktarılmadı. Güvenli tanı kaydı: $diagnostic_log"
   rollback_and_fail $'Yeni sürüm ön kontrolü başarısız oldu; etkin sürüm korunuyor.\n'"$preflight_details"
@@ -616,11 +656,19 @@ STATE_WRITER="$new_target/updateflow.py"
 # back instead of reporting "already up to date". Telegram runs keep their own
 # request id; manual runs use the generated checkpoint id.
 if ! python3 - "$TRANSACTION_FILE" "$checkpoint_id" "$old_target" "$new_target" "$new_rev" "$new_target" <<'PY'
+import importlib.util
+import os
 import sys
 from pathlib import Path
-sys.path.insert(0, sys.argv[6])
-from updateflow import _atomic_json
-_atomic_json(Path(sys.argv[1]), {
+
+target = sys.argv[6]
+path = os.path.join(target, "updateflow.py")
+spec = importlib.util.spec_from_file_location("updateflow_candidate", path)
+if spec is None or spec.loader is None:
+    raise SystemExit(f"updateflow.py could not be loaded from {path}")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod._atomic_json(Path(sys.argv[1]), {
     "request_id": sys.argv[2],
     "old_target": sys.argv[3],
     "new_target": sys.argv[4],
@@ -657,7 +705,7 @@ elif [[ "$checkpoint_status" != succeeded ]]; then
   fi
   legacy_invocation=${legacy_identity#*$'\n'}
   legacy_log=$(mktemp)
-  stop_started=$(date --utc --iso-8601=ns)
+  stop_started=$(date --utc --date='-5 seconds' --iso-8601=seconds 2>/dev/null || date --utc --iso-8601=seconds)
   service_stopped=1
   stop_rc=0
   systemctl stop "$SERVICE" || stop_rc=$?
@@ -665,20 +713,56 @@ elif [[ "$checkpoint_status" != succeeded ]]; then
   main_status=$(systemctl show --property=ExecMainStatus --value "$SERVICE" 2>/dev/null || true)
   unit_active=1
   systemctl is-active --quiet "$SERVICE" || unit_active=0
-  journalctl --quiet --no-pager --output=cat --since "$stop_started" \
-    "_SYSTEMD_INVOCATION_ID=$legacy_invocation" >"$legacy_log" 2>/dev/null || true
+  for _journal_attempt in 1 2 3 4 5; do
+    journalctl --sync >/dev/null 2>&1 || true
+    journalctl --quiet --no-pager --output=cat --since "$stop_started" \
+      "_SYSTEMD_INVOCATION_ID=$legacy_invocation" >"$legacy_log" 2>/dev/null || true
+    if grep -Eq "Restart cursor kaydedildi:|Restart cursor kaydı başarısız|Restart drain" "$legacy_log"; then
+      break
+    fi
+    sleep 1
+  done
   if python3 - "$legacy_log" "$stop_rc" "$unit_active" "$main_code" "$main_status" "$new_target" <<'PY'
+import importlib.util
+import os
 import sys
-sys.path.insert(0, sys.argv[6])
-from updateflow import verify_legacy_shutdown_evidence
-text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-ok = verify_legacy_shutdown_evidence(
-    text, legacy_confirmed=True, stop_succeeded=int(sys.argv[2]) == 0,
-    unit_inactive=int(sys.argv[3]) == 0,
-    main_code=int(sys.argv[4]) if sys.argv[4].isdigit() else -1,
-    main_status=int(sys.argv[5]) if sys.argv[5].isdigit() else -1,
-)
-sys.exit(0 if ok else 1)
+
+target = sys.argv[6]
+path = os.path.join(target, "updateflow.py")
+try:
+    spec = importlib.util.spec_from_file_location("updateflow_candidate", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"updateflow.py could not be loaded from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    verify_legacy_shutdown_evidence = mod.verify_legacy_shutdown_evidence
+except Exception as exc:
+    print(
+        f"LEGACY_VERIFY_IMPORT_ERROR: {type(exc).__name__}: {exc} (target={target!r})",
+        file=sys.stderr,
+    )
+    raise SystemExit(11)
+
+try:
+    text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+    code_raw = (sys.argv[4] or "").strip().lower()
+    status_raw = (sys.argv[5] or "").strip().lower()
+    code_map = {"exited": 1, "killed": 2, "dumped": 3}
+    main_code = int(code_raw) if code_raw.lstrip("-").isdigit() else code_map.get(code_raw, -1)
+    main_status = int(status_raw) if status_raw.lstrip("-").isdigit() else -1
+    ok = verify_legacy_shutdown_evidence(
+        text,
+        legacy_confirmed=True,
+        stop_succeeded=int(sys.argv[2]) == 0,
+        unit_inactive=int(sys.argv[3]) == 0,
+        main_code=main_code,
+        main_status=main_status,
+    )
+except Exception as exc:
+    print(f"LEGACY_VERIFY_RUNTIME_ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
+    raise SystemExit(12)
+
+raise SystemExit(0 if ok else 10)
 PY
   then
     checkpoint_status=succeeded
@@ -686,7 +770,12 @@ PY
     rm -f -- "$legacy_log"
     legacy_log=""
   else
-    rollback_and_fail "Legacy kapanışında drain/cursor başarısı invocation-scoped journal kanıtıyla doğrulanamadı; release değişmedi ve eski servis yeniden başlatılıyor."
+    verify_rc=$?
+    case "$verify_rc" in
+      11) rollback_and_fail "Legacy shutdown doğrulaması çalıştırılamadı: aday release içindeki updateflow.py doğrulanamadı/yüklenemedi ($new_target). Eski release geri alındı." ;;
+      12) rollback_and_fail "Legacy shutdown doğrulaması beklenmeyen bir hatayla başarısız oldu; release değişmedi ve eski servis yeniden başlatılıyor." ;;
+      *)  rollback_and_fail "Legacy kapanışında drain/cursor başarısı invocation-scoped journal kanıtıyla doğrulanamadı; release değişmedi ve eski servis yeniden başlatılıyor." ;;
+    esac
   fi
 fi
 

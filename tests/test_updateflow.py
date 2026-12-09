@@ -101,6 +101,25 @@ class UpdateFlowTest(unittest.TestCase):
             log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True, main_code=1, main_status=0,
         ))
 
+    def test_legacy_stop_killed_by_systemd_after_cursor_save_is_accepted(self):
+        # SIGKILL/SIGTERM after the cursor was durably saved is safe (e.g. the
+        # old process hung during Telegram disconnect and systemd enforced the
+        # stop timeout). Missing cursor/drain failure is still rejected below.
+        log = "Restart cursor kaydedildi: cursor checkpoint"
+        for main_code, main_status in ((2, 9), (2, 15)):
+            with self.subTest(main_code=main_code, main_status=main_status):
+                self.assertTrue(updateflow.verify_legacy_shutdown_evidence(
+                    log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True,
+                    main_code=main_code, main_status=main_status,
+                ))
+        # But a killed process without the saved-cursor proof is still rejected.
+        for bad_log in ("", "Restart drain 6s doldu — 1 uçuş + 0 poll görevi kaldı.\nRestart cursor kaydedildi: cursor"):
+            with self.subTest(log=bad_log):
+                self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
+                    bad_log, legacy_confirmed=True, stop_succeeded=True, unit_inactive=True,
+                    main_code=2, main_status=9,
+                ))
+
     def test_watcher_release_without_matching_ack_cannot_use_legacy_fallback(self):
         self.assertFalse(updateflow.verify_legacy_shutdown_evidence(
             "Restart cursor kaydedildi: cursor", legacy_confirmed=False,
