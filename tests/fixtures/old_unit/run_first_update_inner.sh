@@ -98,6 +98,10 @@ say "UPDATE STATUS"
 if [[ -f /etc/indtkp/update-status.json ]]; then
   python3 -c 'import json; d=json.load(open("/etc/indtkp/update-status.json")); print(d.get("status", "")); print(d.get("message", ""))'
 fi
+say "UPDATE RECORDS"
+for path in /etc/indtkp/update-request.json /etc/indtkp/update-request.processing.json /etc/indtkp/update-transaction.json; do
+  if [[ -e "$path" ]]; then echo "${path##*/}: present"; else echo "${path##*/}: absent"; fi
+done
 say "RUNNING RELEASE"
 cat /run/lock/indtkp/running.release 2>/dev/null || true
 say "SYSTEMCTL START CALLS"

@@ -323,7 +323,7 @@ rollback_and_fail() {
 }
 
 restore_service_if_interrupted() {
-  local exit_code=$? recovery_error=""
+  local exit_code=$? recovery_error="" recovery_restored=0
   trap - EXIT
   remove_plaintext_backup
   if (( service_stopped )); then
@@ -335,6 +335,8 @@ restore_service_if_interrupted() {
         systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
         if ! systemctl restart "$SERVICE"; then
           recovery_error="Eski release seçildi, ancak servis yeniden başlatılamadı; journalctl kontrol edin."
+        else
+          recovery_restored=1
         fi
       else
         recovery_error="Kesinti sonrası eski release seçilemedi; current ve journalctl kontrol edin."
@@ -343,12 +345,29 @@ restore_service_if_interrupted() {
       systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
       if ! systemctl start "$SERVICE"; then
         recovery_error="Eski release servisi yeniden başlatılamadı; journalctl kontrol edin."
+      else
+        recovery_restored=1
       fi
     fi
   fi
   if [[ -n "$recovery_error" ]]; then
     echo "$recovery_error" >&2
     set_result failed "$recovery_error"
+    (( exit_code != 0 )) || exit_code=1
+  elif (( recovery_restored )) && [[ "$telegram" == true && -n "$request_id" ]]; then
+    # Publish the terminal result before clearing the request and transaction.
+    # If the status write fails, leave both for the existing recovery path.
+    if python3 "$STATE_WRITER" failed --request-id "$request_id" \
+      --old-rev "$old_rev" --new-rev "$new_rev" \
+      --message "Güncelleme kesintiye uğradı; eski release geri seçildi ve servis yeniden başlatıldı."; then
+      if rm -f -- "$TRANSACTION_FILE"; then
+        remove_active_request
+      else
+        echo "Kesintiye uğrayan güncelleme transaction kaydı temizlenemedi." >&2
+      fi
+    else
+      echo "Kesintiye uğrayan güncellemenin sonucu yazılamadı; istek ve transaction korunuyor." >&2
+    fi
     (( exit_code != 0 )) || exit_code=1
   fi
   remove_checkpoint_request

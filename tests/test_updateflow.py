@@ -672,6 +672,25 @@ SORUNLAR:
                 self.assertIn("restart " + old, output)
                 self.assertIn("SERVICE STATE\nactive", output)
 
+    def test_telegram_interruption_after_start_reports_rollback_and_cleans_request(self):
+        result = self._run_first_update_with_old_unit("telegram-interrupt-after-start")
+        output = result.stdout
+        self.assertNotEqual(result.returncode, 0, output + result.stderr)
+        self._assert_persistent_state_preserved(output)
+        old = output.split("ESKI RELEASE")[-1].splitlines()[1].strip()
+        active = output.split("ETKIN RELEASE")[-1].splitlines()[1].strip()
+        running = output.split("RUNNING RELEASE")[-1].splitlines()[1].strip()
+        self.assertEqual(active.rsplit("/", 1)[-1], old)
+        self.assertEqual(running, old)
+        self.assertIn("SERVICE STATE\nactive", output)
+        status = output.split("### UPDATE STATUS\n", 1)[1].split("\n###", 1)[0]
+        self.assertTrue(status.startswith("failed\n"), status)
+        self.assertIn("Güncelleme kesintiye uğradı; eski release geri seçildi", status)
+        records = output.split("### UPDATE RECORDS\n", 1)[1].split("\n###", 1)[0]
+        self.assertIn("update-request.json: absent", records)
+        self.assertIn("update-request.processing.json: absent", records)
+        self.assertIn("update-transaction.json: absent", records)
+
     def test_old_service_restart_failure_is_reported_to_telegram_status(self):
         for mode in ("telegram-ready-fail-old-fail", "telegram-interrupt-after-start-old-fail"):
             with self.subTest(mode=mode):
@@ -690,6 +709,9 @@ SORUNLAR:
                 else:
                     self.assertIn("servis yeniden başlatılamadı", status)
                     self.assertIn("servis yeniden başlatılamadı", result.stderr)
+                    records = output.split("### UPDATE RECORDS\n", 1)[1].split("\n###", 1)[0]
+                    self.assertIn("update-request.json: present", records)
+                    self.assertIn("update-transaction.json: present", records)
 
     def test_following_update_with_new_unit_returns_to_preferred_directory(self):
         # After the fallback run the new unit (LogsDirectory) is installed and the
