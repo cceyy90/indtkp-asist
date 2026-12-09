@@ -1,5 +1,7 @@
 # Bakım: yeni sürümü devreye alma, GH_PAT ve doğrulama
 
+> **Eski belge:** Bu bölüm GitHub Actions dönemine aittir ve güncel kurulumda kullanılamaz. Güncel bakım/güncelleme akışı [indtkp VPS kılavuzunda](indtkp-vps.md) (`/guncelle` veya `sudo bash /opt/indtkp/current/deploy/update.sh`) anlatılır.
+
 ### 1. PR'ı `main`'e merge et
 
 Actions workflow'ları **varsayılan daldan** (`main`) çalışır; güncel PR `main`'e merge

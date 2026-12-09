@@ -8,7 +8,7 @@ Ubuntu 22.04 veya 24.04, en az 2 GB RAM (tek başına indtkp için yeterli), SSH
 
 ## İlk kurulum
 
-İlk kurulumda Telegram listener henüz çalışmadığı için `/tokenyenile` ile ilk token alınamaz. Bir defalık SSH terminali (veya sağlayıcının ilk konsol/cloud-init girişi) gerekir. Private repo klonlanırken GitHub kullanıcı adı sorusuna hesabını, parola sorusuna Fine-grained PAT'ı gir; parola gizli girilir. Credential helper kapalıdır, token URL/komut satırı/geçmişe eklenmez. `main`'in başındaki SHA'yı klonlama sırasında kaydet; kurulum sonunda `git -C /opt/indtkp rev-parse HEAD` ile kontrol et.
+İlk kurulumda Telegram listener henüz çalışmadığı için `/tokenyenile` ile ilk token alınamaz. Bir defalık SSH terminali (veya sağlayıcının ilk konsol/cloud-init girişi) gerekir. Private repo klonlanırken GitHub kullanıcı adı sorusuna hesabını, parola sorusuna Fine-grained PAT'ı gir; parola gizli girilir. Credential helper kapalıdır, token URL/komut satırı/geçmişe eklenmez. Kurulum betiği `origin/main` ucunu fetch eder, doğrulanan SHA'yı `Verified source: origin/main <SHA>` olarak yazar ve yalnız o commit'ten kurulum yapar. Sonunda `git -C /opt/indtkp rev-parse origin/main` aynı değeri, `readlink -f /opt/indtkp/current` etkin release'i gösterir.
 
 ```bash
 sudo apt-get update
@@ -17,7 +17,7 @@ sudo git -c credential.helper= clone --branch main --single-branch https://githu
 sudo bash /opt/indtkp/deploy/install.sh
 ```
 
-Kurulumda GitHub PAT'ı iki defa gizli istemde girersin: ilkinde private repo'yu klonlamak, ikincisinde salt-okunur `main` erişimini doğrulayıp kalıcı secrets dosyasına yazmak için. Bu ilk önyükleme gereksinimidir; sonraki rotasyonlar Telegram'dan yapılabilir.
+Kurulumda GitHub PAT'ı gizli istemlerde istenebilir: private repo'yu klonlamak, `origin/main`'i fetch ederek doğrulamak ve salt-okunur `main` erişimini doğrulayıp kalıcı secrets dosyasına yazmak. Bu ilk önyükleme gereksinimidir; sonraki rotasyonlar Telegram'dan yapılabilir. `/etc/indtkp.github.env` zaten geçerliyse fetch ve token adımı istem sormadan çalışır.
 
 Kurulum Ubuntu paketlerini ve Python sanal ortamını yükler, mevcut `config.json`'ı sunucunun ayrı ve kalıcı `/etc/indtkp/` dizinine kopyalar, sonra Telegram sırlarını SSH terminalinde güvenli şekilde sorar:
 
@@ -29,6 +29,29 @@ Kurulum Ubuntu paketlerini ve Python sanal ortamını yükler, mevcut `config.js
 **Telegram kodunu ve parolayı yalnızca kendi VPS terminaline gir. Sohbete, GitHub'a veya birine gönderme.** Oturum değeri `/etc/indtkp.env` dosyasına kaydedilir; dosya `root:indtkp`, `0640` izinlidir.
 
 Telegram sırları kurulduktan sonra kurucu token'ı gizli istemde alıp GitHub `main` salt-okunur erişimini doğrular; geçerli token `/etc/indtkp.github.env` içine root:root `0600` ile kaydedilir. Ardından `bot.py --check` çalışır ve listener Telegram bağlantısı kurup systemd `READY=1` bildirdikten sonra hazır sayılır. Güncellemeler doğrulanmış `main` commit'ini ayrı release dizinine hazırlar, journal'ı diske fsync ederek atomik `current` symlink'iyle etkinleştirir. VPS kesilirse bekleyen request/journal boot'ta path unit tarafından toparlanır; readiness başarısızsa önceki release seçilip tekrar başlatılır. Telegram sonucu servis yeniden erişilebilir olunca bildirilir.
+
+## Kurulum kaynağı ve mevcut sunucuyu aynı standarda getirme
+
+Tek kaynak GitHub `main`'dir; kurulum ve güncelleme aynı doğrulanmış commit'ten beslenir:
+
+- `deploy/install.sh` önce `origin/main`'i fetch eder ve doğrulanan SHA'yı yazar. Fetch başarısız olursa kurulum durur: bayat veya farklı bir commit'ten sessizce kurulum yapılmaz.
+- Systemd birimleri, tmpfiles/rotate helper'ları, sır betikleri, `config.json` tohumu ve ilk release `git archive <origin/main>` çıktısından yazılır. Checkout'un çalışma ağacı kaynak olarak kullanılmaz; `git -C /opt/indtkp rev-parse HEAD` doğrulanmış commit'ten farklıysa kurulum yalnız doğrulanmış commit'i yazar ve bunu `NOTE` satırıyla bildirir.
+- Kurulum, mevcut çalışan release'i kendiliğinden değiştirmez. Release geçişi (checkpoint, şifreli yedek, atomik symlink, rollback) yalnız updater'ın işidir.
+- Birim/helper yenilemek veya kurulumu onarmak için etkin release'in kopyasını çalıştır: `sudo bash /opt/indtkp/current/deploy/install.sh`. Bu komut da yalnız doğrulanmış `origin/main` dosyalarını kurar. Checkout'taki `deploy/` kopyası yalnız ilk kurulum içindir.
+
+### Bu değişiklikten önce kurulmuş sunucu (tek seferlik)
+
+Eski sunucuda diskteki `deploy/` kopyaları (checkout çalışma ağacı ve etkin release) bu düzeltmeden öncesine aittir; etkin release'in updater'ı rollback kilidini symlink değişiminden **sonra** kurduğu için ilk geçişi `/guncelle` ile başlatma. Onun yerine doğrulanmış `main`'i geçici bir dizine çıkar ve onun kurucusunu `--converge` ile çalıştır:
+
+```bash
+sudo bash -c 'set -eu
+tmp=$(mktemp -d); trap "rm -rf \"$tmp\"" EXIT
+git -C /opt/indtkp -c credential.helper= fetch --prune origin main
+git -C /opt/indtkp archive origin/main | tar -x -C "$tmp"
+bash "$tmp/deploy/install.sh" --converge'
+```
+
+Bu blok kalıcı bir kod kopyası bırakmaz (`tmp` silinir) ve elle dosya değiştirmez. Sırasıyla doğrulanmış `main`'den release ağacı, birimler ve helper'lar kurulur; ardından o release'in updater'ı normal akışı işletir: checkpoint → şifreli yedek → atomik symlink → `READY=1`. Geçiş başarısız olursa eski release seçili kalır ve eski servis yeniden başlatılır. Sonrasında olağan yol `/guncelle` ya da `sudo bash /opt/indtkp/current/deploy/update.sh`, birim yenileme `sudo bash /opt/indtkp/current/deploy/install.sh`.
 
 ## Çalışma ve komutlar
 
@@ -48,7 +71,7 @@ sudo bash /opt/indtkp/current/deploy/update.sh  # SSH yedek güncelleme yolu
 - Bot ayarları: `/etc/indtkp/config.json`.
 - Ürün takibi: `/etc/indtkp/product_watches.json`.
 - Bot içi ayar komutları config'i bu yerel kalıcı dosyalara yazar; sunucudan GitHub'a push/token gerekmez.
-- Telegram hesabı oturumu yenilenecekse: `sudo bash /opt/indtkp/deploy/configure-secrets.sh --replace`.
+- Telegram hesabı oturumu yenilenecekse: `sudo bash /opt/indtkp/current/deploy/configure-secrets.sh --replace`.
 - Config'i elle değiştirdiysen önce kontrol: `sudo systemd-run --wait --pipe --collect --property=User=indtkp --property=Group=indtkp --property=WorkingDirectory=/opt/indtkp/current --property=EnvironmentFile=/etc/indtkp.env --property=Environment=DEPLOYMENT_MODE=server /opt/indtkp/current/.venv/bin/python /opt/indtkp/current/bot.py --check`.
 
 ### GitHub fine-grained PAT oluşturma ve rotasyon
@@ -123,7 +146,7 @@ Sertifikayı yenilerken eski özel anahtarı **sakla**: eski yedekler yalnızca 
 ### Saklama ve bütünlük
 
 - Yedekler `/var/backups/indtkp` altında tutulur (`root:root`, `0700`). Bot kullanıcısı bu dizini okuyamaz veya yazamaz.
-- Bu sürümden **önce** kurulmuş bir birimin ilk güncellemesinde updater `/var/backups` dizinine yazamaz; o tek çalıştırmada yedek yine root'a özel `/opt/indtkp/.git/indtkp-backups` dizinine yazılır (bot yazamaz, `git status` etkilenmez). Tercih edilen yola dönmek için yeni birimin kurulması, yani `sudo bash /opt/indtkp/deploy/install.sh` çalıştırılması gerekir.
+- Bu sürümden **önce** kurulmuş bir birimin ilk güncellemesinde updater `/var/backups` dizinine yazamaz; o tek çalıştırmada yedek yine root'a özel `/opt/indtkp/.git/indtkp-backups` dizinine yazılır (bot yazamaz, `git status` etkilenmez). Tercih edilen yola dönmek için yeni birimin kurulması, yani `sudo bash /opt/indtkp/current/deploy/install.sh` çalıştırılması gerekir.
 - Dosya adı zaman damgası ve rastgele kimlik içerir: `indtkp-backup-YYYYMMDDTHHMMSSZ-<8 hex>.cms`. Var olan bir yedeğin üzerine yazılmaz.
 - Kalıcılık doğrulanır: şifreli dosya son isimle yayınlanmadan **önce** `fsync` edilir, yayınlandıktan ve manifest yazıldıktan sonra dizin `fsync` edilir. Bu adımlardan biri başarısızsa yarım kalan yedek silinir, yedek başarısız sayılır ve güncelleme durur; yani "başarılı" yanıtı yalnız disk kalıcılığı kanıtlandıktan sonra döner.
 - Zarfın doğru alıcıya gittiği yalnız seri numarasıyla değil, **alıcı issuer (DN) + seri numarası** çiftiyle doğrulanır; aynı seri numarasını taşıyan başka bir sertifika kabul edilmez.
@@ -153,7 +176,7 @@ Updater şu ortam değişkenlerini dikkate alır: `INDTKP_BACKUP_DIR` (varsayıl
 - Güncelleme isteği ve atomik transaction journal kesinti boyunca diskte kalır. Açılışta Path unit pending request'i tekrar işler: symlink eski release'teyse eski servis hazır tutulur ve yarım aday iptal edilir; yeni release seçilmişse READY doğrulanır, başarısızsa eski symlink geri getirilip servis yeniden başlatılır. Sonuç, Telegram bağlantısı tekrar hazır olduğunda bildirilir.
 - Her güncelleme, botun değiştiremeyeceği root-owned `/run/lock/indtkp/update.lock` ile `/restart` ve `/tokenyenile` ile serileştirilir. systemd-tmpfiles kilit yolunu her açılışta kurar; `/restart` yalnız cursor kaydedip servisi yeniden başlatır, GitHub kodu çekmez.
 - Yeni release `--check` ön kontrolünden geçmezse, şifreli kalıcı veri yedeği alınamaz/doğrulanamazsa veya `READY=1` bildirmezse etkin symlink değiştirilmez/geri alınır. Yedek adımı checkpoint sonrası, servis durdurulmuşken ve release geçişinden önce çalışır. SSH yedek komutu: `sudo bash /opt/indtkp/current/deploy/update.sh`.
-- **İlk kurulum/bootstrap:** Henüz etkin release yoksa güncelleme komutunu çalıştırmayın. `docs/indtkp-vps.md` içindeki ilk kurulum yordamı (`deploy/install.sh`) başlangıç release'ini doğrudan kurar; ardından `sudo systemctl start indtkp.service` ile başlatın. Normal güncelleme ancak bu sürüm servis olarak çalışırken yapılır. Mevcut eski bir servis kapanış kanıtı (aynı systemd invocation'ına ait başarılı cursor günlüğü ve temiz drain) sağlayamıyorsa updater fail-closed davranır; bunu exit 0 varsayarak aşmayın. Böyle eski sistemlerde güncelleme öncesi operatör tarafından denetlenmiş, ayrıca planlanmış bir migration/bootstrap gerekir.
+- **İlk kurulum/bootstrap:** Henüz etkin release yoksa güncelleme komutunu çalıştırmayın; `deploy/install.sh` başlangıç release'ini doğrulanmış `origin/main`'den kurar. Normal güncelleme ancak bu sürüm servis olarak çalışırken yapılır. Mevcut eski bir servis kapanış kanıtı (aynı systemd invocation'ına ait başarılı cursor günlüğü ve temiz drain) sağlayamıyorsa updater fail-closed davranır; bunu exit 0 varsayarak aşmayın. Bu değişiklikten önce kurulmuş sunucudaki ilk geçiş için yukarıdaki "Bu değişiklikten önce kurulmuş sunucu" yordamını kullanın; etkin release'in eski updater'ı ile başlatmayın.
 - Servis `SIGTERM` aldığında dinlemeyi bırakır, devam eden işleri kısa süre boşaltır ve kaynak cursor'larını kalıcı config'e yazar; systemd daha sonra durdurabilir veya yeniden başlatabilir.
 - Hatalı kod sonrası önceki sürüme dönmek gerekirse, eski commit değeri `git -C /opt/indtkp reflog` ile bulunabilir. Normal kullanıcının bunu yapması beklenmez; update başarısızlığı çıktısını saklayıp yardım iste.
 - Bu depodaki kurulum tek bot içindir. **Günlük şifreli off-site yedek ve tek akışta üç botu geri kurma**, diğer iki depo bağlandıktan sonra ortak script olarak hazırlanıp VDS alınmadan test edilmelidir. Sunucunun içindeki tek kopya, sunucu kaybına karşı yedek sayılmaz.

@@ -1,5 +1,7 @@
 # Kurulum
 
+> **Eski bölüm:** Actions adımları kapalıdır. Yeni kurulum için yalnızca [indtkp VPS kılavuzunu](indtkp-vps.md) kullan.
+
 ## VPS kurulumu (önerilen 7/24 çalışma)
 
 Actions kapalıysa botu Ubuntu VPS'te systemd servisi olarak çalıştırmak için tam komutlar ve güvenli Telegram oturum kurulum akışı: [indtkp VPS kılavuzu](indtkp-vps.md). Bu kurulum sırları GitHub'a koymaz; `/etc/indtkp.env` içinde sunucuda tutar.

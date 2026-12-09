@@ -34,14 +34,14 @@ STATE_WRITER="$APP_DIR/current/updateflow.py"
 ASKPASS="$APP_DIR/current/deploy/git-askpass.sh"
 MODE=${1:-manual}
 if [[ "$MODE" != manual && "$MODE" != --telegram ]]; then
-  echo "Usage: bash $APP_DIR/deploy/update.sh [--telegram]" >&2
+  echo "Usage: bash $APP_DIR/current/deploy/update.sh [--telegram]" >&2
   exit 2
 fi
 telegram=false
 [[ "$MODE" == --telegram ]] && telegram=true
 
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  echo "Run with sudo: sudo bash $APP_DIR/deploy/update.sh" >&2
+  echo "Run with sudo: sudo bash $APP_DIR/current/deploy/update.sh" >&2
   exit 1
 fi
 if [[ ! -d "$APP_DIR/.git" || ! -s "$ENV_FILE" || ! -x "$ASKPASS" ]]; then
@@ -49,7 +49,7 @@ if [[ ! -d "$APP_DIR/.git" || ! -s "$ENV_FILE" || ! -x "$ASKPASS" ]]; then
   exit 1
 fi
 if [[ ! -L "$CURRENT" || ! -d "$RELEASES" ]]; then
-  echo "Release layout is not installed; run deploy/install.sh first." >&2
+  echo "Release layout is not installed; run deploy/install.sh from the Git checkout first." >&2
   exit 1
 fi
 remote=$(git -C "$APP_DIR" remote get-url origin)

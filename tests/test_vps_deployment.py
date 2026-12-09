@@ -283,8 +283,10 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertFalse((deploy / "update.service").exists())
 
         installer = (deploy / "install.sh").read_text(encoding="utf-8")
+        # Units are installed from the verified origin/main release tree, never
+        # from the checkout's (possibly stale) working tree.
         self.assertIn(
-            'install -o root -g root -m 0644 "$APP_DIR/deploy/indtkp-update.service" '
+            'install -o root -g root -m 0644 "$RELEASE_DIR/deploy/indtkp-update.service" '
             '/etc/systemd/system/indtkp-update.service',
             installer,
         )
@@ -293,6 +295,70 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn("systemctl enable --now indtkp-update.path", installer)
         service = (deploy / "indtkp-update.service").read_text(encoding="utf-8")
         self.assertIn("ExecStart=/bin/bash /opt/indtkp/current/deploy/update.sh --telegram", service)
+
+    def test_installer_installs_only_the_verified_main_commit(self):
+        root = Path(__file__).resolve().parents[1]
+        installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+        # A stale checkout must never be installed: verify origin/main first and
+        # refuse to continue when the fetch fails.
+        self.assertIn("-c credential.helper= fetch --prune origin main", installer)
+        self.assertIn('SOURCE_REV=$(git -C "$APP_DIR" rev-parse origin/main)', installer)
+        self.assertIn("refusing to install from an unverified checkout", installer)
+        self.assertLess(installer.index("fetch --prune origin main"), installer.index('archive "$SOURCE_REV"'))
+
+        # Everything installed comes out of that commit's archive.
+        self.assertIn('git -C "$APP_DIR" archive "$SOURCE_REV"', installer)
+        for source in (
+            "telegram-filter.service",
+            "indtkp-update.service",
+            "indtkp-update.path",
+            "indtkp-tmpfiles.conf",
+            "indtkp-rotate-github-token",
+            "configure-secrets.sh",
+            "configure-github-token.sh",
+            "config.json",
+            "product_watches.json",
+        ):
+            self.assertNotIn(f'"$APP_DIR/deploy/{source}"', installer)
+            self.assertNotIn(f'"$APP_DIR/{source}"', installer)
+
+        # Secret/helper entry points are the verified release's copies.
+        self.assertIn('bash "$RELEASE_DIR/deploy/configure-secrets.sh"', installer)
+        self.assertIn('bash "$RELEASE_DIR/deploy/configure-github-token.sh"', installer)
+        # An already installed host keeps its running release: the only symlink
+        # swap left is the first activation, and the first transition between
+        # releases is delegated to the verified updater's rollback-safe switch.
+        self.assertIn('bash "$RELEASE_DIR/deploy/update.sh"', installer)
+        self.assertEqual(installer.count("mv -Tf --"), 1)
+        self.assertIn('ln -s "$RELEASE_DIR" "$link_tmp"', installer)
+
+    def test_secret_setup_uses_the_installed_release_environment(self):
+        root = Path(__file__).resolve().parents[1]
+        secrets = (root / "deploy" / "configure-secrets.sh").read_text(encoding="utf-8")
+        # The installer only creates release-level virtualenvs; a checkout-level
+        # .venv does not exist, so secret setup must resolve a release instead.
+        self.assertNotIn('"$APP_DIR/.venv', secrets)
+        self.assertNotIn('"$APP_DIR/generate_session.py"', secrets)
+        self.assertIn('SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)', secrets)
+        self.assertIn('RELEASE_ROOT', secrets)
+        self.assertIn('"$APP_DIR/current/.venv/bin/python"', secrets)
+        self.assertIn('"$RELEASE_ROOT/.venv/bin/python"', secrets)
+        self.assertIn('"$RELEASE_ROOT/generate_session.py" --write-env', secrets)
+
+    def test_docs_point_every_update_at_the_active_release(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ("indtkp-vps.md", "ilk-vps-kurulumu.md", "vds-tasima-plani.md"):
+            text = (root / "docs" / name).read_text(encoding="utf-8")
+            self.assertNotIn("/opt/indtkp/deploy/update.sh", text, name)
+        for name in ("indtkp-vps.md", "ilk-vps-kurulumu.md"):
+            text = (root / "docs" / name).read_text(encoding="utf-8")
+            self.assertNotIn("/opt/indtkp/deploy/configure-secrets.sh", text, name)
+        vps = (root / "docs" / "indtkp-vps.md").read_text(encoding="utf-8")
+        self.assertIn("sudo bash /opt/indtkp/current/deploy/update.sh", vps)
+        self.assertIn("sudo bash /opt/indtkp/current/deploy/install.sh", vps)
+        # The pre-fix host bootstrap must not rely on the running old updater.
+        self.assertIn("deploy/install.sh\" --converge", vps)
 
     def test_notify_ready_requires_telegram_connection(self):
         with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "@indtkp-test"}, clear=False):
