@@ -667,11 +667,12 @@ elif [[ "$checkpoint_status" != succeeded ]]; then
   systemctl is-active --quiet "$SERVICE" || unit_active=0
   journalctl --quiet --no-pager --output=cat --since "$stop_started" \
     "_SYSTEMD_INVOCATION_ID=$legacy_invocation" >"$legacy_log" 2>/dev/null || true
-  if PYTHONPATH="$old_target${PYTHONPATH:+:$PYTHONPATH}" python3 - "$legacy_log" "$stop_rc" "$unit_active" "$main_code" "$main_status" <<'PY'
+  if python3 - "$legacy_log" "$stop_rc" "$unit_active" "$main_code" "$main_status" "$new_target" <<'PY'
 import sys
-import updateflow
+sys.path.insert(0, sys.argv[6])
+from updateflow import verify_legacy_shutdown_evidence
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-ok = updateflow.verify_legacy_shutdown_evidence(
+ok = verify_legacy_shutdown_evidence(
     text, legacy_confirmed=True, stop_succeeded=int(sys.argv[2]) == 0,
     unit_inactive=int(sys.argv[3]) == 0,
     main_code=int(sys.argv[4]) if sys.argv[4].isdigit() else -1,
