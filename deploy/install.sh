@@ -56,6 +56,16 @@ if [[ ! -f "$APP_DIR/bot.py" || ! -f "$APP_DIR/requirements.txt" || ! -d "$APP_D
   echo "Clone first with read access: git clone $REPO_URL $APP_DIR" >&2
   exit 1
 fi
+# Same standard as the updater: origin must be the clean HTTPS repository URL.
+# This runs before any package/service change and before the verification fetch,
+# so a wrong, credential-bearing or unexpected remote installs nothing at all.
+origin_url=$(git -C "$APP_DIR" remote get-url origin 2>/dev/null || true)
+if [[ "$origin_url" != "https://github.com/cceyy90/indtkp-asist.git" &&
+      "$origin_url" != "https://github.com/cceyy90/indtkp-asist" ]]; then
+  echo "Refusing install: origin must be $REPO_URL (clean HTTPS, no credentials)." >&2
+  echo "Fix it with: git -C $APP_DIR remote set-url origin $REPO_URL" >&2
+  exit 1
+fi
 if [[ -r /etc/os-release ]]; then . /etc/os-release; fi
 if [[ ${ID:-} != ubuntu ]]; then
   echo "This installer is for Ubuntu VPS images; detected ${PRETTY_NAME:-unknown}." >&2

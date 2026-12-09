@@ -300,6 +300,15 @@ class VpsDeploymentTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         installer = (root / "deploy" / "install.sh").read_text(encoding="utf-8")
 
+        # The remote is validated before any package/service change and before
+        # the verification fetch, with the same standard as the updater.
+        self.assertIn('origin_url=$(git -C "$APP_DIR" remote get-url origin', installer)
+        self.assertIn("Refusing install: origin must be", installer)
+        self.assertIn('"$origin_url" != "https://github.com/cceyy90/indtkp-asist.git"', installer)
+        self.assertIn('"$origin_url" != "https://github.com/cceyy90/indtkp-asist"', installer)
+        self.assertLess(installer.index("remote get-url origin"), installer.index("apt-get install"))
+        self.assertLess(installer.index("remote get-url origin"), installer.index("fetch --prune origin main"))
+
         # A stale checkout must never be installed: verify origin/main first and
         # refuse to continue when the fetch fails.
         self.assertIn("-c credential.helper= fetch --prune origin main", installer)
@@ -332,6 +341,28 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertIn('bash "$RELEASE_DIR/deploy/update.sh"', installer)
         self.assertEqual(installer.count("mv -Tf --"), 1)
         self.assertIn('ln -s "$RELEASE_DIR" "$link_tmp"', installer)
+
+    def test_manual_runs_write_and_recover_the_update_journal(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+
+        # The transaction journal is no longer Telegram-only: a manual/SSH run
+        # (including the one-time --converge transition) must survive a power
+        # loss right after the symlink swap.
+        self.assertNotIn('if [[ "$telegram" == true ]]; then\n  recover_interrupted_switch', script)
+        self.assertIn("\nrecover_interrupted_switch\n", script)
+        self.assertIn('"$checkpoint_id" "$old_target" "$new_target" "$new_rev" "$new_target"', script)
+        self.assertIn("sys.path.insert(0, sys.argv[6])", script)
+        # Recovery precedes the fetch and the "already up to date" shortcut, so a
+        # crash after the switch can never be swallowed as a no-op update.
+        self.assertLess(
+            script.index("\nrecover_interrupted_switch\n"),
+            script.index('new_rev=$(git -C "$APP_DIR" rev-parse origin/main)'),
+        )
+        # Telegram runs still have to match their queued request id.
+        self.assertIn('[[ "$telegram" == true ]] && [[ "${txn_fields[0]}" != "$request_id" ]]', script)
+        # A manual interrupt clears its own journal once the old release runs.
+        self.assertIn('elif (( recovery_restored )) && [[ "$telegram" != true ]]; then', script)
 
     def test_secret_setup_uses_the_installed_release_environment(self):
         root = Path(__file__).resolve().parents[1]
