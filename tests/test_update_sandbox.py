@@ -9,12 +9,11 @@ with "runuser: cannot set groups: Operation not permitted", so the first
 /guncelle on the VPS failed validate_release_access() and rolled back even
 though the release itself was fine.
 
-The dynamic tests reproduce that systemd sandbox directly: a child process
-first enables NoNewPrivileges (like the unit) and then drops every capability
-the unit does not grant from its bounding set (what systemd does before
-exec), before running the updater's validate_release_access() verbatim. Only
-root can narrow a bounding set, so non-root runs skip them; the static
-assertions run everywhere.
+The dynamic tests approximate the bounding-set and NoNewPrivileges parts of
+the sandbox before running validate_release_access() verbatim; they do not
+reproduce systemd's ambient capability handling. Only root can narrow a bounding
+set, so non-root runs skip them; the static assertions cover the unit's ambient
+capability configuration everywhere.
 """
 from __future__ import annotations
 
@@ -135,6 +134,15 @@ class UpdaterSandboxContractTests(unittest.TestCase):
         self.assertIn("NoNewPrivileges=true", service)
         self.assertIn("RestrictSUIDSGID=true", service)
         self.assertIn("ProtectSystem=strict", service)
+
+    def test_unit_sets_only_the_required_ambient_identity_capabilities(self):
+        lines = UNIT_FILE.read_text(encoding="utf-8").splitlines()
+        ambient = [line for line in lines if line.startswith("AmbientCapabilities=")]
+        self.assertEqual(len(ambient), 1)
+        self.assertEqual(
+            set(ambient[0].split("=", 1)[1].split()),
+            {"CAP_SETUID", "CAP_SETGID"},
+        )
 
     def test_release_check_still_verifies_the_service_user_and_rolls_back(self):
         script = UPDATER.read_text(encoding="utf-8")
