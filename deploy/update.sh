@@ -323,19 +323,33 @@ rollback_and_fail() {
 }
 
 restore_service_if_interrupted() {
-  local exit_code=$?
+  local exit_code=$? recovery_error=""
   trap - EXIT
   remove_plaintext_backup
   if (( service_stopped )); then
     if (( switched )); then
       local restore_link="$APP_DIR/.current.exit-recovery.$$"
-      ln -s "$old_target" "$restore_link" && mv -Tf -- "$restore_link" "$CURRENT"
-      switched=0
-    fi
-    if ! systemctl is-active --quiet "$SERVICE"; then
+      if ln -s "$old_target" "$restore_link" && mv -Tf -- "$restore_link" "$CURRENT"; then
+        # The candidate may already be active. Changing the symlink does not
+        # replace its running process, so restart even when systemd says active.
+        systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
+        if ! systemctl restart "$SERVICE"; then
+          recovery_error="Eski release seçildi, ancak servis yeniden başlatılamadı; journalctl kontrol edin."
+        fi
+      else
+        recovery_error="Kesinti sonrası eski release seçilemedi; current ve journalctl kontrol edin."
+      fi
+    elif ! systemctl is-active --quiet "$SERVICE"; then
       systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
-      systemctl start "$SERVICE" >/dev/null 2>&1 || true
+      if ! systemctl start "$SERVICE"; then
+        recovery_error="Eski release servisi yeniden başlatılamadı; journalctl kontrol edin."
+      fi
     fi
+  fi
+  if [[ -n "$recovery_error" ]]; then
+    echo "$recovery_error" >&2
+    set_result failed "$recovery_error"
+    (( exit_code != 0 )) || exit_code=1
   fi
   remove_checkpoint_request
   [[ -z "$legacy_log" ]] || rm -f -- "$legacy_log"
@@ -698,8 +712,10 @@ echo "Encrypted persistent-data backup verified: ${backup_output%%$'\n'*}"
 
 next_link="$APP_DIR/.current.next.$$"
 ln -s "$new_target" "$next_link"
-mv -Tf -- "$next_link" "$CURRENT"
+# Arm recovery before the atomic rename: a signal immediately after mv must not
+# leave the EXIT handler believing the old release is still selected.
 switched=1
+mv -Tf -- "$next_link" "$CURRENT"
 if ! systemctl start "$SERVICE" || ! systemctl is-active --quiet "$SERVICE"; then
   rollback_and_fail "Yeni sürüm Telegram-ready durumuna ulaşamadı; eski sürüme dönülüyor."
 fi

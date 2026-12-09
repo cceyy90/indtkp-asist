@@ -67,6 +67,16 @@ case "${rest[0]:-}" in
 esac
 exec /usr/bin/git "$@"
 EOF
+cat > "$WORK/bin/mv" <<'EOF'
+#!/bin/bash
+if [[ "$*" == *".current.next."* && "$*" == *"/opt/indtkp/current" ]]; then
+  if [[ "$TEST_MODE" == switch-mv-fail ]]; then exit 1; fi
+  /usr/bin/mv "$@" || exit $?
+  if [[ "$TEST_MODE" == switch-interrupt ]]; then kill -TERM "$PPID"; fi
+  exit 0
+fi
+exec /usr/bin/mv "$@"
+EOF
 cat > "$WORK/bin/systemctl" <<'EOF'
 #!/bin/bash
 cmd=${1:-}
@@ -83,11 +93,22 @@ case "$cmd" in
     exit 0 ;;
   start|restart)
     current=$(basename "$(readlink -f /opt/indtkp/current)")
-    if [[ "$TEST_MODE" == ready-fail && "$current" != "$OLD_REV" ]]; then
+    printf '%s %s\n' "$cmd" "$current" >> /run/lock/indtkp/systemctl-start.calls
+    if cmp -s /etc/indtkp.env "$WORK/state-before/indtkp.env"; then
+      echo preserved >> /run/lock/indtkp/credentials-at-start
+    else
+      echo changed >> /run/lock/indtkp/credentials-at-start
+    fi
+    if [[ "$TEST_MODE" == *ready-fail* && "$current" != "$OLD_REV" ]] ||
+       [[ "$TEST_MODE" == *old-fail && "$current" == "$OLD_REV" ]]; then
       echo inactive > /run/lock/indtkp/service.state
       exit 1
     fi
     echo active > /run/lock/indtkp/service.state
+    echo "$current" > /run/lock/indtkp/running.release
+    if [[ "$TEST_MODE" == *interrupt-after-start* && "$cmd" == start && "$current" != "$OLD_REV" ]]; then
+      kill -TERM "$PPID"
+    fi
     exit 0 ;;
   show)
     case "$*" in
@@ -119,7 +140,7 @@ EOF
 cat > "$WORK/bin/systemd-run" <<'EOF'
 #!/bin/bash
 case "$TEST_MODE" in
-  success|ready-fail|checkpoint-fail|checkpoint-timeout|stop-fail|backup-*)
+  success|*ready-fail*|*interrupt*|switch-mv-fail|checkpoint-fail|checkpoint-timeout|stop-fail|backup-*)
     echo "Telegram bağlantısı doğrulandı."
     exit 0 ;;
 esac
