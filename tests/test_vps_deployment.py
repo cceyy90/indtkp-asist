@@ -401,6 +401,158 @@ class VpsDeploymentTest(unittest.TestCase):
         self.assertLess(watcher_guard, legacy_stop)
         self.assertIn("systemctl restart \"$SERVICE\"", script)  # automatic rollback retained
 
+    def test_legacy_shutdown_verification_loads_updateflow_from_candidate_release(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "deploy" / "update.sh").read_text(encoding="utf-8")
+
+        # Legacy identity still inspects the running old release's lifecycle.py
+        # and systemd InvocationID.
+        legacy_fn_start = script.index("legacy_service_invocation() {")
+        legacy_fn = script[legacy_fn_start:script.index("\n}\n", legacy_fn_start) + 3]
+        self.assertIn('[[ "$running_release" == "$old_target" && -f "$running_release/lifecycle.py" ]]', legacy_fn)
+        self.assertIn("watch_update_checkpoint_requests", legacy_fn)
+
+        # verify_legacy_shutdown_evidence() only exists in the new candidate
+        # release's updateflow.py; importing updateflow from $old_target or cwd
+        # raises AttributeError during converge from a legacy checkout/release.
+        fallback_start = script.index("elif [[ \"$checkpoint_status\" != succeeded ]]; then")
+        fallback_end = script.index("\nfi\n", fallback_start) + 4
+        fallback_block = script[fallback_start:fallback_end]
+        self.assertNotIn("old_target", fallback_block)
+        self.assertNotIn("PYTHONPATH=", fallback_block)
+        self.assertIn('"$new_target"', fallback_block)
+        self.assertIn("sys.path.insert(0, sys.argv[6])", fallback_block)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            old_target = work / "old-release"
+            new_target = work / "new-release"
+            stubs = work / "stubs"
+            proc_root = work / "proc" / "4242"
+            old_target.mkdir()
+            new_target.mkdir()
+            stubs.mkdir()
+            proc_root.mkdir(parents=True)
+            (proc_root / "cwd").symlink_to(old_target)
+
+            # Old running release: legacy lifecycle.py (no checkpoint watcher) and
+            # an older updateflow.py that predates verify_legacy_shutdown_evidence.
+            (old_target / "lifecycle.py").write_text("# legacy lifecycle without checkpoint watcher\n", encoding="utf-8")
+            (old_target / "updateflow.py").write_text("# legacy updateflow without verify_legacy_shutdown_evidence\n", encoding="utf-8")
+            shutil.copyfile(root / "updateflow.py", new_target / "updateflow.py")
+            # Ensure neither a stale checkout in cwd nor an ambient PYTHONPATH
+            # pointing at old_target can shadow $new_target/updateflow.py.
+            cwd_dir = work / "cwd"
+            cwd_dir.mkdir()
+            (cwd_dir / "updateflow.py").write_text("# stale checkout updateflow without helper\n", encoding="utf-8")
+
+            journal_file = work / "journal.txt"
+            state_file = work / "service.state"
+            rollback_file = work / "rollback.msg"
+            invocation = "0123456789abcdef0123456789abcdef"
+
+            (stubs / "systemctl").write_text(
+                "#!/bin/sh\n"
+                "cmd=${1:-}\n"
+                'case "$cmd" in\n'
+                '  show)\n'
+                '    case "$*" in\n'
+                '      *MainPID*) echo 4242 ;;\n'
+                f'      *InvocationID*) echo "{invocation}" ;;\n'
+                '      *ExecMainCode*) echo 1 ;;\n'
+                '      *ExecMainStatus*) echo 0 ;;\n'
+                '    esac\n'
+                '    exit 0 ;;\n'
+                '  stop)\n'
+                f'    echo inactive > "{state_file}"\n'
+                '    exit 0 ;;\n'
+                '  is-active)\n'
+                f'    [ "$(cat "{state_file}")" = active ] && exit 0 || exit 1 ;;\n'
+                'esac\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            (stubs / "journalctl").write_text(
+                "#!/bin/sh\n"
+                'case "$*" in\n'
+                f'  *"_SYSTEMD_INVOCATION_ID={invocation}"*) cat "{journal_file}" ;;\n'
+                'esac\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            (stubs / "systemctl").chmod(0o755)
+            (stubs / "journalctl").chmod(0o755)
+
+            harness = work / "run_fallback.sh"
+            harness.write_text(
+                "\n".join([
+                    "set -euo pipefail",
+                    'SERVICE=indtkp.service',
+                    f'PROC_ROOT="{work / "proc"}"',
+                    f'old_target="{old_target}"',
+                    f'new_target="{new_target}"',
+                    'checkpoint_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+                    'checkpoint_status="timeout"',
+                    'service_stopped=0',
+                    'legacy_log=""',
+                    f'rollback_and_fail() {{ printf "%s\\n" "$1" > "{rollback_file}"; exit 1; }}',
+                    legacy_fn,
+                    "if false; then :;",
+                    fallback_block,
+                    'printf "status=%s\\n" "$checkpoint_status"',
+                    "",
+                ]),
+                encoding="utf-8",
+            )
+
+            env = dict(os.environ)
+            env["PATH"] = f"{stubs}:{env.get('PATH', '')}"
+            # Ensure even an ambient PYTHONPATH pointing at old_target cannot shadow $new_target.
+            env["PYTHONPATH"] = str(old_target)
+
+            # 1) Clean legacy shutdown with positive cursor evidence succeeds via $new_target/updateflow.py.
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            accepted = subprocess.run(
+                ["bash", str(harness)], capture_output=True, text=True, env=env, cwd=cwd_dir,
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertIn("status=succeeded", accepted.stdout)
+            self.assertNotIn("AttributeError", accepted.stderr)
+            self.assertFalse(rollback_file.exists())
+
+            # 2) Missing cursor/drain evidence still fails closed and rejects the switch.
+            for bad_journal in (
+                "",
+                "Restart drain 6s doldu — 1 uçuş + 0 poll görevi kaldı.\nRestart cursor kaydedildi: cursor\n",
+            ):
+                with self.subTest(journal=bad_journal):
+                    rollback_file.unlink(missing_ok=True)
+                    state_file.write_text("active\n", encoding="utf-8")
+                    journal_file.write_text(bad_journal, encoding="utf-8")
+                    rejected = subprocess.run(
+                        ["bash", str(harness)], capture_output=True, text=True, env=env, cwd=cwd_dir,
+                    )
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertNotIn("AttributeError", rejected.stderr)
+                    self.assertTrue(rollback_file.exists())
+                    self.assertIn(
+                        "Legacy kapanışında drain/cursor başarısı invocation-scoped journal kanıtıyla doğrulanamadı",
+                        rollback_file.read_text(encoding="utf-8"),
+                    )
+
+            # 3) A watcher-capable running release is still rejected before stopping the service.
+            rollback_file.unlink(missing_ok=True)
+            state_file.write_text("active\n", encoding="utf-8")
+            journal_file.write_text("Restart cursor kaydedildi: cursor checkpoint\n", encoding="utf-8")
+            (old_target / "lifecycle.py").write_text("def watch_update_checkpoint_requests(): pass\n", encoding="utf-8")
+            watcher_res = subprocess.run(
+                ["bash", str(harness)], capture_output=True, text=True, env=env, cwd=cwd_dir,
+            )
+            self.assertNotEqual(watcher_res.returncode, 0)
+            self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "active")
+            self.assertIn("Eşleşen cursor checkpoint yanıtı alınamadı", rollback_file.read_text(encoding="utf-8"))
+
     def test_update_unit_file_name_matches_installed_unit(self):
         root = Path(__file__).resolve().parents[1]
         deploy = root / "deploy"
