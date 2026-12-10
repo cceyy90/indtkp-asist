@@ -743,12 +743,11 @@ def _relate_refine_roles(candidates: list[Candidate], lines: list[str]) -> None:
 def _promote_explicit_separate_multibuy_unit(
     candidates: list[Candidate], lines: list[str],
 ) -> None:
-    """Promote only a ratio-verified, unambiguous per-unit campaign amount.
+    """Select the printed multi-buy amount only when the message is unambiguous.
 
-    A separate-line "2 Al 1 Öde" amount is accepted only when it equals the
-    labelled base price divided by two. For larger bundles, the product title
-    must also state the same pack count (e.g. "3x40"), so generic campaign
-    copy cannot override the ordinary price. Multiple candidates stay closed.
+    No ratio, percentage, or derived price is calculated. The source's
+    explicitly printed amount is promoted verbatim only when there is exactly
+    one strong normal price and one separate multi-unit offer, in that order.
     """
     normal = [
         candidate for candidate in candidates
@@ -761,25 +760,13 @@ def _promote_explicit_separate_multibuy_unit(
     if len(normal) != 1 or len(multi) != 1:
         return
     base, unit = normal[0], multi[0]
-    if base.line >= unit.line or base.value <= 0:
+    if base.line >= unit.line:
         return
-    match = re.search(
-        r"\b(?P<buy>\d+)\s*al\s*(?P<pay>\d+)\s*öde\b",
-        norm(lines[unit.line][:unit.start]),
-    )
-    if not match:
+    offer_context = norm(lines[unit.line][:unit.start])
+    if not re.search(r"\\b\\d+\\s*al\\s*\\d+\\s*öde\\b", offer_context):
         return
-    buy, pay = int(match.group("buy")), int(match.group("pay"))
-    if not (buy > pay > 0):
-        return
-    if (buy, pay) != (2, 1):
-        title_context = norm("\n".join(lines[:base.line]))
-        if not re.search(rf"\b{buy}\s*[x×*]\s*\d+\b", title_context):
-            return
-    expected = base.value * pay / buy
-    if abs(expected - unit.value) <= 0.011:
-        unit.strong = True
-        unit.reason = "multi_unit"
+    unit.strong = True
+    unit.reason = "multi_unit"
 
 
 def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
