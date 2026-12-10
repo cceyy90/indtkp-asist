@@ -728,6 +728,50 @@ def _relate_refine_roles(candidates: list[Candidate], lines: list[str]) -> None:
         ):
             c.reason = "code_discounted"
 
+    _promote_explicit_separate_multibuy_unit(candidates, lines)
+
+
+def _promote_explicit_separate_multibuy_unit(
+    candidates: list[Candidate], lines: list[str],
+) -> None:
+    """Promote only a ratio-verified, unambiguous per-unit campaign amount.
+
+    A separate-line "2 Al 1 Öde" amount is accepted only when it equals the
+    labelled base price divided by two. For larger bundles, the product title
+    must also state the same pack count (e.g. "3x40"), preventing generic
+    campaign copy from overriding the ordinary price.
+    """
+    normal = [
+        candidate for candidate in candidates
+        if candidate.cls == "price" and candidate.role == "normal" and candidate.strong
+    ]
+    multi = [
+        candidate for candidate in candidates
+        if candidate.cls == "cond" and candidate.role == "multi_unit" and not candidate.strong
+    ]
+    if len(normal) != 1 or len(multi) != 1:
+        return
+    base, unit = normal[0], multi[0]
+    if base.line >= unit.line or base.value <= 0:
+        return
+    match = re.search(
+        r"\\b(?P<buy>\\d+)\\s*al\\s*(?P<pay>\\d+)\\s*öde\\b",
+        norm(lines[unit.line][:unit.start]),
+    )
+    if not match:
+        return
+    buy, pay = int(match.group("buy")), int(match.group("pay"))
+    if not (buy > pay > 0):
+        return
+    if (buy, pay) != (2, 1):
+        title_context = norm("\\n".join(lines[:base.line]))
+        if not re.search(rf"\\b{buy}\\s*[x×*]\\s*\\d+\\b", title_context):
+            return
+    expected = base.value * pay / buy
+    if abs(expected - unit.value) <= 0.011:
+        unit.strong = True
+        unit.reason = "multi_unit"
+
 
 def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
     """Yerel filtreleri koruyarak aynı teklifin tutarlarını ilişkilendir.
