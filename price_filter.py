@@ -585,6 +585,14 @@ def _relate_handle_coupon_threshold(c: Candidate, before: str, after: str, line:
 
 
 def _relate_handle_threshold_words(c: Candidate, before: str, after: str, line: str, candidates: list[Candidate]) -> bool:
+    # Explicit basket percentage price: "Sepette %25 İndirim İle: 1.335,75 TL".
+    # The printed amount is the payable price; the percentage itself is not.
+    if c.cls in {"price", "cond", "other"} and re.search(
+        r"\\bsepette\\b.*%\\s*\\d+(?:[.,]\\d+)?(?:\\s+indirim(?:li)?)?\\s+ile\\s*[:=]?\\s*$",
+        before,
+    ):
+        c.cls, c.role, c.strong = "price", "discounted", True
+        return True
     # Coupon copy often phrases a basket minimum as "2.000 TL'ye 500 TL daha
     # indirim" rather than the more easily recognized "2.000 TL ve üzeri".
     # Neither the minimum nor the discount amount is an item price.
