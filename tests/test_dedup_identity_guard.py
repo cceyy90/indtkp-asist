@@ -6,7 +6,7 @@ import unittest
 
 import appstate
 from dedupflow import dedup_before_send
-from dedupmatch import _find_matching_dedup_key, dedup_offer_key
+from dedupmatch import _find_matching_dedup_key, dedup_offer_key, titles_match_product
 
 
 class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -50,6 +50,15 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first[0], "send")
         self.assertEqual(second[0], "send")
         self.assertNotEqual(first[2], second[2])
+
+    def test_distinct_mamaaura_products_do_not_merge_by_shared_brand(self):
+        massage_oil = (
+            "MAMAAURA Yatıştırıcı Bebek Masaj Yağı Baby Sweet Dreams Oil 100 Ml"
+        )
+        diaper_cream = (
+            "MAMAAURA Pişik Önleyici Krem Baby Diaper Cream 100 Ml"
+        )
+        self.assertFalse(titles_match_product(massage_oil, diaper_cream))
 
     def test_fuzzy_match_requires_strong_identity_on_both_titles(self):
         weak_cache = {
