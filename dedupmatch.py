@@ -494,11 +494,7 @@ def _find_matching_dedup_key(
             continue
         same_asins = bool(current_asins) and current_asins == set(cand_entry.get("product_asins") or ())
         same_links = bool(current_links) and current_links == set(cand_entry.get("product_link_ids") or ())
-        same_title = (
-            can_match_title
-            and _title_has_strong_identity(cand_entry.get("title"))
-            and titles_match_product(cand_entry.get("title"), title)
-        )
+        same_title = can_match_title and titles_match_product(cand_entry.get("title"), title)
         if not (same_asins or same_links or same_title):
             continue
         rank = (0 if cand_entry.get("pending") else 1, float(cand_entry.get("last_seen", 0.0)))
@@ -512,28 +508,35 @@ def dedup_cache_target_key(
     asins: Iterable[str] = (), link_ids: Iterable[str] = (),
     *, weak_suffix: str = "unscoped",
 ) -> str:
-    """Resolve a cache key without letting weak exact-title collisions merge offers.
+    """Resolve an exact key while separating weak titles only on proven ID conflict.
 
-    Exact title keys are accepted only when both titles have strong identity.
-    Explicit product IDs remain valid evidence even for a short extracted title.
-    If an occupied exact key is unsafe and no other match exists, isolate this
-    message with a caller-supplied stable source/message suffix.
+    Existing exact-title dedup behavior is retained when product IDs are absent
+    or agree. A weak extracted title is isolated only when both messages carry
+    explicit, comparable product IDs and none of those IDs overlap. Strong
+    titles and fuzzy matching retain their established behavior.
     """
     exact_entry = cache.get(key)
-    exact_title_match = bool(
-        exact_entry
-        and _title_has_strong_identity(title)
-        and _title_has_strong_identity(exact_entry.get("title"))
-        and titles_match_product(exact_entry.get("title"), title)
-    )
-    if exact_title_match:
-        return key
-    matched_key = _find_matching_dedup_key(cache, title, asins, link_ids)
-    if matched_key:
-        return matched_key
     if exact_entry is not None:
-        return f"{key}\x00weak:{weak_suffix}"
-    return key
+        if (_title_has_strong_identity(title)
+                and _title_has_strong_identity(exact_entry.get("title"))):
+            return key
+
+        existing_asins = set(exact_entry.get("product_asins") or ())
+        incoming_asins = set(asins or ())
+        existing_links = set(exact_entry.get("product_link_ids") or ())
+        incoming_links = set(link_ids or ())
+        comparable_matches = []
+        if existing_asins and incoming_asins:
+            comparable_matches.append(bool(existing_asins & incoming_asins))
+        if existing_links and incoming_links:
+            comparable_matches.append(bool(existing_links & incoming_links))
+        if comparable_matches and not any(comparable_matches):
+            return f"{key}\\x00weak:{weak_suffix}"
+        # No comparable IDs means the old exact-key behavior remains the
+        # least surprising choice; don't break legitimate short product names.
+        return key
+
+    return _find_matching_dedup_key(cache, title, asins, link_ids) or key
 
 
 def _keep_detailed_prefix_title(entry: dict[str, Any], candidate: str) -> None:
