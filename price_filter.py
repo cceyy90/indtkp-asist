@@ -764,7 +764,7 @@ def _promote_explicit_separate_multibuy_unit(
     if base.line >= unit.line or base.value <= 0:
         return
     match = re.search(
-        r"\\b(?P<buy>\\d+)\\s*al\\s*(?P<pay>\\d+)\\s*öde\\b",
+        r"\b(?P<buy>\d+)\s*al\s*(?P<pay>\d+)\s*öde\b",
         norm(lines[unit.line][:unit.start]),
     )
     if not match:
@@ -773,8 +773,8 @@ def _promote_explicit_separate_multibuy_unit(
     if not (buy > pay > 0):
         return
     if (buy, pay) != (2, 1):
-        title_context = norm("\\n".join(lines[:base.line]))
-        if not re.search(rf"\\b{buy}\\s*[x×*]\\s*\\d+\\b", title_context):
+        title_context = norm("\n".join(lines[:base.line]))
+        if not re.search(rf"\b{buy}\s*[x×*]\s*\d+\b", title_context):
             return
     expected = base.value * pay / buy
     if abs(expected - unit.value) <= 0.011:
