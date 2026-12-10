@@ -6,7 +6,12 @@ import unittest
 
 import appstate
 from dedupflow import dedup_before_send
-from dedupmatch import _find_matching_dedup_key, dedup_offer_key, titles_match_product
+from dedupmatch import (
+    _find_matching_dedup_key,
+    dedup_cache_target_key,
+    dedup_offer_key,
+    titles_match_product,
+)
 
 
 class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
@@ -59,6 +64,27 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
             "MAMAAURA Pişik Önleyici Krem Baby Diaper Cream 100 Ml"
         )
         self.assertFalse(titles_match_product(massage_oil, diaper_cream))
+
+    def test_weak_exact_key_is_isolated_but_explicit_product_id_still_matches(self):
+        title = "MAMAAURA Baby"
+        key = dedup_offer_key(title)
+        cache = {
+            key: {
+                "title": title,
+                "failed": False,
+                "pending": False,
+                "last_seen": 1.0,
+            },
+        }
+        first = dedup_cache_target_key(cache, key, title, weak_suffix="chat-a:1")
+        second = dedup_cache_target_key(cache, key, title, weak_suffix="chat-b:2")
+        self.assertNotEqual(first, second)
+
+        cache[key]["product_asins"] = {"B012345678"}
+        same_product = dedup_cache_target_key(
+            cache, key, title, asins={"B012345678"}, weak_suffix="chat-c:3",
+        )
+        self.assertEqual(same_product, key)
 
     def test_fuzzy_match_requires_strong_identity_on_both_titles(self):
         weak_cache = {
