@@ -10,6 +10,7 @@ from dedupmatch import (
     _find_matching_dedup_key,
     dedup_cache_target_key,
     dedup_offer_key,
+    remember_dedup_product_ids,
     titles_match_product,
 )
 
@@ -81,15 +82,14 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
     def test_weak_exact_key_isolated_only_when_product_ids_conflict(self):
         title = "MAMAAURA Baby"
         key = dedup_offer_key(title)
-        cache = {
-            key: {
-                "title": title,
-                "failed": False,
-                "pending": False,
-                "last_seen": 1.0,
-                "product_asins": {"B012345678"},
-            },
+        entry = {
+            "title": title,
+            "failed": False,
+            "pending": False,
+            "last_seen": 1.0,
         }
+        cache = {key: entry}
+        remember_dedup_product_ids(cache, key, entry, {"B012345678"})
         no_id = dedup_cache_target_key(cache, key, title, weak_suffix="chat-a:1")
         self.assertEqual(no_id, key)  # preserve old behavior without evidence
         other_product = dedup_cache_target_key(
