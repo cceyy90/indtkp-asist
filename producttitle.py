@@ -506,6 +506,47 @@ def _coupon_dedup_identity(text: str) -> str:
     )
 
 
+_COMPATIBILITY_WORDS = {
+    "pc", "ps3", "ps4", "ps5", "ps5pro", "switch", "xbox",
+    "xbox360", "xboxone", "xboxseries", "playstation", "mobil", "mobile",
+    "uyumlu",
+}
+
+
+def _title_identity_word_count(title: str) -> int:
+    return sum(
+        1 for word in WORD_TOKEN_RE.findall(title or "")
+        if normalize(word) not in _COMPATIBILITY_WORDS
+        and normalize(word) not in price_filter.DEAL_WORDS
+        and normalize(word) not in price_filter.STORES
+    )
+
+
+def package_product_title(text: str, limit: int = SEARCH_QUERY_LIMIT) -> str:
+    """Return one explicit, product-like 📦 line without splitting its name."""
+    lines = [
+        line for line in (text or "").splitlines()
+        if re.match(r"\\s*📦", line)
+    ]
+    if len(lines) != 1 or ":" in lines[0] or re.search(r"[.!?]\\s", lines[0]):
+        return ""
+    title = price_filter._title_finalize(price_filter._remove_noise(lines[0]), limit)
+    words = WORD_TOKEN_RE.findall(title)
+    identity = [
+        word for word in words
+        if normalize(word) not in _COMPATIBILITY_WORDS
+        and normalize(word) not in price_filter.DEAL_WORDS
+        and normalize(word) not in price_filter.STORES
+    ]
+    title_like = [
+        word for word in identity
+        if word[:1].isupper() or any(char.isdigit() for char in word)
+    ]
+    if len(identity) < 4 or len(title_like) < 3 or price_filter.is_generic_title(title):
+        return ""
+    return title
+
+
 def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     """Farklı kaynak şablonlarından ürün adını bulup arama sorgusu kur.
 
@@ -518,19 +559,17 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     if linked:
         return linked
     raw_text = message_text(obj)
-    # A complete catalogue line marked with 📦 is stronger than a shortened
-    # teaser in the opening price line; check it before priced_catalog_title.
-    for raw_line in raw_text.splitlines():
-        if not re.match(r"\s*📦", raw_line):
-            continue
-        package_title = price_filter.extract_title(raw_line, limit=limit)
-        if package_title and not price_filter.is_generic_title(package_title):
-            return package_title
+    package_title = package_product_title(raw_text, limit=limit)
     catalog = price_filter.priced_catalog_title(raw_text)
     if catalog:
-        return price_filter.extract_title(catalog, limit=limit)
+        catalog_title = price_filter.extract_title(catalog, limit=limit)
+        if package_title and _title_identity_word_count(catalog_title) < 4:
+            return package_title
+        return catalog_title
     campaign_title = _coupon_campaign_title(raw_text, limit)
     if campaign_title:
+        if package_title and _title_identity_word_count(campaign_title) < 4:
+            return package_title
         return campaign_title
     text = URL_RE.sub(" ", raw_text)
     best_candidate = ""
@@ -550,6 +589,8 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
         if best_score is None or score > best_score:
             best_candidate, best_score = candidate, score
     best_candidate = best_candidate[:limit].strip()
+    if package_title and _title_identity_word_count(best_candidate) < 4:
+        return package_title
     complete_campaign = _campaign_title_if_clipped(
         raw_text, best_candidate, limit, allow_code_only_marker=True,
     )
