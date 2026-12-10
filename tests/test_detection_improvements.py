@@ -234,7 +234,7 @@ class CampaignPriceRegressionTest(unittest.TestCase):
         self.assertAlmostEqual(info.value, 1335.75, places=2)
         self.assertIn(info.confidence, {"high", "medium"})
 
-    def test_separate_line_multibuy_unit_prices_are_accepted_when_ratio_matches(self):
+    def test_separate_line_multibuy_prices_are_read_verbatim(self):
         cases = (
             ("MAMAAURA Yatıştırıcı Bebek Masaj Yağı - Baby Sweet Dreams Oil 100 Ml\n"
              "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 190,74 TL", 190.74),
