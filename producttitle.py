@@ -213,7 +213,19 @@ def _coupon_codes(text: str) -> list[str]:
         rf"(?i:\b(?:kod(?:u|uyla|unu)?|kupon(?:u)?)\s*[:：]?\s*)({code_pattern})\b",
         rf"\b({code_pattern})\s*\(\s*kopyalamak\s+için\s+dokun\s*\)",
     )
-    codes = [match.group(1) for pattern in patterns for match in re.finditer(pattern, text or "")]
+    source = text or ""
+    codes = [match.group(1) for pattern in patterns for match in re.finditer(pattern, source)]
+    # Some coupon cards put the code on its own line with a ticket emoji:
+    # "300 TL'ye 50 TL indirim kodu" followed by "🎟 GÜNO50".
+    # Accept only an isolated uppercase alphanumeric token containing digits,
+    # and only when the message already has explicit coupon context.
+    if re.search(r"\\b(?:kupon\\w*|indirim\\s*kodu|kampanya\\s*kodu)\\b", _campaign_norm(source)):
+        for line in source.splitlines():
+            token = re.sub(r"^[^\\w]+|[^\\w]+$", "", line.strip())
+            if (re.fullmatch(code_pattern, token)
+                    and re.search(r"[A-ZİĞÜŞÖÇ]", token)
+                    and re.search(r"\\d", token)):
+                codes.append(token)
     generic_labels = {"INDIRIM", "İNDİRİM", "KUPO", "KUPON", "COUPON", "KOD", "KODU"}
     codes = [code for code in codes if code.upper() not in generic_labels]
     return list(dict.fromkeys(codes))
