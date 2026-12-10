@@ -243,8 +243,13 @@ class CampaignPriceRegressionTest(unittest.TestCase):
         cases = (
             ("MAMAAURA Yatıştırıcı Bebek Masaj Yağı - Baby Sweet Dreams Oil 100 Ml\n"
              "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 190,74 TL", 190.74),
+            ("MAMAAURA Pişik Önleyici Krem Baby Diaper Cream 100 Ml\n"
+             "💰 Fiyat: 341,78 TL\n🎁 2 Al 1 Öde İle: 170,89 TL", 170.89),
             ("Uni Baby Newborn & Premature Islak Mendil 3x40\n"
              "💰 Fiyat: 261,05 TL\n🎁 3 Al 2 Öde İle: 174,03 TL", 174.03),
+            # Deliberately does not match a calculated ratio: the printed
+            # source amount must win verbatim, without arithmetic validation.
+            ("Test Ürünü\n💰 Fiyat: 400 TL\n🎁 2 Al 1 Öde İle: 200 TL", 200.00),
         )
         for text, expected in cases:
             with self.subTest(text=text):
