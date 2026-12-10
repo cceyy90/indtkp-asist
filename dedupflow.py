@@ -31,6 +31,7 @@ from dedupbadge import (
 from dedupmatch import (
     _keep_detailed_prefix_title,
     dedup_cache_target_key,
+    remember_dedup_product_ids,
     better_or_different_offer,
     bot_history_ids_shared,
     dedup_offer_key,
@@ -541,10 +542,12 @@ async def dedup_preload(rt: Runtime) -> None:
             media = getattr(message, "media", None)
             is_media = bool(media) and not isinstance(media, types.MessageMediaWebPage)
             raw_entities = list(getattr(message, "entities", None) or [])
+            preload_asins = product_asins(message)
+            preload_link_ids = product_link_ids(message)
             async with appstate.DEDUP_LOCK:
                 target_key = dedup_cache_target_key(
                     appstate.DEDUP_CACHE, key, title,
-                    product_asins(message), product_link_ids(message),
+                    preload_asins, preload_link_ids,
                     weak_suffix=f"{appstate.DESTINATION_ID}:{message_id}",
                 )
                 existing = appstate.DEDUP_CACHE.get(target_key)
@@ -575,10 +578,6 @@ async def dedup_preload(rt: Runtime) -> None:
                     record["kind"] = "media" if is_media else "text"
                     record["text"] = text
                     record["offer"] = terms
-                    record["product_asins"] = product_asins(message)
-                    preload_link_ids = product_link_ids(message)
-                    if preload_link_ids:
-                        record["product_link_ids"] = preload_link_ids
                     record["entities_tl"] = raw_entities
                     if editable == "bot":
                         record["bot_message_id"] = message_id
@@ -589,12 +588,16 @@ async def dedup_preload(rt: Runtime) -> None:
                     elif editable == "account":
                         record["account_message_id"] = message_id
                     appstate.DEDUP_CACHE[target_key] = record
+                    remember_dedup_product_ids(
+                        appstate.DEDUP_CACHE, target_key, record,
+                        preload_asins, preload_link_ids,
+                    )
                     added += 1
                 elif not existing.get("pending"):
-                    existing.setdefault("product_asins", set()).update(product_asins(message))
-                    preload_link_ids = product_link_ids(message)
-                    if preload_link_ids:
-                        existing.setdefault("product_link_ids", set()).update(preload_link_ids)
+                    remember_dedup_product_ids(
+                        appstate.DEDUP_CACHE, target_key, existing,
+                        preload_asins, preload_link_ids,
+                    )
                     if badge_count > 1:
                         existing["count"] = max(int(existing.get("count", 1)), badge_count)
                     else:
