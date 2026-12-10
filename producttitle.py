@@ -576,13 +576,9 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     catalog = price_filter.priced_catalog_title(raw_text)
     if catalog:
         catalog_title = price_filter.extract_title(catalog, limit=limit)
-        if package_title and _title_identity_word_count(catalog_title) < 4:
-            return package_title
         return catalog_title
     campaign_title = _coupon_campaign_title(raw_text, limit)
     if campaign_title:
-        if package_title and _title_identity_word_count(campaign_title) < 4:
-            return package_title
         return campaign_title
     text = URL_RE.sub(" ", raw_text)
     best_candidate = ""
@@ -602,8 +598,6 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
         if best_score is None or score > best_score:
             best_candidate, best_score = candidate, score
     best_candidate = best_candidate[:limit].strip()
-    if package_title and _title_identity_word_count(best_candidate) < 4:
-        return package_title
     complete_campaign = _campaign_title_if_clipped(
         raw_text, best_candidate, limit, allow_code_only_marker=True,
     )
