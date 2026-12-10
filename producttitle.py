@@ -547,6 +547,17 @@ def package_product_title(text: str, limit: int = SEARCH_QUERY_LIMIT) -> str:
     return title
 
 
+def linked_product_title_if_needed(obj: Any, text: str, limit: int = SEARCH_QUERY_LIMIT) -> str:
+    """Use a product hyperlink only when ordinary message text lacks a strong title."""
+    linked = linked_product_title(obj, limit=limit)
+    if not linked:
+        return ""
+    existing = price_filter.extract_title(text, limit=limit)
+    if not existing or price_filter.is_generic_title(existing) or _title_identity_word_count(existing) < 4:
+        return linked
+    return ""
+
+
 def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     """Farklı kaynak şablonlarından ürün adını bulup arama sorgusu kur.
 
@@ -555,11 +566,13 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     korunur, yani eski davranış bozulmaz). Metin değiştirilmez, servise istek
     atılmaz ve bildirim yoluna ek gecikme getirmez.
     """
-    linked = linked_product_title(obj, limit=limit)
-    if linked:
-        return linked
     raw_text = message_text(obj)
     package_title = package_product_title(raw_text, limit=limit)
+    if package_title:
+        return package_title
+    linked = linked_product_title_if_needed(obj, raw_text, limit=limit)
+    if linked:
+        return linked
     catalog = price_filter.priced_catalog_title(raw_text)
     if catalog:
         catalog_title = price_filter.extract_title(catalog, limit=limit)
