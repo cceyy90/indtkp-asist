@@ -169,12 +169,24 @@ def _link_is_carried(text: str, start: int, end: int, entities: Sequence[Any],
 
 
 def _url_carried(url: str, carried: set[str]) -> bool:
-    """``url`` (ya da aynı sayfa) ``carried`` kümesinde açılabiliyor mu?"""
+    """``url`` (ya da aynı ürün sayfası/ASIN) ``carried`` kümesinde mi?"""
     key = clean_url(url).rstrip("/").lower()
     if key in carried:
         return True
     base = _url_page(key)
-    return bool(base) and any(_url_page(item) == base for item in carried)
+    if base and any(_url_page(item) == base for item in carried):
+        return True
+    asin = _amazon_asin(key)
+    return bool(asin) and any(_amazon_asin(item) == asin for item in carried)
+
+
+def _amazon_asin(url: str) -> str:
+    """Extract an ASIN only from an Amazon product URL."""
+    host = re.match(r"(?:https?://)?(?:www\\.)?([^/?#]+)", url or "")
+    if not host or not host.group(1).startswith("amazon."):
+        return ""
+    match = re.search(r"/(?:dp|gp/product)/([a-z0-9]{10})(?:[/?#]|$)", url, re.I)
+    return match.group(1).upper() if match else ""
 
 
 def _url_page(url: str) -> str:
