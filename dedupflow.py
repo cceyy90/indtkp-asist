@@ -102,10 +102,6 @@ async def dedup_before_send(rt: Runtime,
                 entry["owner"] = asyncio.current_task()
                 entry["offer"] = offer
                 entry["plain_offer"] = plain_offer_for_upgrade(event, offer) if event is not None else False
-                entry["product_asins"] = product_asins(event) if event is not None else set()
-                link_ids = product_link_ids(event) if event is not None else set()
-                if link_ids:
-                    entry["product_link_ids"] = link_ids
                 if previous:
                     entry["upgrade_previous"] = previous
                     entry["count"] = int(previous.get("count", 1)) + 1
@@ -115,14 +111,16 @@ async def dedup_before_send(rt: Runtime,
                         entry["links"] = dict(old_links)
                     note_dedup_source(entry, source_name, source_link)
                 appstate.DEDUP_CACHE[target_key] = entry
+                remember_dedup_product_ids(
+                    appstate.DEDUP_CACHE, target_key, entry, current_asins, current_links,
+                )
                 return "send", token, target_key
             if not entry.get("pending"):
                 _keep_detailed_prefix_title(entry, title)
                 if event is not None:
-                    entry.setdefault("product_asins", set()).update(product_asins(event))
-                    link_ids = product_link_ids(event)
-                    if link_ids:
-                        entry.setdefault("product_link_ids", set()).update(link_ids)
+                    remember_dedup_product_ids(
+                        appstate.DEDUP_CACHE, active_key, entry, current_asins, current_links,
+                    )
                 entry["count"] += 1
                 entry["last_seen"] = time.time()
                 note_dedup_source(entry, source_name, source_link)
@@ -156,10 +154,10 @@ async def dedup_before_send(rt: Runtime,
                     appstate.DEDUP_CACHE[active_key]["owner"] = asyncio.current_task()
                     appstate.DEDUP_CACHE[active_key]["offer"] = offer
                     appstate.DEDUP_CACHE[active_key]["plain_offer"] = plain_offer_for_upgrade(event, offer) if event is not None else False
-                    appstate.DEDUP_CACHE[active_key]["product_asins"] = product_asins(event) if event is not None else set()
-                    takeover_links = product_link_ids(event) if event is not None else set()
-                    if takeover_links:
-                        appstate.DEDUP_CACHE[active_key]["product_link_ids"] = takeover_links
+                    remember_dedup_product_ids(
+                        appstate.DEDUP_CACHE, active_key, appstate.DEDUP_CACHE[active_key],
+                        current_asins, current_links,
+                    )
                     return "send", token, active_key
 
 
