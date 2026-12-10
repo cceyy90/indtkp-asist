@@ -728,6 +728,17 @@ def _relate_refine_roles(candidates: list[Candidate], lines: list[str]) -> None:
         ):
             c.reason = "code_discounted"
 
+    # A printed "Sepette %25 indirim ile: X TL (2 Adet Alımda)" is an
+    # explicitly labelled payable amount. Keep the exact source amount; do not
+    # derive it from the percentage or quantity.
+    if (c.cls in {"price", "cond", "other"}
+            and re.search(r"\\bsepette\\s+%\\s*\\d+(?:[.,]\\d+)?\\s+indirim\\s+ile\\s*[:=]?\\s*$",
+                          norm(line[:c.start]))
+            and re.fullmatch(r"\\s*\\(\\s*\\d+\\s*adet\\s+al[ıi]mda\\s*\\)\\s*",
+                             norm(line[c.end:]))):
+        c.cls, c.role, c.strong = "price", "discounted", True
+        c.reason = "discounted"
+
 
 def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
     """Yerel filtreleri koruyarak aynı teklifin tutarlarını ilişkilendir.
@@ -798,6 +809,26 @@ def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
             pass
         c.reason = c.role
     _relate_refine_roles(candidates, lines)
+
+    # A separate-line "N Al M Öde İle: X TL" amount is selected only when the
+    # same message contains exactly one strong, explicitly labelled base price
+    # and exactly one such offer. This is source extraction, not calculation;
+    # unrelated or ambiguous multi-product prices retain the old conservative
+    # behaviour.
+    explicit_buy_pay = [
+        candidate for candidate in candidates
+        if candidate.role == "multi_unit"
+        and _BUY_PAY_BEFORE_RE.search(norm(lines[candidate.line][:candidate.start]))
+    ]
+    strong_normal = [
+        candidate for candidate in candidates
+        if candidate.cls == "price" and candidate.role == "normal" and candidate.strong
+    ]
+    final_roles = {"discounted", "product_coupon", "basket_coupon",
+                   "condition_price", "member_price"}
+    if (len(explicit_buy_pay) == 1 and len(strong_normal) == 1
+            and not any(candidate.role in final_roles for candidate in candidates)):
+        explicit_buy_pay[0].strong = True
 
 
 
