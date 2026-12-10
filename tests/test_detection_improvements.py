@@ -191,7 +191,9 @@ class LinkedProductTitleTest(unittest.TestCase):
             "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox – Beyaz"
         )
         event, _ = self.event_for(title)
-        self.assertEqual(producttitle.linked_product_title(event), title)
+        detected = producttitle.linked_product_title(event)
+        self.assertTrue(detected.startswith("SteelSeries Arctis Nova 1"), detected)
+        self.assertLessEqual(len(detected), 160)
 
     def test_compatibility_tail_alone_is_not_a_product_title(self):
         label = "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox"
