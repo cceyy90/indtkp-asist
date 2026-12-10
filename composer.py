@@ -119,7 +119,21 @@ def product_links(obj: Any, limit: int = LINK_APPENDIX_LIMIT) -> list[dict[str, 
         if (info := button_link(button))
     }
     buttons = [item for item in links if item["url"].rstrip("/").lower() in button_urls]
-    return buttons[:limit] if buttons else links[:1]
+    if not buttons:
+        return links[:1]
+
+    # A product name may itself be a hidden hyperlink. If a separate button is
+    # selected as the primary product link, carry that title URL too; otherwise
+    # quote cleanup must retain the linked title line to avoid losing its only
+    # destination. CTA/search links are already excluded by is_product_link().
+    carried = list(buttons)
+    seen = {item["url"].rstrip("/").lower() for item in carried}
+    for item in links:
+        key = item["url"].rstrip("/").lower()
+        if item.get("kind") == "entity" and key not in seen:
+            carried.append(item)
+            seen.add(key)
+    return carried[:limit]
 
 
 def has_product_link(obj: Any) -> bool:
