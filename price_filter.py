@@ -731,13 +731,15 @@ def _relate_refine_roles(candidates: list[Candidate], lines: list[str]) -> None:
     # A printed "Sepette %25 indirim ile: X TL (2 Adet Alımda)" is an
     # explicitly labelled payable amount. Keep the exact source amount; do not
     # derive it from the percentage or quantity.
-    if (c.cls in {"price", "cond", "other"}
-            and re.search(r"\\bsepette\\s+%\\s*\\d+(?:[.,]\\d+)?\\s+indirim\\s+ile\\s*[:=]?\\s*$",
-                          norm(line[:c.start]))
-            and re.fullmatch(r"\\s*\\(\\s*\\d+\\s*adet\\s+al[ıi]mda\\s*\\)\\s*",
-                             norm(line[c.end:]))):
-        c.cls, c.role, c.strong = "price", "discounted", True
-        c.reason = "discounted"
+    for candidate in candidates:
+        line = lines[candidate.line]
+        if (candidate.cls in {"price", "cond", "other"}
+                and re.search(r"\bsepette\s+%\s*\d+(?:[.,]\d+)?\s+indirim\s+ile\s*[:=]?\s*$",
+                              norm(line[:candidate.start]))
+                and re.fullmatch(r"\s*\(\s*\d+\s*adet\s+al[ıi]mda\s*\)\s*",
+                                 norm(line[candidate.end:]))):
+            candidate.cls, candidate.role, candidate.strong = "price", "discounted", True
+            candidate.reason = "discounted"
 
 
 def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
