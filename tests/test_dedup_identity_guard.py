@@ -26,13 +26,18 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         appstate.DEDUP_LOCK = self.old_lock
 
     @staticmethod
-    def event(chat_id, message_id, text):
+    def event(chat_id, message_id, text, product_url):
+        entity = SimpleNamespace(
+            offset=0,
+            length=len(text.encode("utf-16-le")) // 2,
+            url=product_url,
+        )
         return SimpleNamespace(
             chat_id=chat_id,
             id=message_id,
             message=text,
             raw_text=text,
-            entities=[],
+            entities=[entity],
             media=None,
             reply_markup=None,
         )
@@ -46,10 +51,18 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(key)
 
         first = await dedup_before_send(
-            None, key, title, event=self.event(-1001000000001, 101, title),
+            None, key, title,
+            event=self.event(
+                -1001000000001, 101, title,
+                "https://www.amazon.com.tr/dp/B0AAAAAAA1",
+            ),
         )
         second = await dedup_before_send(
-            None, key, title, event=self.event(-1001000000002, 202, title),
+            None, key, title,
+            event=self.event(
+                -1001000000002, 202, title,
+                "https://www.amazon.com.tr/dp/B0BBBBBBB2",
+            ),
         )
 
         self.assertEqual(first[0], "send")
@@ -65,7 +78,7 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(titles_match_product(massage_oil, diaper_cream))
 
-    def test_weak_exact_key_is_isolated_but_explicit_product_id_still_matches(self):
+    def test_weak_exact_key_isolated_only_when_product_ids_conflict(self):
         title = "MAMAAURA Baby"
         key = dedup_offer_key(title)
         cache = {
@@ -74,13 +87,15 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
                 "failed": False,
                 "pending": False,
                 "last_seen": 1.0,
+                "product_asins": {"B012345678"},
             },
         }
-        first = dedup_cache_target_key(cache, key, title, weak_suffix="chat-a:1")
-        second = dedup_cache_target_key(cache, key, title, weak_suffix="chat-b:2")
-        self.assertNotEqual(first, second)
-
-        cache[key]["product_asins"] = {"B012345678"}
+        no_id = dedup_cache_target_key(cache, key, title, weak_suffix="chat-a:1")
+        self.assertEqual(no_id, key)  # preserve old behavior without evidence
+        other_product = dedup_cache_target_key(
+            cache, key, title, asins={"B098765432"}, weak_suffix="chat-b:2",
+        )
+        self.assertNotEqual(other_product, key)
         same_product = dedup_cache_target_key(
             cache, key, title, asins={"B012345678"}, weak_suffix="chat-c:3",
         )
