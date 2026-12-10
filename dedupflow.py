@@ -29,10 +29,8 @@ from dedupbadge import (
     strip_dedup_badge,
 )
 from dedupmatch import (
-    _find_matching_dedup_key,
     _keep_detailed_prefix_title,
-    _title_has_strong_identity,
-    titles_match_product,
+    dedup_cache_target_key,
     better_or_different_offer,
     bot_history_ids_shared,
     dedup_offer_key,
@@ -77,34 +75,16 @@ async def dedup_before_send(rt: Runtime,
             prune_dedup_cache(appstate.DEDUP_CACHE, time.time(), appstate.DEDUP_WINDOW_SECONDS, appstate.DEDUP_MAX_ENTRIES)
             current_asins = product_asins(event) if event is not None else ()
             current_links = product_link_ids(event) if event is not None else ()
-            exact_entry = appstate.DEDUP_CACHE.get(key)
-            exact_title_match = bool(
-                exact_entry
-                and _title_has_strong_identity(title)
-                and _title_has_strong_identity(exact_entry.get("title"))
-                and titles_match_product(exact_entry.get("title"), title)
+            suffix = (
+                f"{event.chat_id}:{event.id}"
+                if event is not None and getattr(event, "chat_id", None) is not None
+                and getattr(event, "id", None) is not None
+                else (source_link or f"anonymous:{id(token)}")
             )
-            matched_key = None if exact_title_match else _find_matching_dedup_key(
-                appstate.DEDUP_CACHE, title, current_asins, current_links,
+            active_key = dedup_cache_target_key(
+                appstate.DEDUP_CACHE, key, title, current_asins, current_links,
+                weak_suffix=suffix,
             )
-            if exact_title_match:
-                active_key = key
-            elif matched_key:
-                active_key = matched_key
-            elif exact_entry is not None:
-                # The sorted-token key can collide for a short/weak extracted
-                # title (e.g. only "MAMAAURA Baby"). Do not merge or overwrite
-                # that entry without strong title identity or an explicit
-                # product ID; isolate this source message instead.
-                suffix = (
-                    f"{event.chat_id}:{event.id}"
-                    if event is not None and getattr(event, "chat_id", None) is not None
-                    and getattr(event, "id", None) is not None
-                    else (source_link or f"anonymous:{id(token)}")
-                )
-                active_key = f"{key}\x00weak:{suffix}"
-            else:
-                active_key = key
             entry = appstate.DEDUP_CACHE.get(active_key)
             if entry is None or entry.get("failed") or (
                 not entry.get("pending")
@@ -558,9 +538,10 @@ async def dedup_preload(rt: Runtime) -> None:
             is_media = bool(media) and not isinstance(media, types.MessageMediaWebPage)
             raw_entities = list(getattr(message, "entities", None) or [])
             async with appstate.DEDUP_LOCK:
-                target_key = (
-                    key if key in appstate.DEDUP_CACHE
-                    else (_find_matching_dedup_key(appstate.DEDUP_CACHE, title) or key)
+                target_key = dedup_cache_target_key(
+                    appstate.DEDUP_CACHE, key, title,
+                    product_asins(message), product_link_ids(message),
+                    weak_suffix=f"{appstate.DESTINATION_ID}:{message_id}",
                 )
                 existing = appstate.DEDUP_CACHE.get(target_key)
                 if existing is None or better_or_different_offer(existing.get("offer"), terms):
