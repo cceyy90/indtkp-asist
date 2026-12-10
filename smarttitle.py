@@ -18,6 +18,7 @@ from producttitle import (
     _is_coupon_teaser_title,
     _search_query,
     linked_product_title,
+    linked_product_title_if_needed,
     package_product_title,
 )
 from sanitize import WORD_TOKEN_RE, message_text, sanitize_message
@@ -68,8 +69,8 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
         strike = price_filter.strike_spans_from_entities(body, entities)
         hints = _webpage_hints(obj)
         title, info = price_filter.analyze(body, strike, hints)
-        linked = linked_product_title(cleaned_obj)
         package_title = package_product_title(body, limit=MESSAGE_LIMIT)
+        linked = linked_product_title_if_needed(cleaned_obj, body, limit=MESSAGE_LIMIT)
         if info.reason == "birden fazla ürün bloğu: seçim belirsiz":
             product_titles = _multi_product_titles(body)
             if product_titles:
@@ -104,7 +105,10 @@ def smart_dedup_title(event: Any) -> str:
     """
     cleaned = sanitize_message(event)
     text = message_text(cleaned)
-    linked = linked_product_title(cleaned, limit=MESSAGE_LIMIT)
+    package_title = package_product_title(text, limit=MESSAGE_LIMIT)
+    if package_title:
+        return package_title
+    linked = linked_product_title_if_needed(cleaned, text, limit=MESSAGE_LIMIT)
     if linked:
         return linked
     campaign_identity = _coupon_dedup_identity(text)
