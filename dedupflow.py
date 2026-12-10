@@ -154,6 +154,10 @@ async def dedup_before_send(rt: Runtime,
                     appstate.DEDUP_CACHE[active_key]["owner"] = asyncio.current_task()
                     appstate.DEDUP_CACHE[active_key]["offer"] = offer
                     appstate.DEDUP_CACHE[active_key]["plain_offer"] = plain_offer_for_upgrade(event, offer) if event is not None else False
+                    appstate.DEDUP_CACHE[active_key]["product_asins"] = product_asins(event) if event is not None else set()
+                    takeover_links = product_link_ids(event) if event is not None else set()
+                    if takeover_links:
+                        appstate.DEDUP_CACHE[active_key]["product_link_ids"] = takeover_links
                     return "send", token, active_key
 
 
