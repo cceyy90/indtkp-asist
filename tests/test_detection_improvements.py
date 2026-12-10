@@ -202,9 +202,9 @@ class LinkedProductTitleTest(unittest.TestCase):
             "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox – Beyaz"
         )
         body = (
-            "₺1.627 — Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox\\n"
-            "👉 Ürün Linki 👈\\n"
-            "📦 " + package_title + "\\n"
+            "₺1.627 — Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox\n"
+            "👉 Ürün Linki 👈\n"
+            "📦 " + package_title + "\n"
             "💰 1.627,67 TL"
         )
         event = SimpleNamespace(
