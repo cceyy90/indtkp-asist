@@ -90,7 +90,7 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
                 or _coupon_preview_message(body, full_campaign_title)
             )
         )
-        return linked or package_title or (full_campaign_title if coupon_preview else campaign_title) or title, info
+        return package_title or linked or (full_campaign_title if coupon_preview else campaign_title) or title, info
     except Exception as exc:  # noqa: BLE001 - başlık/fiyat hatası bildirimi engellemesin
         log.warning("Başlık/fiyat tespiti başarısız (%s): %s", type(exc).__name__, exc)
         return "", price_filter.PriceInfo(None, "", "none", "hata")
