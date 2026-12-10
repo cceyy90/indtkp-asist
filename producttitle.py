@@ -521,7 +521,7 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     # A complete catalogue line marked with 📦 is stronger than a shortened
     # teaser in the opening price line; check it before priced_catalog_title.
     for raw_line in raw_text.splitlines():
-        if not re.match(r"^\\s*📦", raw_line):
+        if not re.match(r"\s*📦", raw_line):
             continue
         package_title = price_filter.extract_title(raw_line, limit=limit)
         if package_title and not price_filter.is_generic_title(package_title):
