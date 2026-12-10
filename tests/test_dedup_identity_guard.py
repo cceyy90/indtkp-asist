@@ -1,0 +1,80 @@
+"""Regressions for weak exact-key collisions in cross-source deduplication."""
+
+import asyncio
+from types import SimpleNamespace
+import unittest
+
+import appstate
+from dedupflow import dedup_before_send
+from dedupmatch import _find_matching_dedup_key, dedup_offer_key
+
+
+class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.old_cache = appstate.DEDUP_CACHE
+        self.old_lock = appstate.DEDUP_LOCK
+        appstate.DEDUP_CACHE = {}
+        appstate.DEDUP_LOCK = asyncio.Lock()
+
+    async def asyncTearDown(self):
+        appstate.DEDUP_CACHE = self.old_cache
+        appstate.DEDUP_LOCK = self.old_lock
+
+    @staticmethod
+    def event(chat_id, message_id, text):
+        return SimpleNamespace(
+            chat_id=chat_id,
+            id=message_id,
+            message=text,
+            raw_text=text,
+            entities=[],
+            media=None,
+            reply_markup=None,
+        )
+
+    async def test_same_weak_title_from_different_sources_is_not_merged(self):
+        # A title extractor can occasionally return only a shared brand/category
+        # fragment. Its exact sorted-token key must not bypass the strong-title
+        # guard used by fuzzy matching.
+        title = "MAMAAURA Baby"
+        key = dedup_offer_key(title)
+        self.assertIsNotNone(key)
+
+        first = await dedup_before_send(
+            None, key, title, event=self.event(-1001000000001, 101, title),
+        )
+        second = await dedup_before_send(
+            None, key, title, event=self.event(-1001000000002, 202, title),
+        )
+
+        self.assertEqual(first[0], "send")
+        self.assertEqual(second[0], "send")
+        self.assertNotEqual(first[2], second[2])
+
+    def test_fuzzy_match_requires_strong_identity_on_both_titles(self):
+        weak_cache = {
+            "weak": {
+                "title": "MAMAAURA Baby",
+                "failed": False,
+                "pending": False,
+                "last_seen": 1.0,
+            },
+        }
+        self.assertIsNone(_find_matching_dedup_key(weak_cache, "MAMAAURA Baby"))
+
+        strong_cache = {
+            "strong": {
+                "title": "Sony Pulse Elite Wireless Headset",
+                "failed": False,
+                "pending": False,
+                "last_seen": 1.0,
+            },
+        }
+        self.assertEqual(
+            _find_matching_dedup_key(strong_cache, "Sony Pulse Elite Wireless Headset"),
+            "strong",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
