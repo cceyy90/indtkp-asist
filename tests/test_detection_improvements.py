@@ -266,6 +266,8 @@ class CouponIdentityTest(unittest.TestCase):
         self.assertEqual(producttitle._coupon_codes(text), ["GÜNO50"])
         identity = producttitle._coupon_dedup_identity(text)
         self.assertIn("GÜNO50", identity)
+        other_identity = producttitle._coupon_dedup_identity(text.replace("GÜNO50", "GÜNO51"))
+        self.assertNotEqual(identity, other_identity)
 
 
 if __name__ == "__main__":
