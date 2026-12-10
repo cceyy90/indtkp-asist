@@ -64,7 +64,7 @@ def _package_title(text: str, hints: Sequence[str] = ()) -> str:
     """Use one explicit 📦 product line as the strongest title source."""
     package_lines = [
         line for line in (text or "").splitlines()
-        if re.match(r"\\s*📦", line)
+        if re.match(r"\s*📦", line)
     ]
     if len(package_lines) != 1:
         return ""
