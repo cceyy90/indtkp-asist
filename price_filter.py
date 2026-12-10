@@ -588,7 +588,7 @@ def _relate_handle_threshold_words(c: Candidate, before: str, after: str, line: 
     # Explicit basket percentage price: "Sepette %25 İndirim İle: 1.335,75 TL".
     # The printed amount is the payable price; the percentage itself is not.
     if c.cls in {"price", "cond", "other"} and re.search(
-        r"\\bsepette\\b.*%\\s*\\d+(?:[.,]\\d+)?(?:\\s+indirim(?:li)?)?\\s+ile\\s*[:=]?\\s*$",
+        r"\bsepette\b.*%\s*\d+(?:[.,]\d+)?(?:\s+indirim(?:li)?)?\s+ile\s*[:=]?\s*$",
         before,
     ):
         c.cls, c.role, c.strong = "price", "discounted", True
