@@ -737,17 +737,18 @@ def _relate_refine_roles(candidates: list[Candidate], lines: list[str]) -> None:
             r"\b[a-z0-9ıişğüçö]{4,}\s+kod(?:uyla|unu|u|la)?\s*$", norm(line[:c.start]),
         ):
             c.reason = "code_discounted"
-    _promote_explicit_separate_multibuy_unit(candidates)
+    _promote_explicit_separate_multibuy_unit(candidates, lines)
 
 
 def _promote_explicit_separate_multibuy_unit(
-    candidates: list[Candidate],
+    candidates: list[Candidate], lines: list[str],
 ) -> None:
-    """Select a separately printed N Al M Öde amount without calculating it.
+    """Promote only a ratio-verified, unambiguous per-unit campaign amount.
 
-    The source message must contain exactly one strong labelled base price and
-    exactly one separately printed multi-unit amount. Multiple prices/offers
-    remain ambiguous; no ratio, percentage, or derived amount is calculated.
+    A separate-line "2 Al 1 Öde" amount is accepted only when it equals the
+    labelled base price divided by two. For larger bundles, the product title
+    must also state the same pack count (e.g. "3x40"), so generic campaign
+    copy cannot override the ordinary price. Multiple candidates stay closed.
     """
     normal = [
         candidate for candidate in candidates
@@ -759,10 +760,26 @@ def _promote_explicit_separate_multibuy_unit(
     ]
     if len(normal) != 1 or len(multi) != 1:
         return
-    if normal[0].line >= multi[0].line:
+    base, unit = normal[0], multi[0]
+    if base.line >= unit.line or base.value <= 0:
         return
-    multi[0].strong = True
-    multi[0].reason = "multi_unit"
+    match = re.search(
+        r"\\b(?P<buy>\\d+)\\s*al\\s*(?P<pay>\\d+)\\s*öde\\b",
+        norm(lines[unit.line][:unit.start]),
+    )
+    if not match:
+        return
+    buy, pay = int(match.group("buy")), int(match.group("pay"))
+    if not (buy > pay > 0):
+        return
+    if (buy, pay) != (2, 1):
+        title_context = norm("\\n".join(lines[:base.line]))
+        if not re.search(rf"\\b{buy}\\s*[x×*]\\s*\\d+\\b", title_context):
+            return
+    expected = base.value * pay / buy
+    if abs(expected - unit.value) <= 0.011:
+        unit.strong = True
+        unit.reason = "multi_unit"
 
 
 def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
