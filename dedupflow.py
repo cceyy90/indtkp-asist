@@ -32,6 +32,7 @@ from dedupmatch import (
     _keep_detailed_prefix_title,
     dedup_cache_target_key,
     remember_dedup_product_ids,
+    prune_dedup_product_ids,
     better_or_different_offer,
     bot_history_ids_shared,
     dedup_offer_key,
@@ -664,4 +665,5 @@ def prune_dedup_cache(
                 del cache[key]
                 overflow -= 1
                 dropped += 1
+    prune_dedup_product_ids(cache)
     return dropped
