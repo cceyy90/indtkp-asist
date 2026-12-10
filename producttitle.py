@@ -184,22 +184,41 @@ def _search_candidate_score(candidate: str) -> int:
 def linked_product_title(obj: Any, limit: int = 160) -> str:
     """Recognize a product-name hyperlink, not CTA or search links.
 
-    Entity offsets are UTF-16. Only a single unambiguous, model-bearing label
-    spanning at least four words is trusted; otherwise keep normal extraction.
+    A product page's anchor text is stronger evidence than a model-code regex:
+    many genuine products (e.g. Sony Pulse Elite) have no alphanumeric model
+    code. Require a real product URL and enough non-CTA identity words. Keep
+    the complete anchor label intact; splitting it on em dashes can select a
+    compatibility tail such as "PS5, PS4, Switch, Xbox" instead of the name.
+    Entity offsets are UTF-16 and multiple plausible anchors remain ambiguous.
     """
     text = message_text(obj)
     candidates = []
+    compatibility = {
+        "pc", "ps3", "ps4", "ps5", "ps5pro", "switch", "xbox",
+        "xbox360", "xboxone", "xboxseries", "playstation", "mobil", "mobile",
+        "uyumlu",
+    }
     for entity in message_entities(_as_message(obj)):
         url = getattr(entity, "url", None)
-        if not url or not URL_RE.match(str(url)) or _price_search_service(str(url), ""):
+        if not url or not is_product_link(str(url)):
             continue
         label = utf16_slice(text, getattr(entity, "offset", 0), getattr(entity, "length", 0)).strip()
-        if (len(label.split()) < 4 or not price_filter._MODEL_RE.search(label)
+        words = [normalize(word) for word in WORD_TOKEN_RE.findall(label)]
+        identity_words = [
+            word for word in words
+            if word not in compatibility
+            and word not in price_filter.DEAL_WORDS
+            and word not in price_filter.STORES
+        ]
+        if (len(words) < 5 or len(identity_words) < 4
                 or price_filter.PRICE_RE.search(label) or "\n" in label
                 or price_filter.is_generic_title(label)):
             continue
-        title = price_filter.extract_title(label, limit=limit)
-        if title:
+        # Unlike extract_title(), do not split a trusted hyperlink label into
+        # dash-separated feature fragments: the anchor itself names the item.
+        title = price_filter._title_finalize(price_filter._remove_noise(label), limit)
+        title = " ".join(title.split())
+        if title and not price_filter.is_generic_title(title):
             candidates.append(title)
     return candidates[0] if len(candidates) == 1 else ""
 
@@ -211,6 +230,9 @@ def _coupon_codes(text: str) -> list[str]:
         rf"\b({code_pattern})\s+(?i:kod(?:u|uyla|unu)?|kuponu)\b",
         rf"(?i:\b(?:kod(?:u|uyla|unu)?|kupon(?:u)?)\s*[:：]?\s*)({code_pattern})\b",
         rf"\b({code_pattern})\s*\(\s*kopyalamak\s+için\s+dokun\s*\)",
+        # Coupon announcements commonly put the explicit code after 🎟,
+        # without repeating the word "kod" on that line.
+        rf"🎟️?\s*({code_pattern})\b",
     )
     codes = [match.group(1) for pattern in patterns for match in re.finditer(pattern, text or "")]
     generic_labels = {"INDIRIM", "İNDİRİM", "KUPO", "KUPON", "COUPON", "KOD", "KODU"}
