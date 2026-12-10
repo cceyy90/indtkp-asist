@@ -184,8 +184,9 @@ def _search_candidate_score(candidate: str) -> int:
 def linked_product_title(obj: Any, limit: int = 160) -> str:
     """Recognize a product-name hyperlink, not CTA or search links.
 
-    Entity offsets are UTF-16. Only a single unambiguous, model-bearing label
-    spanning at least four words is trusted; otherwise keep normal extraction.
+    Entity offsets are UTF-16. Model codes are optional: a single clear linked
+    product name such as "Sony Pulse Elite Midnight Black Wireless Headset"
+    is valid even without an alphanumeric model number.
     """
     text = message_text(obj)
     candidates = []
@@ -194,12 +195,12 @@ def linked_product_title(obj: Any, limit: int = 160) -> str:
         if not url or not URL_RE.match(str(url)) or _price_search_service(str(url), ""):
             continue
         label = utf16_slice(text, getattr(entity, "offset", 0), getattr(entity, "length", 0)).strip()
-        if (len(label.split()) < 4 or not price_filter._MODEL_RE.search(label)
-                or price_filter.PRICE_RE.search(label) or "\n" in label
+        words = WORD_TOKEN_RE.findall(label)
+        if (len(words) < 3 or price_filter.PRICE_RE.search(label) or "\n" in label
                 or price_filter.is_generic_title(label)):
             continue
         title = price_filter.extract_title(label, limit=limit)
-        if title:
+        if title and not price_filter.is_generic_title(title):
             candidates.append(title)
     return candidates[0] if len(candidates) == 1 else ""
 
@@ -495,10 +496,19 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     linked = linked_product_title(obj, limit=limit)
     if linked:
         return linked
-    catalog = price_filter.priced_catalog_title(message_text(obj))
+    raw_text = message_text(obj)
+    # A full catalogue title prefixed by 📦 is stronger than a shortened
+    # teaser in the opening price line. Prefer it before priced_catalog_title,
+    # which intentionally extracts from that first line.
+    for raw_line in raw_text.splitlines():
+        if not re.match(r"^\s*📦", raw_line):
+            continue
+        package_title = price_filter.extract_title(raw_line, limit=limit)
+        if package_title and not price_filter.is_generic_title(package_title):
+            return package_title
+    catalog = price_filter.priced_catalog_title(raw_text)
     if catalog:
         return price_filter.extract_title(catalog, limit=limit)
-    raw_text = message_text(obj)
     campaign_title = _coupon_campaign_title(raw_text, limit)
     if campaign_title:
         return campaign_title
