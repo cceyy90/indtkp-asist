@@ -19,6 +19,7 @@ import appstate
 import composer
 import price_filter as pf
 import producttitle
+import smarttitle
 from quotes import strip_quoted_detected_lines
 
 _SMART_HEADER = appstate.SMART_HEADER
@@ -192,6 +193,24 @@ class LinkedProductTitleTest(unittest.TestCase):
         )
         event, _ = self.event_for(title)
         detected = producttitle.linked_product_title(event)
+        self.assertTrue(detected.startswith("SteelSeries Arctis Nova 1"), detected)
+
+    def test_explicit_package_title_beats_short_compatibility_teaser(self):
+        package_title = (
+            "SteelSeries Arctis Nova 1 – Multi-Platform Gaming Kulaklık – Hi-Fi Sürücü – "
+            "360° Surround Ses – AirWeave Memory Foam Kulak Yastıkları – "
+            "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox – Beyaz"
+        )
+        body = (
+            "₺1.627 — Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox\\n"
+            "👉 Ürün Linki 👈\\n"
+            "📦 " + package_title + "\\n"
+            "💰 1.627,67 TL"
+        )
+        event = SimpleNamespace(
+            message=body, raw_text=body, entities=[], media=None,
+        )
+        detected, _ = smarttitle.smart_header_info(event, event, body)
         self.assertTrue(detected.startswith("SteelSeries Arctis Nova 1"), detected)
 
     def test_compatibility_tail_alone_is_not_a_product_title(self):
