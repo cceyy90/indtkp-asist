@@ -526,9 +526,9 @@ def package_product_title(text: str, limit: int = SEARCH_QUERY_LIMIT) -> str:
     """Return one explicit, product-like 📦 line without splitting its name."""
     lines = [
         line for line in (text or "").splitlines()
-        if re.match(r"\\s*📦", line)
+        if re.match(r"\s*📦", line)
     ]
-    if len(lines) != 1 or ":" in lines[0] or re.search(r"[.!?]\\s", lines[0]):
+    if len(lines) != 1 or ":" in lines[0] or re.search(r"[.!?]\s", lines[0]):
         return ""
     title = price_filter._title_finalize(price_filter._remove_noise(lines[0]), limit)
     words = WORD_TOKEN_RE.findall(title)
