@@ -230,12 +230,15 @@ class ReportedCampaignPriceTest(unittest.TestCase):
         self.assertAlmostEqual(pf.analyze(text)[1].value, 1335.75, places=2)
 
     def test_two_buy_one_pay_uses_verified_per_item_amount(self):
-        text = (
+        cases = (
             "MAMAAURA Yatıştırıcı Bebek Masaj Yağı - Baby Sweet Dreams Oil 100 Ml\n"
-            "💰 Fiyat: 381,47 TL\n"
-            "🎁 2 Al 1 Öde İle: 190,74 TL"
+            "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 190,74 TL",
+            "MAMAAURA Pişik Önleyici Krem - Baby Diaper Cream 100 Ml\n"
+            "💰 Fiyat: 341,78 TL\n🎁 2 Al 1 Öde İle: 170,89 TL",
         )
-        self.assertAlmostEqual(pf.analyze(text)[1].value, 190.74, places=2)
+        for text in cases:
+            with self.subTest(text=text):
+                self.assertAlmostEqual(pf.analyze(text)[1].value, 190.74 if "381,47" in text else 170.89, places=2)
 
     def test_three_buy_two_pay_requires_matching_pack_count(self):
         text = (
