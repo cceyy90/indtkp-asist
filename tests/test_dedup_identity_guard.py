@@ -101,7 +101,7 @@ class DedupIdentityGuardTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(same_product, key)
 
-    def test_fuzzy_match_requires_strong_identity_on_both_titles(self):
+    def test_weak_current_title_does_not_use_fuzzy_match(self):
         weak_cache = {
             "weak": {
                 "title": "MAMAAURA Baby",
