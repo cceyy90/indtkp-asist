@@ -60,13 +60,27 @@ def _multi_product_display_title(titles: Sequence[str]) -> str:
     return " — ".join(" ".join(title.split()[:5]) for title in titles)
 
 
+def _package_title(text: str, hints: Sequence[str] = ()) -> str:
+    """Use one explicit 📦 product line as the strongest title source."""
+    package_lines = [
+        line for line in (text or "").splitlines()
+        if re.match(r"\\s*📦", line)
+    ]
+    if len(package_lines) != 1:
+        return ""
+    title = price_filter.extract_title(package_lines[0], hints, limit=MESSAGE_LIMIT)
+    return title if title and not price_filter.is_generic_title(title) else ""
+
+
 def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "price_filter.PriceInfo"]:
     """Temizlenmiş mesajdan (başlık, fiyat) üret; hata olursa boş döner."""
     try:
         entities = entities_for_text(cleaned_obj, body)
         strike = price_filter.strike_spans_from_entities(body, entities)
-        title, info = price_filter.analyze(body, strike, _webpage_hints(obj))
+        hints = _webpage_hints(obj)
+        title, info = price_filter.analyze(body, strike, hints)
         linked = linked_product_title(cleaned_obj)
+        package_title = _package_title(body, hints)
         if info.reason == "birden fazla ürün bloğu: seçim belirsiz":
             product_titles = _multi_product_titles(body)
             if product_titles:
@@ -86,7 +100,7 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
                 or _coupon_preview_message(body, full_campaign_title)
             )
         )
-        return linked or (full_campaign_title if coupon_preview else campaign_title) or title, info
+        return linked or package_title or (full_campaign_title if coupon_preview else campaign_title) or title, info
     except Exception as exc:  # noqa: BLE001 - başlık/fiyat hatası bildirimi engellemesin
         log.warning("Başlık/fiyat tespiti başarısız (%s): %s", type(exc).__name__, exc)
         return "", price_filter.PriceInfo(None, "", "none", "hata")
