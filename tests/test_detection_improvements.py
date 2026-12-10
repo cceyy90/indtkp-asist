@@ -296,10 +296,16 @@ class ReportedCatalogueAndQuoteCases(unittest.TestCase):
             "👉 Ürün Linki 👈\n"
             + title + "\n🏷 16872.08 TL\n| 🛍 Amazon"
         )
+        title_offset = len(text[:text.index(title)].encode("utf-16-le")) // 2
+        entity = SimpleNamespace(
+            offset=title_offset,
+            length=len(title.encode("utf-16-le")) // 2,
+            url=LINK,
+        )
         with patch.object(appstate, "SMART_HEADER", True), \
              patch.object(appstate, "CLEAN_QUOTE_DUPLICATES", True):
             result = composer.compose_message(SimpleNamespace(
-                message=text, raw_text=text, entities=[], media=None,
+                message=text, raw_text=text, entities=[entity], media=None,
             ))
         self.assertNotIn(title, result["body"])
 
