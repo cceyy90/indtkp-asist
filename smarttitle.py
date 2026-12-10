@@ -70,8 +70,6 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
         title, info = price_filter.analyze(body, strike, hints)
         linked = linked_product_title(cleaned_obj)
         package_title = package_product_title(body, limit=MESSAGE_LIMIT)
-        if package_title and _title_identity_word_count(title) >= 4:
-            package_title = ""
         if info.reason == "birden fazla ürün bloğu: seçim belirsiz":
             product_titles = _multi_product_titles(body)
             if product_titles:
