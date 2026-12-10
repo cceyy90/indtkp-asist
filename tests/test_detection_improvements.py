@@ -18,6 +18,8 @@ import unittest
 import appstate
 import composer
 import price_filter as pf
+import producttitle
+from quotes import strip_quoted_detected_lines
 
 _SMART_HEADER = appstate.SMART_HEADER
 _CLEAN = appstate.CLEAN_QUOTE_DUPLICATES
@@ -166,6 +168,102 @@ class QuoteLayoutTest(unittest.TestCase):
     def test_existing_blank_lines_are_kept(self):
         body = composed("Fiyat düştü!\n\nRoborock Q Revo\n\nSepette 17.999 TL\n" + LINK)["body"]
         self.assertNotIn("\n\n\n", body)
+
+
+class LinkedProductTitleTest(unittest.TestCase):
+    @staticmethod
+    def event_for(label, url=LINK, **extra):
+        length = len(label.encode("utf-16-le")) // 2
+        entity = SimpleNamespace(offset=0, length=length, url=url)
+        return SimpleNamespace(
+            message=label, raw_text=label, entities=[entity], media=None, **extra,
+        ), entity
+
+    def test_non_model_product_anchor_is_a_valid_title(self):
+        title = "Sony Pulse Elite Midnight Black Wireless Headset (Bilkom Garantili)"
+        event, _ = self.event_for(title)
+        self.assertEqual(producttitle.linked_product_title(event), title)
+
+    def test_full_hyphenated_product_anchor_is_not_reduced_to_compatibility_tail(self):
+        title = (
+            "SteelSeries Arctis Nova 1 – Multi-Platform Gaming Kulaklık – Hi-Fi Sürücü – "
+            "360° Surround Ses – AirWeave Memory Foam Kulak Yastıkları – "
+            "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox – Beyaz"
+        )
+        event, _ = self.event_for(title)
+        self.assertEqual(producttitle.linked_product_title(event), title)
+
+    def test_compatibility_tail_alone_is_not_a_product_title(self):
+        label = "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox"
+        event, _ = self.event_for(label)
+        self.assertEqual(producttitle.linked_product_title(event), "")
+
+    def test_linked_title_line_is_removed_only_when_its_url_is_carried(self):
+        title = "SteelSeries Arctis Nova 3P Wireless Beyaz Gaming Kulaklık"
+        text = title + "\n💰 Fiyat: 4.703,02 TL"
+        event, entity = self.event_for(title)
+        cleaned, _ = strip_quoted_detected_lines(
+            text, [entity], title, carried_urls=[LINK],
+        )
+        self.assertEqual(cleaned, "💰 Fiyat: 4.703,02 TL")
+
+    def test_product_button_and_hidden_title_link_are_both_carried(self):
+        title = "Sony Pulse Elite Midnight Black Wireless Headset"
+        button_url = "https://www.amazon.com.tr/dp/B0OTHER0001"
+        markup = SimpleNamespace(rows=[SimpleNamespace(buttons=[
+            SimpleNamespace(text="Ürüne Git", url=button_url),
+        ])])
+        event, _ = self.event_for(title, reply_markup=markup)
+        links = composer.product_links(event)
+        self.assertEqual(
+            {item["url"] for item in links},
+            {LINK, button_url},
+        )
+
+
+class CampaignPriceRegressionTest(unittest.TestCase):
+    def test_explicit_basket_percentage_price_wins(self):
+        text = (
+            "adidas ADILETTE PLATFORM Sandalet Kadın\n"
+            "💰 Fiyat: 1.781 TL\n"
+            "🎁 Sepette %25 İndirim İle: 1.335,75 TL (2 Adet Alımda)"
+        )
+        info = pf.extract_price(text)
+        self.assertAlmostEqual(info.value, 1335.75, places=2)
+        self.assertIn(info.confidence, {"high", "medium"})
+
+    def test_separate_line_multibuy_unit_prices_are_accepted_when_ratio_matches(self):
+        cases = (
+            ("MAMAAURA Yatıştırıcı Bebek Masaj Yağı - Baby Sweet Dreams Oil 100 Ml\n"
+             "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 190,74 TL", 190.74),
+            ("Uni Baby Newborn & Premature Islak Mendil 3x40\n"
+             "💰 Fiyat: 261,05 TL\n🎁 3 Al 2 Öde İle: 174,03 TL", 174.03),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text):
+                info = pf.extract_price(text)
+                self.assertAlmostEqual(info.value, expected, places=2)
+                self.assertIn(info.confidence, {"high", "medium"})
+
+    def test_unverified_multibuy_amount_does_not_override_normal_price(self):
+        text = (
+            "MAMAAURA Yatıştırıcı Bebek Masaj Yağı 100 Ml\n"
+            "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 200 TL"
+        )
+        info = pf.extract_price(text)
+        self.assertAlmostEqual(info.value, 381.47, places=2)
+
+
+class CouponIdentityTest(unittest.TestCase):
+    def test_ticket_prefixed_coupon_code_is_part_of_campaign_identity(self):
+        text = (
+            "Hepsiburada'da 300 TL'ye 50 TL indirim kodu\n"
+            "🎟 GÜNO50\n"
+            "Tüm aktif kodlar: tazefirsat.com/indirim-kodlari"
+        )
+        self.assertEqual(producttitle._coupon_codes(text), ["GÜNO50"])
+        identity = producttitle._coupon_dedup_identity(text)
+        self.assertIn("GÜNO50", identity)
 
 
 if __name__ == "__main__":
