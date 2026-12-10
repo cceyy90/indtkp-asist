@@ -525,6 +525,13 @@ def remember_dedup_product_ids(
                 _DEDUP_PRODUCT_IDS.pop(stale_key, None)
 
 
+def prune_dedup_product_ids(cache: dict[str, dict[str, Any]]) -> None:
+    """Discard sidecar identities when their cache entry has expired or been replaced."""
+    for key, (entry, _, _) in list(_DEDUP_PRODUCT_IDS.items()):
+        if cache.get(key) is not entry:
+            _DEDUP_PRODUCT_IDS.pop(key, None)
+
+
 def _cached_product_ids(
     key: str, entry: dict[str, Any],
 ) -> tuple[set[str], set[str]]:
