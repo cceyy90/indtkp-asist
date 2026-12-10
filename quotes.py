@@ -182,7 +182,7 @@ def _url_carried(url: str, carried: set[str]) -> bool:
 
 def _amazon_asin(url: str) -> str:
     """Extract an ASIN only from an Amazon product URL."""
-    host = re.match(r"(?:https?://)?(?:www\\.)?([^/?#]+)", url or "")
+    host = re.match(r"(?:https?://)?(?:www\.)?([^/?#]+)", url or "")
     if not host or not host.group(1).startswith("amazon."):
         return ""
     match = re.search(r"/(?:dp|gp/product)/([a-z0-9]{10})(?:[/?#]|$)", url, re.I)
