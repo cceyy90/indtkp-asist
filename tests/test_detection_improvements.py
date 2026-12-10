@@ -300,7 +300,7 @@ class ReportedCatalogueAndQuoteCases(unittest.TestCase):
         entity = SimpleNamespace(
             offset=title_offset,
             length=len(title.encode("utf-16-le")) // 2,
-            url=LINK,
+            url="https://www.amazon.com.tr/dp/B0KODAK1234",
         )
         with patch.object(appstate, "SMART_HEADER", True), \
              patch.object(appstate, "CLEAN_QUOTE_DUPLICATES", True):
