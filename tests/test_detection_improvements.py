@@ -13,6 +13,7 @@ Her senaryo gerçek bir kayba karşılık gelir (kanal mesajı biçimleri):
 * Alıntıdan ürün adı satırı silinince geriye boş satır kalıyordu.
 """
 from types import SimpleNamespace
+from unittest.mock import patch
 import unittest
 
 import appstate
