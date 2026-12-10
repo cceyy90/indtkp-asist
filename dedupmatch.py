@@ -503,6 +503,93 @@ def _find_matching_dedup_key(
     return best_key
 
 
+_DEDUP_PRODUCT_IDS: dict[str, tuple[dict[str, Any], set[str], set[str]]] = {}
+
+
+def remember_dedup_product_ids(
+    cache: dict[str, dict[str, Any]], key: str, entry: dict[str, Any],
+    asins: Iterable[str] = (), link_ids: Iterable[str] = (),
+) -> None:
+    """Keep preloaded product IDs beside cache entries without changing cache shape."""
+    previous = _DEDUP_PRODUCT_IDS.get(key)
+    if previous and previous[0] is entry:
+        asins = set(previous[1]) | set(asins or ())
+        link_ids = set(previous[2]) | set(link_ids or ())
+    else:
+        asins = set(asins or ()) | set(entry.get("product_asins") or ())
+        link_ids = set(link_ids or ()) | set(entry.get("product_link_ids") or ())
+    _DEDUP_PRODUCT_IDS[key] = (entry, set(asins), set(link_ids))
+    if len(_DEDUP_PRODUCT_IDS) > len(cache):
+        prune_dedup_product_ids(cache)
+
+
+def prune_dedup_product_ids(cache: dict[str, dict[str, Any]]) -> None:
+    """Discard sidecar identities when their cache entry has expired or been replaced."""
+    for key, (entry, _, _) in list(_DEDUP_PRODUCT_IDS.items()):
+        if cache.get(key) is not entry:
+            _DEDUP_PRODUCT_IDS.pop(key, None)
+
+
+def _cached_product_ids(
+    key: str, entry: dict[str, Any],
+) -> tuple[set[str], set[str]]:
+    tracked = _DEDUP_PRODUCT_IDS.get(key)
+    if tracked and tracked[0] is entry:
+        return set(tracked[1]), set(tracked[2])
+    return set(entry.get("product_asins") or ()), set(entry.get("product_link_ids") or ())
+
+
+def _find_product_id_match(
+    cache: dict[str, dict[str, Any]], asins: Iterable[str], link_ids: Iterable[str],
+    *, exclude_key: str | None = None,
+) -> str | None:
+    incoming_asins, incoming_links = set(asins or ()), set(link_ids or ())
+    if not incoming_asins and not incoming_links:
+        return None
+    for candidate_key, candidate_entry in cache.items():
+        if candidate_key == exclude_key:
+            continue
+        candidate_asins, candidate_links = _cached_product_ids(candidate_key, candidate_entry)
+        if incoming_asins and candidate_asins and incoming_asins & candidate_asins:
+            return candidate_key
+        if incoming_links and candidate_links and incoming_links & candidate_links:
+            return candidate_key
+    return None
+
+
+def dedup_cache_target_key(
+    cache: dict[str, dict[str, Any]], key: str, title: str,
+    asins: Iterable[str] = (), link_ids: Iterable[str] = (),
+    *, weak_suffix: str = "unscoped",
+) -> str:
+    """Separate weak exact-title collisions only when explicit product IDs conflict."""
+    exact_entry = cache.get(key)
+    if exact_entry is not None:
+        if (_title_has_strong_identity(title)
+                and _title_has_strong_identity(exact_entry.get("title"))):
+            return key
+        existing_asins, existing_links = _cached_product_ids(key, exact_entry)
+        incoming_asins, incoming_links = set(asins or ()), set(link_ids or ())
+        comparable_matches = []
+        if existing_asins and incoming_asins:
+            comparable_matches.append(bool(existing_asins & incoming_asins))
+        if existing_links and incoming_links:
+            comparable_matches.append(bool(existing_links & incoming_links))
+        if comparable_matches and not any(comparable_matches):
+            return (
+                _find_product_id_match(
+                    cache, incoming_asins, incoming_links, exclude_key=key,
+                )
+                or f"{key}::weak:{weak_suffix}"
+            )
+        return key
+    return (
+        _find_product_id_match(cache, asins, link_ids)
+        or _find_matching_dedup_key(cache, title, asins, link_ids)
+        or key
+    )
+
+
 def _keep_detailed_prefix_title(entry: dict[str, Any], candidate: str) -> None:
     """Güvenli uzun-adevamı eşleşmesinde model kodlu zengin adı kayda taşı.
 
