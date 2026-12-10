@@ -20,6 +20,7 @@ import composer
 import price_filter as pf
 import producttitle
 import smarttitle
+from quotes import strip_quoted_detected_lines
 
 _SMART_HEADER = appstate.SMART_HEADER
 _CLEAN = appstate.CLEAN_QUOTE_DUPLICATES
@@ -273,3 +274,35 @@ class ReportedQuoteDuplicateTest(unittest.TestCase):
         title = "Kodak Pixpro 4Kvr360 Aksiyon Kamerası"
         out = composed(f"{title}\n🏷 16872.08 TL\n{title}")
         self.assertNotIn(title, out["body"])
+
+
+class SameAmazonProductLinkTest(unittest.TestCase):
+    def test_different_amazon_paths_with_same_asin_carry_the_title_link(self):
+        title = "Sony Pulse Elite Midnight Black Wireless Headset"
+        quoted = f"{title}\n💰 Fiyat: 5.459,65 TL"
+        title_url = "https://www.amazon.com.tr/gp/product/B0PULSE123?ref=title"
+        button_url = "https://www.amazon.com.tr/dp/B0PULSE123?tag=button"
+        entity = SimpleNamespace(
+            offset=0,
+            length=len(title.encode("utf-16-le")) // 2,
+            url=title_url,
+        )
+        cleaned, _ = strip_quoted_detected_lines(
+            quoted, [entity], title, carried_urls=[button_url],
+        )
+        self.assertNotIn(title, cleaned)
+
+    def test_different_asin_does_not_carry_the_title_link(self):
+        title = "Sony Pulse Elite Midnight Black Wireless Headset"
+        quoted = f"{title}\n💰 Fiyat: 5.459,65 TL"
+        title_url = "https://www.amazon.com.tr/gp/product/B0PULSE123?ref=title"
+        other_url = "https://www.amazon.com.tr/dp/B0OTHER123?tag=button"
+        entity = SimpleNamespace(
+            offset=0,
+            length=len(title.encode("utf-16-le")) // 2,
+            url=title_url,
+        )
+        retained, _ = strip_quoted_detected_lines(
+            quoted, [entity], title, carried_urls=[other_url],
+        )
+        self.assertIn(title, retained)
