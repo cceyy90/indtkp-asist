@@ -181,12 +181,47 @@ def _search_candidate_score(candidate: str) -> int:
     return score
 
 
-def linked_product_title(obj: Any, limit: int = 160) -> str:
-    """Recognize a product-name hyperlink, not CTA or search links.
+_COMPATIBILITY_WORDS = {
+    "pc", "ps3", "ps4", "ps5", "ps5pro", "switch", "xbox",
+    "xbox360", "xboxone", "xboxseries", "playstation", "mobil", "mobile",
+    "uyumlu",
+}
 
-    Entity offsets are UTF-16. Only a single unambiguous, model-bearing label
-    spanning at least four words is trusted; otherwise keep normal extraction.
-    """
+
+def _title_identity_words(title: str) -> list[str]:
+    return [
+        word for word in WORD_TOKEN_RE.findall(title or "")
+        if normalize(word) not in _COMPATIBILITY_WORDS
+        and normalize(word) not in price_filter.DEAL_WORDS
+        and normalize(word) not in price_filter.STORES
+    ]
+
+
+def _title_identity_word_count(title: str) -> int:
+    return len(_title_identity_words(title))
+
+
+def package_product_title(text: str, limit: int = SEARCH_QUERY_LIMIT) -> str:
+    """Return one explicit, product-like 📦 line without splitting its name."""
+    lines = [
+        line for line in (text or "").splitlines()
+        if re.match(r"\s*📦", line)
+    ]
+    if len(lines) != 1 or ":" in lines[0] or re.search(r"[.!?]\s", lines[0]):
+        return ""
+    title = price_filter._title_finalize(price_filter._remove_noise(lines[0]), limit)
+    identity = _title_identity_words(title)
+    title_like = [
+        word for word in identity
+        if word[:1].isupper() or any(char.isdigit() for char in word)
+    ]
+    if len(identity) < 4 or len(title_like) < 3 or price_filter.is_generic_title(title):
+        return ""
+    return title
+
+
+def linked_product_title(obj: Any, limit: int = 160) -> str:
+    """Recognize a real product-name hyperlink, not CTA or compatibility text."""
     text = message_text(obj)
     candidates = []
     for entity in message_entities(_as_message(obj)):
@@ -194,15 +229,15 @@ def linked_product_title(obj: Any, limit: int = 160) -> str:
         if not url or not URL_RE.match(str(url)) or _price_search_service(str(url), ""):
             continue
         label = utf16_slice(text, getattr(entity, "offset", 0), getattr(entity, "length", 0)).strip()
-        if (len(label.split()) < 4 or not price_filter._MODEL_RE.search(label)
-                or price_filter.PRICE_RE.search(label) or "\n" in label
-                or price_filter.is_generic_title(label)):
+        if not label or price_filter.PRICE_RE.search(label) or "\n" in label:
             continue
-        title = price_filter.extract_title(label, limit=limit)
+        cleaned = price_filter._remove_noise(label)
+        if price_filter.is_generic_title(cleaned) or _title_identity_word_count(cleaned) < 4:
+            continue
+        title = price_filter._title_finalize(cleaned, limit)
         if title:
             candidates.append(title)
     return candidates[0] if len(candidates) == 1 else ""
-
 
 def _coupon_codes(text: str) -> list[str]:
     """Return explicit uppercase promo codes, excluding ordinary words near "kod"."""
@@ -211,6 +246,7 @@ def _coupon_codes(text: str) -> list[str]:
         rf"\b({code_pattern})\s+(?i:kod(?:u|uyla|unu)?|kuponu)\b",
         rf"(?i:\b(?:kod(?:u|uyla|unu)?|kupon(?:u)?)\s*[:：]?\s*)({code_pattern})\b",
         rf"\b({code_pattern})\s*\(\s*kopyalamak\s+için\s+dokun\s*\)",
+        rf"🎟️?\s*({code_pattern})\b",
     )
     codes = [match.group(1) for pattern in patterns for match in re.finditer(pattern, text or "")]
     generic_labels = {"INDIRIM", "İNDİRİM", "KUPO", "KUPON", "COUPON", "KOD", "KODU"}
@@ -495,12 +531,18 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
     linked = linked_product_title(obj, limit=limit)
     if linked:
         return linked
-    catalog = price_filter.priced_catalog_title(message_text(obj))
-    if catalog:
-        return price_filter.extract_title(catalog, limit=limit)
     raw_text = message_text(obj)
+    package_title = package_product_title(raw_text, limit=limit)
+    catalog = price_filter.priced_catalog_title(raw_text)
+    if catalog:
+        catalog_title = price_filter.extract_title(catalog, limit=limit)
+        if package_title and _title_identity_word_count(catalog_title) < 4:
+            return package_title
+        return catalog_title
     campaign_title = _coupon_campaign_title(raw_text, limit)
     if campaign_title:
+        if package_title and _title_identity_word_count(campaign_title) < 4:
+            return package_title
         return campaign_title
     text = URL_RE.sub(" ", raw_text)
     best_candidate = ""
@@ -520,6 +562,8 @@ def _search_query(obj: Any, limit: int = SEARCH_QUERY_LIMIT) -> str:
         if best_score is None or score > best_score:
             best_candidate, best_score = candidate, score
     best_candidate = best_candidate[:limit].strip()
+    if package_title and _title_identity_word_count(best_candidate) < 4:
+        return package_title
     complete_campaign = _campaign_title_if_clipped(
         raw_text, best_candidate, limit, allow_code_only_marker=True,
     )
