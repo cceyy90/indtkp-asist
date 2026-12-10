@@ -60,18 +60,6 @@ def _multi_product_display_title(titles: Sequence[str]) -> str:
     return " — ".join(" ".join(title.split()[:5]) for title in titles)
 
 
-def _package_title(text: str, hints: Sequence[str] = ()) -> str:
-    """Use one explicit 📦 product line as the strongest title source."""
-    package_lines = [
-        line for line in (text or "").splitlines()
-        if re.match(r"\s*📦", line)
-    ]
-    if len(package_lines) != 1:
-        return ""
-    title = price_filter.extract_title(package_lines[0], hints, limit=MESSAGE_LIMIT)
-    return title if title and not price_filter.is_generic_title(title) else ""
-
-
 def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "price_filter.PriceInfo"]:
     """Temizlenmiş mesajdan (başlık, fiyat) üret; hata olursa boş döner."""
     try:
@@ -80,7 +68,9 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
         hints = _webpage_hints(obj)
         title, info = price_filter.analyze(body, strike, hints)
         linked = linked_product_title(cleaned_obj)
-        package_title = _package_title(body, hints)
+        package_title = package_product_title(body, limit=MESSAGE_LIMIT)
+        if package_title and _title_identity_word_count(title) >= 4:
+            package_title = ""
         if info.reason == "birden fazla ürün bloğu: seçim belirsiz":
             product_titles = _multi_product_titles(body)
             if product_titles:
