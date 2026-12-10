@@ -18,6 +18,7 @@ from producttitle import (
     _is_coupon_teaser_title,
     _search_query,
     linked_product_title,
+    package_product_title,
 )
 from sanitize import WORD_TOKEN_RE, message_text, sanitize_message
 from typing import Any
