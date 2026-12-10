@@ -763,7 +763,7 @@ def _promote_explicit_separate_multibuy_unit(
     if base.line >= unit.line:
         return
     offer_context = norm(lines[unit.line][:unit.start])
-    if not re.search(r"\\b\\d+\\s*al\\s*\\d+\\s*öde\\b", offer_context):
+    if not re.search(r"\b\d+\s*al\s*\d+\s*öde\b", offer_context):
         return
     unit.strong = True
     unit.reason = "multi_unit"
