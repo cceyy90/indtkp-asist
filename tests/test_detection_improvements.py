@@ -18,6 +18,8 @@ import unittest
 import appstate
 import composer
 import price_filter as pf
+import producttitle
+import smarttitle
 
 _SMART_HEADER = appstate.SMART_HEADER
 _CLEAN = appstate.CLEAN_QUOTE_DUPLICATES
@@ -170,3 +172,101 @@ class QuoteLayoutTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LinkedProductTitleTest(unittest.TestCase):
+    @staticmethod
+    def event_for(text, url=None):
+        entities = []
+        if url:
+            entities.append(SimpleNamespace(
+                offset=0,
+                length=len(text.encode("utf-16-le")) // 2,
+                url=url,
+            ))
+        return SimpleNamespace(
+            message=text, raw_text=text, entities=entities, media=None,
+            reply_markup=None,
+        )
+
+    def test_linked_sony_title_without_model_number_is_recognized(self):
+        title = "Sony Pulse Elite Midnight Black Wireless Headset (Bilkom Garantili)"
+        event = self.event_for(title, "https://www.amazon.com.tr/dp/B0PULSE123")
+        detected = producttitle.linked_product_title(event)
+        self.assertTrue(detected.startswith("Sony Pulse Elite"), detected)
+        self.assertIn("Wireless Headset", detected)
+
+    def test_compatibility_tail_is_not_mistaken_for_product_name(self):
+        tail = "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox"
+        event = self.event_for(tail, "https://www.amazon.com.tr/dp/B0PULSE123")
+        self.assertEqual(producttitle.linked_product_title(event), "")
+
+    def test_package_title_beats_weak_compatibility_teaser(self):
+        package_title = (
+            "SteelSeries Arctis Nova 1 – Multi-Platform Gaming Kulaklık – Hi-Fi Sürücü – "
+            "360° Surround Ses – AirWeave Memory Foam Kulak Yastıkları – "
+            "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox – Beyaz"
+        )
+        body = (
+            "₺1.627 — Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox\n"
+            "👉 Ürün Linki 👈\n"
+            f"📦 {package_title}\n"
+            "💰 1.627,67 TL"
+        )
+        event = self.event_for(body)
+        header_title, _ = smarttitle.smart_header_info(event, event, body)
+        query_title = producttitle._search_query(event)
+        self.assertTrue(header_title.startswith("SteelSeries Arctis Nova 1"), header_title)
+        self.assertTrue(query_title.startswith("SteelSeries Arctis Nova 1"), query_title)
+
+
+class ReportedCampaignPriceTest(unittest.TestCase):
+    def test_explicit_basket_percentage_price_wins(self):
+        text = (
+            "adidas ADILETTE PLATFORM Sandalet Kadın\n"
+            "💰 Fiyat: 1.781 TL\n"
+            "🎁 Sepette %25 İndirim İle: 1.335,75 TL (2 Adet Alımda)"
+        )
+        self.assertAlmostEqual(pf.analyze(text)[1].value, 1335.75, places=2)
+
+    def test_two_buy_one_pay_uses_verified_per_item_amount(self):
+        text = (
+            "MAMAAURA Yatıştırıcı Bebek Masaj Yağı - Baby Sweet Dreams Oil 100 Ml\n"
+            "💰 Fiyat: 381,47 TL\n"
+            "🎁 2 Al 1 Öde İle: 190,74 TL"
+        )
+        self.assertAlmostEqual(pf.analyze(text)[1].value, 190.74, places=2)
+
+    def test_three_buy_two_pay_requires_matching_pack_count(self):
+        text = (
+            "Uni Baby Newborn & Premature Islak Mendil 3x40\n"
+            "💰 Fiyat: 261,05 TL\n"
+            "🎁 3 Al 2 Öde İle: 174,03 TL"
+        )
+        self.assertAlmostEqual(pf.analyze(text)[1].value, 174.03, places=2)
+
+    def test_unverified_multi_buy_amount_does_not_override_base_price(self):
+        text = (
+            "MAMAAURA Yatıştırıcı Bebek Masaj Yağı 100 Ml\n"
+            "💰 Fiyat: 381,47 TL\n"
+            "🎁 2 Al 1 Öde İle: 200 TL"
+        )
+        self.assertAlmostEqual(pf.analyze(text)[1].value, 381.47, places=2)
+
+    def test_ticket_prefixed_coupon_code_is_part_of_campaign_identity(self):
+        text = (
+            "Hepsiburada'da 300 TL'ye 50 TL indirim kodu\n"
+            "🎟 GÜNO50\n"
+            "Tüm aktif kodlar: tazefirsat.com/indirim-kodlari"
+        )
+        identity = producttitle._coupon_dedup_identity(text)
+        other_identity = producttitle._coupon_dedup_identity(text.replace("GÜNO50", "GÜNO51"))
+        self.assertIn("GÜNO50", identity)
+        self.assertNotEqual(identity, other_identity)
+
+
+class ReportedQuoteDuplicateTest(unittest.TestCase):
+    def test_plain_duplicate_product_title_is_removed_from_quote(self):
+        title = "Kodak Pixpro 4Kvr360 Aksiyon Kamerası"
+        out = composed(f"{title}\n🏷 16872.08 TL\n{title}")
+        self.assertNotIn(title, out["body"])
