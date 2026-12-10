@@ -29,8 +29,10 @@ from dedupbadge import (
     strip_dedup_badge,
 )
 from dedupmatch import (
-    _find_matching_dedup_key,
     _keep_detailed_prefix_title,
+    dedup_cache_target_key,
+    remember_dedup_product_ids,
+    prune_dedup_product_ids,
     better_or_different_offer,
     bot_history_ids_shared,
     dedup_offer_key,
@@ -73,13 +75,17 @@ async def dedup_before_send(rt: Runtime,
     while True:
         async with appstate.DEDUP_LOCK:
             prune_dedup_cache(appstate.DEDUP_CACHE, time.time(), appstate.DEDUP_WINDOW_SECONDS, appstate.DEDUP_MAX_ENTRIES)
-            active_key = (
-                key if key in appstate.DEDUP_CACHE
-                else (_find_matching_dedup_key(
-                    appstate.DEDUP_CACHE, title,
-                    product_asins(event) if event is not None else (),
-                    product_link_ids(event) if event is not None else (),
-                ) or key)
+            current_asins = product_asins(event) if event is not None else ()
+            current_links = product_link_ids(event) if event is not None else ()
+            suffix = (
+                f"{event.chat_id}:{event.id}"
+                if event is not None and getattr(event, "chat_id", None) is not None
+                and getattr(event, "id", None) is not None
+                else (source_link or f"anonymous:{id(token)}")
+            )
+            active_key = dedup_cache_target_key(
+                appstate.DEDUP_CACHE, key, title, current_asins, current_links,
+                weak_suffix=suffix,
             )
             entry = appstate.DEDUP_CACHE.get(active_key)
             if entry is None or entry.get("failed") or (
@@ -533,10 +539,13 @@ async def dedup_preload(rt: Runtime) -> None:
             media = getattr(message, "media", None)
             is_media = bool(media) and not isinstance(media, types.MessageMediaWebPage)
             raw_entities = list(getattr(message, "entities", None) or [])
+            preload_asins = product_asins(message)
+            preload_link_ids = product_link_ids(message)
             async with appstate.DEDUP_LOCK:
-                target_key = (
-                    key if key in appstate.DEDUP_CACHE
-                    else (_find_matching_dedup_key(appstate.DEDUP_CACHE, title) or key)
+                target_key = dedup_cache_target_key(
+                    appstate.DEDUP_CACHE, key, title,
+                    preload_asins, preload_link_ids,
+                    weak_suffix=f"{appstate.DESTINATION_ID}:{message_id}",
                 )
                 existing = appstate.DEDUP_CACHE.get(target_key)
                 if existing is None or better_or_different_offer(existing.get("offer"), terms):
@@ -576,8 +585,16 @@ async def dedup_preload(rt: Runtime) -> None:
                     elif editable == "account":
                         record["account_message_id"] = message_id
                     appstate.DEDUP_CACHE[target_key] = record
+                    remember_dedup_product_ids(
+                        appstate.DEDUP_CACHE, target_key, record,
+                        preload_asins, preload_link_ids,
+                    )
                     added += 1
                 elif not existing.get("pending"):
+                    remember_dedup_product_ids(
+                        appstate.DEDUP_CACHE, target_key, existing,
+                        preload_asins, preload_link_ids,
+                    )
                     if badge_count > 1:
                         existing["count"] = max(int(existing.get("count", 1)), badge_count)
                     else:
@@ -644,4 +661,6 @@ def prune_dedup_cache(
                 del cache[key]
                 overflow -= 1
                 dropped += 1
+    if dropped:
+        prune_dedup_product_ids(cache)
     return dropped
