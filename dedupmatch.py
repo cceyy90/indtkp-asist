@@ -507,6 +507,35 @@ def _find_matching_dedup_key(
     return best_key
 
 
+def dedup_cache_target_key(
+    cache: dict[str, dict[str, Any]], key: str, title: str,
+    asins: Iterable[str] = (), link_ids: Iterable[str] = (),
+    *, weak_suffix: str = "unscoped",
+) -> str:
+    """Resolve a cache key without letting weak exact-title collisions merge offers.
+
+    Exact title keys are accepted only when both titles have strong identity.
+    Explicit product IDs remain valid evidence even for a short extracted title.
+    If an occupied exact key is unsafe and no other match exists, isolate this
+    message with a caller-supplied stable source/message suffix.
+    """
+    exact_entry = cache.get(key)
+    exact_title_match = bool(
+        exact_entry
+        and _title_has_strong_identity(title)
+        and _title_has_strong_identity(exact_entry.get("title"))
+        and titles_match_product(exact_entry.get("title"), title)
+    )
+    if exact_title_match:
+        return key
+    matched_key = _find_matching_dedup_key(cache, title, asins, link_ids)
+    if matched_key:
+        return matched_key
+    if exact_entry is not None:
+        return f"{key}\x00weak:{weak_suffix}"
+    return key
+
+
 def _keep_detailed_prefix_title(entry: dict[str, Any], candidate: str) -> None:
     """Güvenli uzun-adevamı eşleşmesinde model kodlu zengin adı kayda taşı.
 
