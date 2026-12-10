@@ -213,6 +213,9 @@ _COND_BEFORE_RE = re.compile(
 # sayılıyordu. Yalnız satır SONU aranır; "3 al 2 öde" bir cümle içinde
 # geçiyorsa (ör. "3 al 2 öde fırsatı") tutar etkilenmez.
 _BUY_PAY_BEFORE_RE = re.compile(r"\d+\s*al\s*\d+\s*öde\b.*$")
+_BUY_PAY_EXPRESSION_RE = re.compile(
+    r"\b(?P<buy>\d+)\s*al\s*(?P<pay>\d+)\s*öde\b", re.IGNORECASE,
+)
 _BUY_PAY_TOTAL_RE = re.compile(r"\b(?:ile\s+)?toplam\s*[:=]?\s*$")
 _FIRST_PARTY_RE = re.compile(r"\b1p\b")                    # Amazon (1P) son fiyatı → eski/başka fiyat
 # Kampanya koşulu tutarı: "2. ürün 1 TL", "ikinci ürüne 1₺", "2. ürün: 1 TL",
@@ -585,6 +588,16 @@ def _relate_handle_coupon_threshold(c: Candidate, before: str, after: str, line:
 
 
 def _relate_handle_threshold_words(c: Candidate, before: str, after: str, line: str, candidates: list[Candidate]) -> bool:
+    # "Sepette %25 indirim ile: 1.335,75 TL" explicitly labels the following
+    # amount as the payable price. Without this role it competed equally with
+    # the ordinary price and made an otherwise clear single-product offer
+    # ambiguous. The trailing "2 Adet Alımda" note does not change that meaning.
+    if c.cls in {"price", "cond", "other"} and re.search(
+        r"\bsepette\b.*%\s*\d+(?:[.,]\d+)?(?:\s+indirim(?:li)?)?\s+ile\s*[:=]?\s*$",
+        before,
+    ):
+        c.cls, c.role, c.strong = "price", "discounted", True
+        return True
     # Coupon copy often phrases a basket minimum as "2.000 TL'ye 500 TL daha
     # indirim" rather than the more easily recognized "2.000 TL ve üzeri".
     # Neither the minimum nor the discount amount is an item price.
@@ -727,6 +740,42 @@ def _relate_refine_roles(candidates: list[Candidate], lines: list[str]) -> None:
             r"\b[a-z0-9ıişğüçö]{4,}\s+kod(?:uyla|unu|u|la)?\s*$", norm(line[:c.start]),
         ):
             c.reason = "code_discounted"
+    _promote_verified_separate_multibuy_unit(candidates, lines)
+
+
+def _promote_verified_separate_multibuy_unit(
+    candidates: list[Candidate], lines: list[str],
+) -> None:
+    """Promote a separate-line multi-buy amount only when its arithmetic proves the unit price.
+
+    For "2 Al 1 Öde" the per-item payable amount must equal base_price * 1/2;
+    for "3 Al 2 Öde" it must equal base_price * 2/3. This narrow cross-line
+    check does not let an arbitrary lower campaign amount replace a labelled
+    price, and leaves same-line handling unchanged.
+    """
+    normal = [
+        candidate for candidate in candidates
+        if candidate.cls == "price" and candidate.role == "normal" and candidate.strong
+    ]
+    multi = [
+        candidate for candidate in candidates
+        if candidate.cls == "cond" and candidate.role == "multi_unit" and not candidate.strong
+    ]
+    if len(normal) != 1 or len(multi) != 1:
+        return
+    base, unit = normal[0], multi[0]
+    if base.line >= unit.line:
+        return
+    match = _BUY_PAY_EXPRESSION_RE.search(norm(lines[unit.line][:unit.start]))
+    if not match:
+        return
+    buy, pay = int(match.group("buy")), int(match.group("pay"))
+    if not (buy > pay > 0) or base.value <= 0:
+        return
+    expected = base.value * pay / buy
+    if abs(expected - unit.value) <= 0.011:
+        unit.strong = True
+        unit.reason = "verified_multi_unit"
 
 
 def _relate_candidates(text: str, candidates: list[Candidate]) -> None:
