@@ -531,7 +531,7 @@ def dedup_cache_target_key(
         if existing_links and incoming_links:
             comparable_matches.append(bool(existing_links & incoming_links))
         if comparable_matches and not any(comparable_matches):
-            return f"{key}\\x00weak:{weak_suffix}"
+            return f"{key}::weak:{weak_suffix}"
         # No comparable IDs means the old exact-key behavior remains the
         # least surprising choice; don't break legitimate short product names.
         return key
