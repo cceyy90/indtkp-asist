@@ -247,13 +247,14 @@ class CampaignPriceRegressionTest(unittest.TestCase):
                 self.assertAlmostEqual(info.value, expected, places=2)
                 self.assertIn(info.confidence, {"high", "medium"})
 
-    def test_unverified_multibuy_amount_does_not_override_normal_price(self):
+    def test_printed_multibuy_amount_is_taken_verbatim_without_calculation(self):
         text = (
             "MAMAAURA Yatıştırıcı Bebek Masaj Yağı 100 Ml\n"
             "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 200 TL"
         )
         info = pf.extract_price(text)
-        self.assertAlmostEqual(info.value, 381.47, places=2)
+        self.assertAlmostEqual(info.value, 200.00, places=2)
+        self.assertEqual(info.reason, "multi_unit")
 
 
 class CouponIdentityTest(unittest.TestCase):
@@ -268,6 +269,39 @@ class CouponIdentityTest(unittest.TestCase):
         self.assertIn("GÜNO50", identity)
         other_identity = producttitle._coupon_dedup_identity(text.replace("GÜNO50", "GÜNO51"))
         self.assertNotEqual(identity, other_identity)
+
+
+
+
+
+class ReportedCatalogueAndQuoteCases(unittest.TestCase):
+    def test_full_package_title_beats_short_opening_price_teaser(self):
+        text = (
+            "₺1.627 — Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox\n"
+            "👉 Ürün Linki 👈\n"
+            "📦 SteelSeries Arctis Nova 1 – Multi-Platform Gaming Kulaklık – Hi-Fi Sürücü – "
+            "360° Surround Ses – AirWeave Memory Foam Kulak Yastıkları – Gürültü Önleyici "
+            "Mikrofon, PC, PS5, PS4, Switch, Xbox – Beyaz\n"
+            "💰 1.627,67 TL"
+        )
+        title = producttitle._search_query(SimpleNamespace(
+            message=text, raw_text=text, entities=[], media=None,
+        ))
+        self.assertTrue(title.startswith("SteelSeries Arctis Nova 1"), title)
+
+    def test_plain_duplicate_kodak_title_is_removed_from_quote(self):
+        title = "Kodak Pixpro 4Kvr360 Aksiyon Kamerası"
+        text = (
+            "₺16.872 — Kodak Pixpro 4Kvr360 Aksiyon Kamerası\n"
+            "👉 Ürün Linki 👈\n"
+            + title + "\n🏷 16872.08 TL\n| 🛍 Amazon"
+        )
+        with patch.object(appstate, "SMART_HEADER", True), \
+             patch.object(appstate, "CLEAN_QUOTE_DUPLICATES", True):
+            result = composer.compose_message(SimpleNamespace(
+                message=text, raw_text=text, entities=[], media=None,
+            ))
+        self.assertNotIn(title, result["body"])
 
 
 if __name__ == "__main__":
