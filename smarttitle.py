@@ -17,7 +17,9 @@ from producttitle import (
     _coupon_preview_message,
     _is_coupon_teaser_title,
     _search_query,
+    _title_identity_word_count,
     linked_product_title,
+    package_product_title,
 )
 from sanitize import WORD_TOKEN_RE, message_text, sanitize_message
 from typing import Any
@@ -65,8 +67,12 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
     try:
         entities = entities_for_text(cleaned_obj, body)
         strike = price_filter.strike_spans_from_entities(body, entities)
-        title, info = price_filter.analyze(body, strike, _webpage_hints(obj))
+        hints = _webpage_hints(obj)
+        title, info = price_filter.analyze(body, strike, hints)
         linked = linked_product_title(cleaned_obj)
+        package_title = package_product_title(body, limit=MESSAGE_LIMIT)
+        if package_title and _title_identity_word_count(title) >= 4:
+            package_title = ""
         if info.reason == "birden fazla ürün bloğu: seçim belirsiz":
             product_titles = _multi_product_titles(body)
             if product_titles:
@@ -86,7 +92,7 @@ def smart_header_info(obj: Any, cleaned_obj: Any, body: str) -> tuple[str, "pric
                 or _coupon_preview_message(body, full_campaign_title)
             )
         )
-        return linked or (full_campaign_title if coupon_preview else campaign_title) or title, info
+        return linked or package_title or (full_campaign_title if coupon_preview else campaign_title) or title, info
     except Exception as exc:  # noqa: BLE001 - başlık/fiyat hatası bildirimi engellemesin
         log.warning("Başlık/fiyat tespiti başarısız (%s): %s", type(exc).__name__, exc)
         return "", price_filter.PriceInfo(None, "", "none", "hata")
