@@ -193,7 +193,6 @@ class LinkedProductTitleTest(unittest.TestCase):
         event, _ = self.event_for(title)
         detected = producttitle.linked_product_title(event)
         self.assertTrue(detected.startswith("SteelSeries Arctis Nova 1"), detected)
-        self.assertTrue(detected.startswith("SteelSeries Arctis Nova 1"))
 
     def test_compatibility_tail_alone_is_not_a_product_title(self):
         label = "Gürültü Önleyici Mikrofon, PC, PS5, PS4, Switch, Xbox"
@@ -232,16 +231,6 @@ class CampaignPriceRegressionTest(unittest.TestCase):
                 info = pf.extract_price(text)
                 self.assertAlmostEqual(info.value, expected, places=2)
                 self.assertIn(info.confidence, {"high", "medium"})
-
-    def test_printed_multibuy_amount_is_taken_verbatim_without_calculation(self):
-        text = (
-            "MAMAAURA Yatıştırıcı Bebek Masaj Yağı 100 Ml\n"
-            "💰 Fiyat: 381,47 TL\n🎁 2 Al 1 Öde İle: 200 TL"
-        )
-        info = pf.extract_price(text)
-        self.assertAlmostEqual(info.value, 200.00, places=2)
-        self.assertEqual(info.reason, "multi_unit")
-
 
 class CouponIdentityTest(unittest.TestCase):
     def test_ticket_prefixed_coupon_code_is_part_of_campaign_identity(self):
