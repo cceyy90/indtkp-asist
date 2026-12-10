@@ -494,7 +494,11 @@ def _find_matching_dedup_key(
             continue
         same_asins = bool(current_asins) and current_asins == set(cand_entry.get("product_asins") or ())
         same_links = bool(current_links) and current_links == set(cand_entry.get("product_link_ids") or ())
-        same_title = can_match_title and titles_match_product(cand_entry.get("title"), title)
+        same_title = (
+            can_match_title
+            and _title_has_strong_identity(cand_entry.get("title"))
+            and titles_match_product(cand_entry.get("title"), title)
+        )
         if not (same_asins or same_links or same_title):
             continue
         rank = (0 if cand_entry.get("pending") else 1, float(cand_entry.get("last_seen", 0.0)))
