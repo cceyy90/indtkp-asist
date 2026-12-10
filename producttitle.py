@@ -226,7 +226,7 @@ def linked_product_title(obj: Any, limit: int = 160) -> str:
     candidates = []
     for entity in message_entities(_as_message(obj)):
         url = getattr(entity, "url", None)
-        if not url or not URL_RE.match(str(url)) or _price_search_service(str(url), ""):
+        if not url or not URL_RE.match(str(url)) or not is_product_link(str(url)):
             continue
         label = utf16_slice(text, getattr(entity, "offset", 0), getattr(entity, "length", 0)).strip()
         if not label or price_filter.PRICE_RE.search(label) or "\n" in label:
