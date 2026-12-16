@@ -12,7 +12,14 @@ import urllib.error
 import urllib.request
 from types import SimpleNamespace
 
-from telegram_retry import request_with_retry
+from telegram_retry import (
+    CLASS_CONTROL,
+    CLASS_DM_OFFER,
+    CLASS_NOTIFICATION,
+    current_request_class,
+    request_context,
+    request_with_retry,
+)
 
 log = logging.getLogger("telegram-filter.private")
 PRIVATE_SUFFIX = "\n\n🎯 SANA ÖZEL"
@@ -73,7 +80,12 @@ class BotAPI:
         async def request_once():
             return await asyncio.to_thread(self._request, method, payload)
 
-        body = await request_with_retry(self.token, method, request_once)
+        chat_id = payload.get("chat_id") if isinstance(payload, dict) else None
+        traffic_class = current_request_class(CLASS_NOTIFICATION)
+        body = await request_with_retry(
+            self.token, method, request_once,
+            chat_id=chat_id, traffic_class=traffic_class,
+        )
         if body.get("ok"):
             return body.get("result")
         code = body.get("error_code", "?")
@@ -86,9 +98,10 @@ class PrivateReply:
         self.api, self.chat_id, self.id = api, chat_id, message_id
 
     async def edit(self, text):
-        await self.api.call("editMessageText", {
-            "chat_id": self.chat_id, "message_id": self.id, "text": text,
-        })
+        with request_context(CLASS_CONTROL):
+            await self.api.call("editMessageText", {
+                "chat_id": self.chat_id, "message_id": self.id, "text": text,
+            })
 
 
 class PrivateControlEvent:
@@ -104,7 +117,8 @@ class PrivateControlEvent:
         payload = {"chat_id": self.chat_id, "text": text}
         if buttons is not None:
             payload["reply_markup"] = buttons
-        result = await self.api.call("sendMessage", payload)
+        with request_context(CLASS_CONTROL):
+            result = await self.api.call("sendMessage", payload)
         return PrivateReply(self.api, self.chat_id, result["message_id"])
 
     async def get_chat(self):
@@ -168,7 +182,8 @@ async def _notify_skipped_backlog(api, old, allowed_ids, now, max_age):
     if not isinstance(sent_at, (int, float)) or now - sent_at > max_age:
         return False
     try:
-        await api.call("sendMessage", {"chat_id": message["chat"]["id"], "text": BACKLOG_NOTICE})
+        with request_context(CLASS_CONTROL):
+            await api.call("sendMessage", {"chat_id": message["chat"]["id"], "text": BACKLOG_NOTICE})
         return True
     except Exception as exc:
         log.warning("Açılış öncesi komut için uyarı gönderilemedi: %s", type(exc).__name__)
@@ -201,9 +216,11 @@ async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
             if not initialized:
                 # Token'ı başta doğrula: geçersizse 401 ile hemen dur, boşuna
                 # yeniden deneme; bot kimliği de teşhis için kaydedilir.
-                me = await api.call("getMe", {}) or {}
+                with request_context(CLASS_CONTROL):
+                    me = await api.call("getMe", {}) or {}
                 _poll_state("starting", bot={"id": me.get("id"), "username": me.get("username")})
-                webhook = await api.call("getWebhookInfo", {}) or {}
+                with request_context(CLASS_CONTROL):
+                    webhook = await api.call("getWebhookInfo", {}) or {}
                 if webhook.get("url"):
                     _poll_state("webhook")
                     log.error("Özel komutlar başlatılamadı: bu botta webhook var. "
@@ -238,27 +255,30 @@ async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
                 if callback is not None:
                     if not authorized_private_callback(callback, allowed_ids()):
                         try:
-                            await api.call("answerCallbackQuery", {
-                                "callback_query_id": callback.get("id", ""),
-                                "text": "Bu menüyü kullanmaya yetkin yok.",
-                                "show_alert": True,
-                            })
+                            with request_context(CLASS_CONTROL):
+                                await api.call("answerCallbackQuery", {
+                                    "callback_query_id": callback.get("id", ""),
+                                    "text": "Bu menüyü kullanmaya yetkin yok.",
+                                    "show_alert": True,
+                                })
                         except Exception:
                             pass
                         continue
                     try:
-                        await api.call("answerCallbackQuery", {
-                            "callback_query_id": callback["id"],
-                        })
+                        with request_context(CLASS_CONTROL):
+                            await api.call("answerCallbackQuery", {
+                                "callback_query_id": callback["id"],
+                            })
                         if callback_handler is not None:
                             await callback_handler(callback)
                     except Exception as exc:
                         log.error("Özel menü düğmesi işlenemedi: %s", type(exc).__name__)
                         try:
-                            await api.call("sendMessage", {
-                                "chat_id": callback["message"]["chat"]["id"],
-                                "text": "⚠️ Menü işlemi tamamlanamadı. /komutlar ile yeniden aç.",
-                            })
+                            with request_context(CLASS_CONTROL):
+                                await api.call("sendMessage", {
+                                    "chat_id": callback["message"]["chat"]["id"],
+                                    "text": "⚠️ Menü işlemi tamamlanamadı. /komutlar ile yeniden aç.",
+                                })
                         except Exception:
                             pass
                     continue
@@ -271,10 +291,11 @@ async def poll_private_commands(api, allowed_ids, handler, on_status=None, *,
                 except Exception as exc:
                     log.error("Özel komut işlenemedi: %s", type(exc).__name__)
                     try:
-                        await api.call("sendMessage", {
-                            "chat_id": message["chat"]["id"],
-                            "text": "⚠️ Komut tamamlanamadı. /durum ile kontrol edip yeniden dene.",
-                        })
+                        with request_context(CLASS_CONTROL):
+                            await api.call("sendMessage", {
+                                "chat_id": message["chat"]["id"],
+                                "text": "⚠️ Komut tamamlanamadı. /durum ile kontrol edip yeniden dene.",
+                            })
                     except BotAPIError as send_exc:
                         if send_exc.code == 403:
                             log.error("Özel yanıt gönderilemedi (403): kullanıcı botu "
@@ -411,7 +432,8 @@ class PrivateOfferQueue:
                 request = await self.prepare(item)
                 if request is not None:
                     method, payload = request
-                    await self.api.call(method, payload)
+                    with request_context(CLASS_DM_OFFER):
+                        await self.api.call(method, payload)
                     self.sent += 1
             except BotAPIError as exc:
                 self.failed += 1

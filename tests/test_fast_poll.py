@@ -861,6 +861,9 @@ class LiveVsPollDedupTest(unittest.TestCase):
     def setUp(self):
         appstate.LIVE_SEEN.clear()
         appstate.POLL_DISPATCHED.clear()
+        appstate.SOURCE_PENDING_TASKS.clear()
+        appstate.PENDING_TASK_TIMESTAMPS.clear()
+        appstate.SOURCE_IN_FLIGHT.clear()
 
     def test_live_first_then_poll_is_skipped_by_poller_check(self):
         event = SimpleNamespace(chat_id=-1001, id=5)

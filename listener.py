@@ -131,6 +131,7 @@ async def process_source_event(rt: Runtime, event: Any) -> None:
               and not getattr(msg, "reply_markup", None)
               and not extract_links(event))
     if teaser or is_blank_reply(event):
+        appstate.STATS["blank_skipped"] = int(appstate.STATS.get("blank_skipped", 0) or 0) + 1
         log.info("İçeriksiz mesaj elendi (chat=%s id=%s): ürün, fiyat ya da bağlantı yok.",
                  event.chat_id, event.id)
         pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
@@ -153,6 +154,7 @@ async def process_source_event(rt: Runtime, event: Any) -> None:
     if not matches(text, appstate.FILTER_INCLUDE, appstate.FILTER_EXCLUDE, appstate.FILTER_MODE,
                    include_enabled=appstate.FILTER_INCLUDE_ENABLED,
                    exclude_enabled=appstate.FILTER_EXCLUDE_ENABLED):
+        appstate.STATS["filtered_out"] = int(appstate.STATS.get("filtered_out", 0) or 0) + 1
         log.debug("Eşleşmedi (chat=%s id=%s).", event.chat_id, event.id)
         pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
         return
@@ -204,6 +206,118 @@ async def process_source_event(rt: Runtime, event: Any) -> None:
             pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
 
 
+def dispatch_poll_event(
+    rt: Runtime,
+    event: Any,
+    delivery_slots: asyncio.Semaphore,
+    *,
+    on_event: Any = None,
+) -> asyncio.Task | None:
+    """Reserve ``(chat_id, message_id)`` immediately and launch one bounded-slot task.
+
+    Messages are never dropped when pending capacity is reached: returning
+    ``None`` leaves the message un-dispatched and behind an un-advanced cursor
+    so a later poll round retries it cleanly.
+    """
+    chat_id = int(event.chat_id)
+    mid = int(event.id)
+    key = (chat_id, mid)
+    capacity = int(getattr(appstate, "POLL_QUEUE_CAPACITY", 128) or 0)
+    pending_now = int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0)
+    if capacity > 0 and pending_now >= capacity:
+        appstate.DELIVERY_TELEMETRY["deferred_by_capacity"] = (
+            int(appstate.DELIVERY_TELEMETRY.get("deferred_by_capacity", 0) or 0) + 1
+        )
+        return None
+    if not pollcursor.reserve_poll_task(chat_id, mid):
+        return None
+
+    appstate.DELIVERY_TELEMETRY["pending_tasks"] = pending_now + 1
+    enqueued_at = appstate.PENDING_TASK_TIMESTAMPS.get(key, time.monotonic())
+    handler = on_event if on_event is not None else on_new_message
+
+    async def run_event() -> None:
+        active = False
+        waiting_counted = True
+        clear_dispatch = False
+        clear_live = False
+        try:
+            async with delivery_slots:
+                appstate.PENDING_TASK_TIMESTAMPS.pop(key, None)
+                if waiting_counted:
+                    appstate.DELIVERY_TELEMETRY["pending_tasks"] = max(
+                        0, int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0) - 1,
+                    )
+                    waiting_counted = False
+                slot_wait = max(0.0, time.monotonic() - enqueued_at)
+                appstate.DELIVERY_TELEMETRY["slot_wait_count"] = (
+                    int(appstate.DELIVERY_TELEMETRY.get("slot_wait_count", 0) or 0) + 1
+                )
+                appstate.DELIVERY_TELEMETRY["slot_wait_total_seconds"] = (
+                    float(appstate.DELIVERY_TELEMETRY.get("slot_wait_total_seconds", 0.0) or 0.0) + slot_wait
+                )
+                if slot_wait > float(appstate.DELIVERY_TELEMETRY.get("slot_wait_max_seconds", 0.0) or 0.0):
+                    appstate.DELIVERY_TELEMETRY["slot_wait_max_seconds"] = slot_wait
+                active = True
+                appstate.DELIVERY_TELEMETRY["active_tasks"] = (
+                    int(appstate.DELIVERY_TELEMETRY.get("active_tasks", 0) or 0) + 1
+                )
+                if appstate.RESTARTING:
+                    # Skipped before intake: clear poll dispatch marker so resume retries it.
+                    clear_dispatch = True
+                    return
+                await handler(rt, event)
+        except asyncio.CancelledError:
+            clear_dispatch = True
+            clear_live = True
+            raise
+        except Exception as exc:  # noqa: BLE001 - tek mesaj hatası taramayı durdurmasın
+            clear_dispatch = True
+            clear_live = True
+            log.warning("Hızlı tarama mesajı işlenemedi (%s): %s", type(exc).__name__, exc)
+        finally:
+            if waiting_counted:
+                appstate.DELIVERY_TELEMETRY["pending_tasks"] = max(
+                    0, int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0) - 1,
+                )
+            if active:
+                appstate.DELIVERY_TELEMETRY["active_tasks"] = max(
+                    0, int(appstate.DELIVERY_TELEMETRY.get("active_tasks", 0) or 0) - 1,
+                )
+            pollcursor.release_poll_task(
+                chat_id, mid, clear_dispatch=clear_dispatch, clear_live=clear_live,
+            )
+
+    try:
+        task = asyncio.create_task(run_event())
+    except Exception:
+        appstate.DELIVERY_TELEMETRY["pending_tasks"] = max(
+            0, int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0) - 1,
+        )
+        pollcursor.release_poll_task(chat_id, mid, clear_dispatch=True, clear_live=True)
+        raise
+
+    rt.poll_delivery_tasks.add(task)
+
+    def _on_task_done(done_task: asyncio.Task, _key: tuple[int, int] = key) -> None:
+        rt.poll_delivery_tasks.discard(done_task)
+        # Defense-in-depth if cancelled before run_event's first step.
+        if _key in appstate.SOURCE_PENDING_TASKS:
+            if _key in appstate.PENDING_TASK_TIMESTAMPS:
+                appstate.DELIVERY_TELEMETRY["pending_tasks"] = max(
+                    0, int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0) - 1,
+                )
+            retryable_exit = done_task.cancelled() or (
+                not done_task.cancelled() and done_task.exception() is not None
+            )
+            pollcursor.release_poll_task(
+                _key[0], _key[1], clear_dispatch=retryable_exit, clear_live=retryable_exit,
+            )
+
+    task.add_done_callback(_on_task_done)
+    return task
+
+
 async def fast_poll_loop(rt: Runtime) -> None:
     """Kaynakları tek istekle (getPeerDialogs) yoklar; yeni mesajı canlı olayla aynı yoldan işler."""
     input_peers: dict[int, Any] = {}
@@ -212,14 +326,7 @@ async def fast_poll_loop(rt: Runtime) -> None:
     appstate.POLL_TELEMETRY["interval"] = poll_interval
     log.info("⚡ Hızlı tarama açık: kaynaklar %.0f sn'de bir yoklanacak.", appstate.FAST_POLL_SECONDS)
 
-    delivery_slots = asyncio.Semaphore(4)
-
-    async def run_event(event: Any) -> None:
-        try:
-            async with delivery_slots:
-                await on_new_message(rt, event)
-        except Exception as exc:  # noqa: BLE001 - tek mesaj hatası taramayı durdurmasın
-            log.warning("Hızlı tarama mesajı işlenemedi (%s): %s", type(exc).__name__, exc)
+    delivery_slots = asyncio.Semaphore(max(1, int(getattr(appstate, "DELIVERY_ACTIVE_SLOTS", 4) or 4)))
 
     source_retry_log_at: dict[tuple[int, str], float] = {}
     source_not_before: dict[int, float] = {}
@@ -242,7 +349,8 @@ async def fast_poll_loop(rt: Runtime) -> None:
     def should_log_source_retry(chat_id: int, stage: str) -> bool:
         key = (int(chat_id), stage)
         now = time.monotonic()
-        if now - source_retry_log_at.get(key, 0.0) >= 300:
+        last = source_retry_log_at.get(key)
+        if last is None or now - last >= 300:
             source_retry_log_at[key] = now
             return True
         return False
@@ -526,32 +634,46 @@ async def fast_poll_loop(rt: Runtime) -> None:
                 telemetry["cursor"] = int(pollcursor._cursor_ensure(chat_id)["cursor"])
                 for message in messages:
                     mid = int(getattr(message, "id", 0) or 0)
+                    key = (chat_id, mid)
                     current_state = pollcursor._cursor_ensure(chat_id)
-                    if (mid <= cur or mid in current_state["completed"]
-                            or mid in current_state["pending"] or (chat_id, mid) in appstate.LIVE_SEEN):
+                    if (
+                        mid <= cur
+                        or mid in current_state["completed"]
+                        or mid in current_state["pending"]
+                        or key in appstate.LIVE_SEEN
+                        or key in appstate.SOURCE_IN_FLIGHT
+                        or key in appstate.SOURCE_PENDING_TASKS
+                        or key in appstate.POLL_DISPATCHED
+                    ):
                         continue
-                    pollcursor._remember(appstate.POLL_DISPATCHED, chat_id, mid)
-                    telemetry["dispatched_id"] = mid
                     event = events.NewMessage.Event(message)
                     try:
                         event._set_client(rt.client)
                     except Exception:  # noqa: BLE001 - attach client even without entity cache
                         event._client = rt.client
                     event._fast_poll = True
-                    log.info("⚡ Hızlı tarama yeni mesajı yakaladı (kaynak=%s, mesaj=%s).", chat_id, mid)
                     events_by_source.setdefault(chat_id, []).append(event)
             # Interleave dispatch by source: a backlog in the first channel
             # must not put every other source behind it in the delivery lock.
             if not appstate.RESTARTING:
                 source_order = sorted(events_by_source)
-                while any(events_by_source.values()):
+                capacity_full = False
+                while any(events_by_source.values()) and not capacity_full:
                     for chat_id in source_order:
                         pending_events = events_by_source[chat_id]
                         if not pending_events:
                             continue
-                        task = asyncio.create_task(run_event(pending_events.pop(0)))
-                        rt.poll_delivery_tasks.add(task)
-                        task.add_done_callback(rt.poll_delivery_tasks.discard)
+                        candidate = pending_events.pop(0)
+                        task = dispatch_poll_event(rt, candidate, delivery_slots)
+                        if task is None:
+                            capacity_now = int(getattr(appstate, "POLL_QUEUE_CAPACITY", 128) or 0)
+                            if capacity_now > 0 and int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0) >= capacity_now:
+                                capacity_full = True
+                                break
+                            continue
+                        _source_telemetry(chat_id)["dispatched_id"] = int(candidate.id)
+                        log.info("⚡ Hızlı tarama yeni mesajı yakaladı (kaynak=%s, mesaj=%s).",
+                                 chat_id, int(candidate.id))
             # Measure the whole scan pass (entity resolution, dialog request,
             # and all per-source history fetches), not just GetPeerDialogs.
             poll_elapsed = time.monotonic() - poll_started

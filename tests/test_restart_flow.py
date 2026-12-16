@@ -36,14 +36,20 @@ class RestartFlowTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         appstate.RESTARTING = False
         appstate.SOURCE_IN_FLIGHT.clear()
+        appstate.SOURCE_PENDING_TASKS.clear()
+        appstate.PENDING_TASK_TIMESTAMPS.clear()
         appstate.LIVE_SEEN.clear()
         appstate.POLL_DISPATCHED.clear()
+        appstate.DELIVERY_STATE.clear()
         appstate.CURSOR_RAM.clear()
         self.persist_calls = 0
 
     def tearDown(self):
         appstate.RESTARTING = False
         appstate.SOURCE_IN_FLIGHT.clear()
+        appstate.SOURCE_PENDING_TASKS.clear()
+        appstate.PENDING_TASK_TIMESTAMPS.clear()
+        appstate.DELIVERY_STATE.clear()
         appstate.SOURCE_IDS = set()
         appstate.CONTROL_IDS = set()
         appstate.DESTINATION_ID = None

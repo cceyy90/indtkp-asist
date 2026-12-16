@@ -495,7 +495,9 @@ async def report_update_result(client: Any, *, private_api: Any = None, interval
                 delivered = False
                 if status.get("notify_via_bot_api") and private_api is not None:
                     try:
-                        await private_api.call("sendMessage", {"chat_id": chat_id, "text": text})
+                        from telegram_retry import CLASS_CONTROL, request_context
+                        with request_context(CLASS_CONTROL):
+                            await private_api.call("sendMessage", {"chat_id": chat_id, "text": text})
                         delivered = True
                     except Exception as exc:
                         log.warning("Güncelleme sonucu özel botla gönderilemedi (%s); kullanıcı hesabına yedeklenecek.",

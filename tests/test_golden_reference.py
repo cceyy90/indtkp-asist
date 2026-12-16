@@ -432,10 +432,12 @@ def run_bot(profile: dict[str, Any], scenario: Scenario, *, wire: Callable[..., 
         path.write_text(json.dumps({**BASE_CONFIG, **profile}), encoding="utf-8")
         environment = {name: os.environ[name] for name in _PASSTHROUGH_ENV if name in os.environ}
         environment.update({**BASE_ENV, "NOTIFY_BOT_TOKEN": BOT_TOKEN, **(env or {})})
+        import telegram_retry
         with mock.patch.dict(os.environ, environment, clear=True), \
              mock.patch.object(bot, "TelegramClient", client_factory), \
              mock.patch.object(bot, "StringSession", lambda *args, **kwargs: object()), \
              mock.patch.object(bot, "PrivateOfferQueue", queue_factory), \
+             mock.patch.object(telegram_retry, "GROUP_RATE_LIMIT_MAX", 0), \
              mock.patch.object(urllib.request, "urlopen", wire):
             asyncio.run(bot.main(["--config", str(path)]))
     assert len(clients) == 1 and len(queues) == 1, (len(clients), len(queues))
@@ -533,7 +535,10 @@ def deliver_all(profile_name: str, corpus: list[dict[str, str]]) -> list[dict[st
             record: dict[str, Any] = {}
             for variant in variants_for(index, profile_name):
                 # Yalıtım: her örnek boş tekrar önbelleğiyle başlar.
-                for registry in (appstate.DEDUP_CACHE, appstate.LIVE_SEEN, appstate.POLL_DISPATCHED, appstate.SOURCE_IN_FLIGHT, appstate.CURSOR_RAM):
+                for registry in (appstate.DEDUP_CACHE, appstate.LIVE_SEEN, appstate.POLL_DISPATCHED,
+                                 appstate.SOURCE_IN_FLIGHT, appstate.SOURCE_PENDING_TASKS,
+                                 appstate.PENDING_TASK_TIMESTAMPS, appstate.DELIVERY_STATE,
+                                 appstate.CURSOR_RAM):
                     registry.clear()
                 cell = await observe(build_event(index, item["text"], variant))
                 if profile_name == "prod":

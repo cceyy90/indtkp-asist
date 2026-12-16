@@ -161,6 +161,17 @@ async def prepare_caches(rt: Runtime) -> None:
     appstate.LIVE_SEEN.clear()
     appstate.POLL_DISPATCHED.clear()
     appstate.SOURCE_IN_FLIGHT.clear()
+    appstate.SOURCE_PENDING_TASKS.clear()
+    appstate.PENDING_TASK_TIMESTAMPS.clear()
+    appstate.DELIVERY_STATE.clear()
+    appstate.DELIVERY_TELEMETRY.update({
+        "active_tasks": 0,
+        "pending_tasks": 0,
+        "deferred_by_capacity": 0,
+        "slot_wait_count": 0,
+        "slot_wait_total_seconds": 0.0,
+        "slot_wait_max_seconds": 0.0,
+    })
     await dedup_preload(rt)
     # Cursor: RAM sadece, bilinçli /restart’ta tek persist
     pollcursor.cursor_load_from_config(rt.store.config)

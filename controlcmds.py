@@ -96,6 +96,7 @@ from private_bot import PrivateControlEvent
 from runtime import Runtime
 from sanitize import message_text
 from sourcetest import test_source_access
+from telegram_retry import CLASS_CONTROL, request_context
 from textutil import humanize
 
 log = logging.getLogger("telegram-filter")
@@ -662,12 +663,13 @@ async def handle_private_command_menu_callback(rt: Runtime, callback: dict) -> N
     if kind == "page":
         text, _ = commandmenu.render_page(value)
         try:
-            await rt.private_api.call("editMessageText", {
-                "chat_id": message["chat"]["id"],
-                "message_id": message["message_id"],
-                "text": text,
-                "reply_markup": commandmenu.bot_api_markup(value),
-            })
+            with request_context(CLASS_CONTROL):
+                await rt.private_api.call("editMessageText", {
+                    "chat_id": message["chat"]["id"],
+                    "message_id": message["message_id"],
+                    "text": text,
+                    "reply_markup": commandmenu.bot_api_markup(value),
+                })
         except Exception as exc:  # noqa: BLE001 - repeated tap on same page is harmless
             if getattr(exc, "code", None) != 400:
                 log.warning("Özel komut menüsü güncellenemedi (%s).", type(exc).__name__)
@@ -785,10 +787,11 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
             await control_reply(rt, event, f"❌ Deneme mesajı gönderilemedi: {type(exc).__name__}: {exc}")
             return
         if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
-            ok, detail = await botapi.send_bot_ping(
-                appstate.NOTIFY_BOT_TOKEN, appstate.DESTINATION_ID,
-                "🔔 Bildirim denemesi\n\n(Bildirimlerde mesajın kopyası + '🔗 Mesajı Gör' linki gelir.)",
-            )
+            with request_context(CLASS_CONTROL):
+                ok, detail = await botapi.send_bot_ping(
+                    appstate.NOTIFY_BOT_TOKEN, appstate.DESTINATION_ID,
+                    "🔔 Bildirim denemesi\n\n(Bildirimlerde mesajın kopyası + '🔗 Mesajı Gör' linki gelir.)",
+                )
             reply += "\n" + ("🔔 Bot bildirimi de gönderildi (telefonuna düşmeli)." if ok
                              else f"⚠️ Bot bildirimi gönderilemedi: {detail}")
             reply += ("\nGizli linkler ve buton linkleri de bildirime eklenir; "

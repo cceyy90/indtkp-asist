@@ -13,6 +13,7 @@ from pathlib import Path
 
 import timefmt
 from akakce_worker import product_url, purchase_url, target_cents
+from telegram_retry import CLASS_CONTROL, CLASS_DM_OFFER, request_context
 
 log = logging.getLogger(__name__)
 MAX_PRODUCTS = 30
@@ -150,8 +151,9 @@ class ProductTracker:
             if split <= 0:
                 split = 1800
             chunk, text = text[:split], text[split:].lstrip('\n')
-            await self.api.call('sendMessage', {'chat_id': chat, 'text': chunk,
-                                              'link_preview_options': {'is_disabled': True}})
+            with request_context(CLASS_CONTROL):
+                await self.api.call('sendMessage', {'chat_id': chat, 'text': chunk,
+                                                  'link_preview_options': {'is_disabled': True}})
 
     async def save(self, before):
         try:
@@ -183,9 +185,10 @@ class ProductTracker:
         if command == '/webtakip':
             text, keyboard = tracking_menu(self.state['enabled'])
             try:
-                await self.api.call('sendMessage', {
-                    'chat_id': event.chat_id, 'text': text, 'reply_markup': keyboard,
-                })
+                with request_context(CLASS_CONTROL):
+                    await self.api.call('sendMessage', {
+                        'chat_id': event.chat_id, 'text': text, 'reply_markup': keyboard,
+                    })
             except Exception as exc:
                 # Copy buttons are optional; never retry an uncertain send.
                 # Only explicit API 400 rejection can fall back to plain text.
@@ -350,10 +353,11 @@ class ProductTracker:
             if len(text.encode('utf-16-le')) // 2 > 4096:
                 raise ValueError('Takip bildirimi Telegram uzunluk sınırını aşıyor')
             # Asılı kalan bir gönderim döngüyü süresiz kilitlemesin.
-            await asyncio.wait_for(self.api.call('sendMessage', {
-                'chat_id': ping, 'text': text,
-                'link_preview_options': {'is_disabled': True},
-            }), timeout=SEND_TIMEOUT)
+            with request_context(CLASS_DM_OFFER):
+                await asyncio.wait_for(self.api.call('sendMessage', {
+                    'chat_id': ping, 'text': text,
+                    'link_preview_options': {'is_disabled': True},
+                }), timeout=SEND_TIMEOUT)
             health['notify_failures'] = 0
             before = copy.deepcopy(self.state)
             item['alert_price'] = price
