@@ -63,6 +63,11 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         if gap_misses:
             gap_preview = ",".join(str(mid) for mid in sorted(gap_misses)[:3])
             detail += f" · doğrulama bekleyen boşluk {len(gap_misses)} (ID {gap_preview})"
+        terminal_ids = telemetry.get("terminal_unavailable_ids", ()) or ()
+        if terminal_ids:
+            terminal_preview = ",".join(str(mid) for mid in terminal_ids[-10:])
+            detail += (" · ⚠️ üç boş exact-ID sonrası unavailable "
+                       f"(silinmiş/erişilemeyen ayrımı yok), ID {terminal_preview}")
         if telemetry.get("poll_error"):
             detail += f" · hata {telemetry['poll_error']}"
         source_lines.append(f"  {source.get('name', chat_id)} [{chat_id}]{detail}")

@@ -269,8 +269,9 @@ class StatusTextTest(unittest.TestCase):
         appstate.SOURCE_TELEMETRY.clear()
         appstate.SOURCE_TELEMETRY[-1001] = {
             "top_message": 120, "fetched_id": 119, "dispatched_id": 119,
-            "poll_at": time.time(), "poll_elapsed": 0.2, "poll_error": None,
+            "poll_at": time.time(), "poll_elapsed": 0.2, "poll_error": "OSError",
             "live_count": 2, "last_live_id": 120, "last_live_at": time.time(),
+            "terminal_unavailable_ids": [99],
         }
         appstate.CURSOR_RAM[-1001] = {"cursor": 118, "gap_probe_misses": {101: 2}}
         appstate.SOURCE_IDS.clear()
@@ -291,6 +292,9 @@ class StatusTextTest(unittest.TestCase):
         self.assertIn("top 120 · cursor 118 · fetched 119 · dispatch 119", status)
         self.assertIn("canlı 2 (son ID 120)", status)
         self.assertIn("doğrulama bekleyen boşluk 1 (ID 101)", status)
+        self.assertIn("hata OSError", status)
+        self.assertIn("üç boş exact-ID sonrası unavailable", status)
+        self.assertIn("ID 99", status)
         self.assertNotIn("mesaj gövdesi", status)
 
         sources = statusreport.build_source_text()

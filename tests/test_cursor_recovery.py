@@ -488,6 +488,7 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
         # After three explicitly warned empty results, completed 102-103 can advance.
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 103)
         self.assertEqual(len(gap_lookups), pollcursor.GAP_EMPTY_RETRY_LIMIT)
+        self.assertEqual(appstate.SOURCE_TELEMETRY[cid]["terminal_unavailable_ids"], [101])
         self.assertTrue(any("boş sonuç 1/3" in line for line in logs.output))
         self.assertTrue(any("boş sonuç 3/3" in line for line in logs.output))
 

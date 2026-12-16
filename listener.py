@@ -509,6 +509,10 @@ async def fast_poll_loop(rt: Runtime) -> None:
                                             "Telegram silinmiş ve geçici erişilemeyen iletiyi ayırt etmiyor. "
                                             "Diğer iletiler işlenmeye devam eder; cursor bu açık uyarıdan sonra ilerletilecek.",
                                             chat_id, gap_id, misses, pollcursor.GAP_EMPTY_RETRY_LIMIT)
+                                terminal_ids = telemetry.setdefault("terminal_unavailable_ids", [])
+                                if gap_id not in terminal_ids:
+                                    terminal_ids.append(gap_id)
+                                    del terminal_ids[:-10]
                                 pollcursor._cursor_mark_unavailable(chat_id, gap_id)
                             else:
                                 log.warning("History ID şu an erişilemiyor (kaynak=%s, mesaj=%s, boş sonuç %d/%d); "
