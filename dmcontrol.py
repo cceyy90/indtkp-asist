@@ -38,6 +38,7 @@ from private_bot import (
 from runtime import Runtime
 from sanitize import message_text, sanitize_message
 from searchbuttons import build_inline_keyboard
+from telegram_retry import CLASS_CONTROL, request_context
 
 log = logging.getLogger("telegram-filter")
 
@@ -134,7 +135,8 @@ async def private_channel_health(rt: Runtime) -> str:
                 "Komutlar Kayıtlı Mesajlar'dan işlenir; bot sana özel mesaj atamaz.")
     lines = ["🔎 Özel komut kanalı (bildirim botu):"]
     try:
-        me = await rt.private_api.call("getMe", {}) or {}
+        with request_context(CLASS_CONTROL):
+            me = await rt.private_api.call("getMe", {}) or {}
         username = me.get("username")
         lines.append(f"• Bot: @{username}" if username
                      else "• Bot: kullanıcı adı alınamadı (token geçersiz olabilir).")
@@ -143,7 +145,8 @@ async def private_channel_health(rt: Runtime) -> str:
     except Exception as exc:
         lines.append(f"• Bot: alınamadı ({type(exc).__name__}).")
     try:
-        webhook = await rt.private_api.call("getWebhookInfo", {}) or {}
+        with request_context(CLASS_CONTROL):
+            webhook = await rt.private_api.call("getWebhookInfo", {}) or {}
         if webhook.get("url"):
             lines.append("• Webhook: VAR — getUpdates ile çelişir; özel komutlar "
                          "çalışmaz. Webhook'u kaldırıp takipçiyi yeniden başlat.")

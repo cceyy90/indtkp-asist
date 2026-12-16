@@ -19,10 +19,14 @@ from typing import Any
 
 STATS = {
     "seen": 0,        # kaynaklarda görülen mesaj
+    "blank_skipped": 0,  # içeriksiz / boş yanıt olduğu için elenen mesaj
+    "filtered_out": 0,   # kelime/mod filtresine uymadığı için elenen mesaj
     "matched": 0,     # anahtar kelimeye uyan mesaj
     "forwarded": 0,   # hedefe iletilen mesaj
     "failed": 0,      # hedefe hiçbir teslim yolu çalışmayan kaynak mesajı
+    "notification_sent": 0,    # Bot API hedef grup bildirimi başarılı
     "notification_failed": 0,  # içerik iletilse bile Bot API telefon bildirimi başarısız
+    "notification_ambiguous": 0,  # timeout/bağlantı kopması gibi belirsiz Bot API sonucu
     "commands": 0,    # çalıştırılan komut
     "modes": {},      # hangi iletim yolu kaç kez işe yaradı
     "cleaned": 0,     # bildirim gittikten sonra silinen hesap kopyası
@@ -158,6 +162,28 @@ LIVE_SEEN: "collections.OrderedDict[tuple[int, int], float]" = collections.Order
 POLL_DISPATCHED: "collections.OrderedDict[tuple[int, int], float]" = collections.OrderedDict()
 
 SOURCE_IN_FLIGHT: set[tuple[int, int]] = set()
+
+# Görev oluşturulurken (semaphore beklenmeden önce) rezerve edilen (chat_id, msg_id) çiftleri.
+SOURCE_PENDING_TASKS: set[tuple[int, int]] = set()
+
+# Aktif/bekleyen teslim görevlerinin kuyruğa giriş zamanı (monotonic) — en eski yaş ölçümü için.
+PENDING_TASK_TIMESTAMPS: dict[tuple[int, int], float] = {}
+
+# Hızlı tarama teslim slotu ve bekleyen görev kapasitesi (doluysa mesaj düşürülmez, sonraki tura bırakılır).
+DELIVERY_ACTIVE_SLOTS = 4
+POLL_QUEUE_CAPACITY = 128
+
+DELIVERY_TELEMETRY: dict[str, Any] = {
+    "active_tasks": 0,
+    "pending_tasks": 0,
+    "deferred_by_capacity": 0,
+    "slot_wait_count": 0,
+    "slot_wait_total_seconds": 0.0,
+    "slot_wait_max_seconds": 0.0,
+}
+
+# (chat_id, message_id) -> hesap kopyası ve bot bildirimi ayrı teslimat durumu (LRU, maks 5000).
+DELIVERY_STATE: "collections.OrderedDict[tuple[int, int], dict[str, Any]]" = collections.OrderedDict()
 
 # Kaynak bazlı kalıcı cursor (yalnızca RAM — bilinçli /restart’ta tek commit)
 CURSOR_RAM: dict[int, dict[str, Any]] = {}

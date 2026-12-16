@@ -72,6 +72,48 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
             detail += f" · hata {telemetry['poll_error']}"
         source_lines.append(f"  {source.get('name', chat_id)} [{chat_id}]{detail}")
     source_telemetry_line = "• Kaynak kurtarma durumu:\n" + ("\n".join(source_lines) or "  henüz yok")
+    now_mono = time.monotonic()
+    active_tasks = int(appstate.DELIVERY_TELEMETRY.get("active_tasks", 0) or 0)
+    pending_tasks = int(appstate.DELIVERY_TELEMETRY.get("pending_tasks", 0) or 0)
+    active_slots = max(1, int(getattr(appstate, "DELIVERY_ACTIVE_SLOTS", 4) or 4))
+    queue_cap = max(0, int(getattr(appstate, "POLL_QUEUE_CAPACITY", 128) or 0))
+    fill_pct = (pending_tasks / queue_cap * 100.0) if queue_cap > 0 else 0.0
+    oldest_age = 0.0
+    if appstate.PENDING_TASK_TIMESTAMPS:
+        oldest_age = max(0.0, now_mono - min(appstate.PENDING_TASK_TIMESTAMPS.values()))
+    deferred_cap = int(appstate.DELIVERY_TELEMETRY.get("deferred_by_capacity", 0) or 0)
+    slot_wait_count = int(appstate.DELIVERY_TELEMETRY.get("slot_wait_count", 0) or 0)
+    slot_wait_total = float(appstate.DELIVERY_TELEMETRY.get("slot_wait_total_seconds", 0.0) or 0.0)
+    slot_wait_avg = (slot_wait_total / slot_wait_count) if slot_wait_count else 0.0
+    slot_wait_max = float(appstate.DELIVERY_TELEMETRY.get("slot_wait_max_seconds", 0.0) or 0.0)
+    retry_waiting = sum(
+        1 for st in appstate.DELIVERY_STATE.values()
+        if st.get("account_status") == "sent" and st.get("bot_status") in ("failed", "pending_retry")
+    )
+    ambiguous_waiting = sum(
+        1 for st in appstate.DELIVERY_STATE.values()
+        if st.get("bot_status") == "ambiguous"
+    )
+    notif_sent = int(appstate.STATS.get("notification_sent", 0) or 0)
+    notif_failed = int(appstate.STATS.get("notification_failed", 0) or 0)
+    notif_ambiguous = int(appstate.STATS.get("notification_ambiguous", 0) or 0)
+    filtered_out = int(appstate.STATS.get("filtered_out", 0) or 0)
+    blank_skipped = int(appstate.STATS.get("blank_skipped", 0) or 0)
+    no_product_link = int(appstate.STATS.get("no_product_link", 0) or 0)
+    deduped = int(appstate.STATS.get("deduped", 0) or 0)
+    queue_line = (
+        f"• Teslim kuyruğu: aktif {active_tasks}/{active_slots}"
+        f" · bekleyen {pending_tasks}/{queue_cap} (%{fill_pct:.0f})"
+        f" · en eski {oldest_age:.1f} sn"
+        f" · slot bek. ort {slot_wait_avg:.2f}/maks {slot_wait_max:.2f} sn"
+        + (f" · kapasite erteleme {deferred_cap}" if deferred_cap else "")
+    )
+    notif_line = (
+        f"• Bot bildirimi: başarılı {notif_sent} · başarısız {notif_failed}"
+        + (f" (belirsiz {notif_ambiguous})" if notif_ambiguous else "")
+        + f" · tekrar bekleyen {retry_waiting}"
+        + (f" · belirsiz durum {ambiguous_waiting}" if ambiguous_waiting else "")
+    )
     return (
         "✅ Takipçi aktif\n"
         f"{listening}\n"
@@ -80,13 +122,19 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         f"• Dinlenen kaynak: {len(appstate.SOURCE_IDS)}/{len(config.get('source_chats') or [])}"
         + (f" (çözülemeyen {len(appstate.SOURCE_FAILURES)})" if appstate.SOURCE_FAILURES else "")
         + "\n"
-        f"• Görülen: {appstate.STATS['seen']} | Eşleşen: {appstate.STATS['matched']} | İletilen: {appstate.STATS['forwarded']}"
-        + (f" | Hedefe iletilemeyen: {appstate.STATS['failed']}" if appstate.STATS["failed"] else "")
-        + (f" | Telefon bildirimi başarısız: {appstate.STATS['notification_failed']}"
-           if appstate.STATS.get("notification_failed") else "")
-        + (f" | Link yok: {appstate.STATS['no_product_link']}"
-           if appstate.STATS.get("no_product_link") else "")
+        f"• Görülen: {appstate.STATS['seen']}"
+        f" | Filtre dışı: {filtered_out}"
+        f" | İçeriksiz: {blank_skipped}"
+        + (f" | Link yok: {no_product_link}" if no_product_link else "")
         + "\n"
+        f"• Eşleşen: {appstate.STATS['matched']}"
+        f" | Birleştirilen: {deduped}"
+        f" | İletilen: {appstate.STATS['forwarded']}"
+        + (f" | Hedefe iletilemeyen: {appstate.STATS['failed']}" if appstate.STATS["failed"] else "")
+        + (f" | Telefon bildirimi başarısız: {notif_failed}" if notif_failed else "")
+        + "\n"
+        f"{notif_line}\n"
+        f"{queue_line}\n"
         f"• Son eşleşme: {last_line}\n"
         f"• Hedef: {appstate.DESTINATION_LABEL}\n"
         f"• Kontrol sohbeti: {('Bot özel sohbeti + Kayıtlı Mesajlar' if config_flag(config.get('private_control'), False) else ', '.join(appstate.CONTROL_NAMES) or 'me')}\n"

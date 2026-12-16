@@ -344,9 +344,21 @@ def reset_state():
     appstate.COMMAND_MESSAGES.clear()
     appstate.DEDUP_CACHE.clear()
     appstate.CURSOR_RAM.clear()
+    appstate.LIVE_SEEN.clear()
+    appstate.POLL_DISPATCHED.clear()
+    appstate.SOURCE_IN_FLIGHT.clear()
+    appstate.SOURCE_PENDING_TASKS.clear()
+    appstate.PENDING_TASK_TIMESTAMPS.clear()
+    appstate.DELIVERY_STATE.clear()
+    appstate.DELIVERY_TELEMETRY.update({
+        "active_tasks": 0, "pending_tasks": 0, "deferred_by_capacity": 0,
+        "slot_wait_count": 0, "slot_wait_total_seconds": 0.0, "slot_wait_max_seconds": 0.0,
+    })
     appstate.STATS["cleaned_commands"] = 0
     appstate.STATS.update({"seen": 0, "matched": 0, "forwarded": 0, "failed": 0,
-                      "notification_failed": 0, "commands": 0, "modes": {}, "cleaned": 0, "last_match": None,
+                      "blank_skipped": 0, "filtered_out": 0,
+                      "notification_sent": 0, "notification_failed": 0, "notification_ambiguous": 0,
+                      "commands": 0, "modes": {}, "cleaned": 0, "last_match": None,
                       "last_match_source": None, "source_seen": {}, "deduped": 0, "dedup_edits": 0})
 
 

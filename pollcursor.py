@@ -27,16 +27,56 @@ def _remember(store_: "collections.OrderedDict[tuple[int, int], float]", chat_id
 def live_event_should_skip(event: Any) -> bool:
     """Atomically claim a source/message pair before the first await.
 
-    Both live and polled events use the same registry, including in-flight
-    deliveries. POLL_DISPATCHED only marks scheduled work, not completed work.
+    Both live and polled events use the same registry, including in-flight and
+    queued (semaphore-waiting) deliveries. POLL_DISPATCHED and
+    SOURCE_PENDING_TASKS mark scheduled work, not completed work.
     """
     key = (int(event.chat_id), int(event.id))
     if key in appstate.LIVE_SEEN or key in appstate.SOURCE_IN_FLIGHT:
         return True
-    if key in appstate.POLL_DISPATCHED and not getattr(event, "_fast_poll", False):
+    if not getattr(event, "_fast_poll", False) and (
+        key in appstate.POLL_DISPATCHED or key in appstate.SOURCE_PENDING_TASKS
+    ):
         return True
     _remember(appstate.LIVE_SEEN, *key)
     return False
+
+
+def reserve_poll_task(chat_id: Any, message_id: Any) -> bool:
+    """Atomically reserve ``(chat_id, message_id)`` when creating a poll task.
+
+    Returns ``False`` if the message is already queued, in flight, dispatched,
+    or seen by a live event; otherwise reserves it synchronously before any await.
+    """
+    key = (int(chat_id), int(message_id))
+    if (
+        key in appstate.SOURCE_PENDING_TASKS
+        or key in appstate.SOURCE_IN_FLIGHT
+        or key in appstate.LIVE_SEEN
+        or key in appstate.POLL_DISPATCHED
+    ):
+        return False
+    appstate.SOURCE_PENDING_TASKS.add(key)
+    appstate.PENDING_TASK_TIMESTAMPS[key] = time.monotonic()
+    _remember(appstate.POLL_DISPATCHED, *key)
+    return True
+
+
+def release_poll_task(
+    chat_id: Any,
+    message_id: Any,
+    *,
+    clear_dispatch: bool = False,
+    clear_live: bool = False,
+) -> None:
+    """Release a poll task reservation; optionally clear retry guards."""
+    key = (int(chat_id), int(message_id))
+    appstate.SOURCE_PENDING_TASKS.discard(key)
+    appstate.PENDING_TASK_TIMESTAMPS.pop(key, None)
+    if clear_dispatch:
+        appstate.POLL_DISPATCHED.pop(key, None)
+    if clear_live:
+        appstate.LIVE_SEEN.pop(key, None)
 
 
 def _cursor_ensure(chat_id: int) -> dict[str, Any]:

@@ -807,7 +807,9 @@ class BotApiWireTest(unittest.TestCase):
         async def scenario(client, queue) -> None:
             handler = client.handlers[1][1]
             # Yalıtım: önceki test modüllerinden kalan "görüldü" kayıtları bu iletileri yutmasın.
-            for registry in (appstate.DEDUP_CACHE, appstate.LIVE_SEEN, appstate.POLL_DISPATCHED, appstate.SOURCE_IN_FLIGHT,
+            for registry in (appstate.DEDUP_CACHE, appstate.LIVE_SEEN, appstate.POLL_DISPATCHED,
+                             appstate.SOURCE_IN_FLIGHT, appstate.SOURCE_PENDING_TASKS,
+                             appstate.PENDING_TASK_TIMESTAMPS, appstate.DELIVERY_STATE,
                              appstate.CURSOR_RAM):
                 registry.clear()
             with mock.patch.object(appstate, "DEDUP_EDIT_MIN_INTERVAL", 0):
