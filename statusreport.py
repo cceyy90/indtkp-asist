@@ -41,7 +41,7 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
     else:
         listening = "• Dinleme: AKTİF — kaynak mesajları bekleniyor."
     source_lines = []
-    for source in appstate.SOURCES[:8]:
+    for source in appstate.SOURCES:
         chat_id = int(source.get("id", 0))
         telemetry = appstate.SOURCE_TELEMETRY.get(chat_id, {})
         cursor_state = appstate.CURSOR_RAM.get(chat_id, {})
@@ -71,8 +71,6 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         if telemetry.get("poll_error"):
             detail += f" · hata {telemetry['poll_error']}"
         source_lines.append(f"  {source.get('name', chat_id)} [{chat_id}]{detail}")
-    if len(appstate.SOURCES) > len(source_lines):
-        source_lines.append(f"  … {len(appstate.SOURCES) - len(source_lines)} kaynak daha")
     source_telemetry_line = "• Kaynak kurtarma durumu:\n" + ("\n".join(source_lines) or "  henüz yok")
     return (
         "✅ Takipçi aktif\n"
