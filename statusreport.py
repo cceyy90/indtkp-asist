@@ -40,6 +40,38 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         listening = "• Dinleme: KAYNAK YOK — kaynak listesini kontrol et."
     else:
         listening = "• Dinleme: AKTİF — kaynak mesajları bekleniyor."
+    source_lines = []
+    for source in appstate.SOURCES:
+        chat_id = int(source.get("id", 0))
+        telemetry = appstate.SOURCE_TELEMETRY.get(chat_id, {})
+        cursor_state = appstate.CURSOR_RAM.get(chat_id, {})
+        cursor = cursor_state.get("cursor", 0)
+        gap_misses = cursor_state.get("gap_probe_misses", {}) or {}
+        polled_at = float(telemetry.get("poll_at", 0) or 0)
+        poll_age = f"{humanize(time.time() - polled_at)} önce" if polled_at else "yok"
+        top = telemetry.get("top_message")
+        fetched = telemetry.get("fetched_id")
+        dispatched = telemetry.get("dispatched_id")
+        live = int(telemetry.get("live_count", 0) or 0)
+        live_id = telemetry.get("last_live_id")
+        duration = float(telemetry.get("poll_elapsed", 0.0) or 0.0)
+        detail = (f"  · top {top if top is not None else '—'} · cursor {cursor}"
+                  f" · fetched {fetched if fetched is not None else '—'}"
+                  f" · dispatch {dispatched if dispatched is not None else '—'}"
+                  f" · poll {poll_age}/{duration:.1f}s · canlı {live}"
+                  f" (son ID {live_id if live_id is not None else '—'})")
+        if gap_misses:
+            gap_preview = ",".join(str(mid) for mid in sorted(gap_misses)[:3])
+            detail += f" · doğrulama bekleyen boşluk {len(gap_misses)} (ID {gap_preview})"
+        terminal_ids = telemetry.get("terminal_unavailable_ids", ()) or ()
+        if terminal_ids:
+            terminal_preview = ",".join(str(mid) for mid in terminal_ids[-10:])
+            detail += (" · ⚠️ üç boş exact-ID sonrası unavailable "
+                       f"(silinmiş/erişilemeyen ayrımı yok), ID {terminal_preview}")
+        if telemetry.get("poll_error"):
+            detail += f" · hata {telemetry['poll_error']}"
+        source_lines.append(f"  {source.get('name', chat_id)} [{chat_id}]{detail}")
+    source_telemetry_line = "• Kaynak kurtarma durumu:\n" + ("\n".join(source_lines) or "  henüz yok")
     return (
         "✅ Takipçi aktif\n"
         f"{listening}\n"
@@ -84,6 +116,8 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
             + (f" (son {appstate.POLL_TELEMETRY['last_flood_wait']:.0f} sn)" if appstate.POLL_TELEMETRY["flood_count"] else "")
             if appstate.FAST_POLL else "• Hızlı tarama: kapalı"
         )
+        + "\n"
+        + source_telemetry_line
         + "\n"
         + botapi._bot_api_stats_line()
     )

@@ -90,8 +90,9 @@ EVENT_ID = 7                      # her örnek aynı kaynak mesaj kimliğiyle ge
 # Canlı config.json OKUNMAZ (bot onu çalışırken değiştirir). Aşağıdakiler oradaki
 # ayarların dondurulmuş kopyasıdır. Bilinçli farklar: grup kelime filtreleri
 # kapalıdır ki her örnek teslim aşamasına ulaşsın (filtre kararını matches()
-# testleri korur); arka plan işleri (hızlı tarama, özel komut kanalı, otomatik
-# yenileme) ve süreye bağlı "yavaş bildirim" raporu kapalıdır.
+# testleri korur); özel komut kanalı, otomatik yenileme ve süreye bağlı
+# "yavaş bildirim" raporu kapalıdır. Recovery polling açık tutulur; config
+# fast_poll=false artık preflight'ta güvenlik gerekçesiyle reddedilir.
 BASE_CONFIG: dict[str, Any] = {
     "source_chats": ["@firsatz"],
     "destination": GROUP_ID,
@@ -109,7 +110,9 @@ BASE_CONFIG: dict[str, Any] = {
     "dm_enabled": True, "dm_keywords": ["airfryer", "kahve"],
     "dm_exclude_keywords": ["kupon"], "dm_price_max": ["10"],
     "auto_restart": False, "notify_on_start": False,
-    "fast_poll": False, "private_control": False, "slow_report_seconds": 0,
+    # Keep recovery polling enabled: production preflight refuses configs that
+    # disable it because no other history reconciliation path is active.
+    "fast_poll": True, "private_control": False, "slow_report_seconds": 0,
 }
 PROFILES: dict[str, dict[str, Any]] = {
     "prod": {"smart_header": True, "fast_notify": True},

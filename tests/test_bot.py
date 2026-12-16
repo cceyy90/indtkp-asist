@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import asyncio
+import time
 import unittest
 import urllib.error
 from collections import Counter
@@ -265,6 +266,14 @@ class StatusTextTest(unittest.TestCase):
         appstate.SOURCES.clear()
         appstate.SOURCE_FAILURES.clear()
         appstate.SOURCES.append({"id": -1001, "name": "FırsatZ", "requested": "@firsatz", "joined": True})
+        appstate.SOURCE_TELEMETRY.clear()
+        appstate.SOURCE_TELEMETRY[-1001] = {
+            "top_message": 120, "fetched_id": 119, "dispatched_id": 119,
+            "poll_at": time.time(), "poll_elapsed": 0.2, "poll_error": "OSError",
+            "live_count": 2, "last_live_id": 120, "last_live_at": time.time(),
+            "terminal_unavailable_ids": [99],
+        }
+        appstate.CURSOR_RAM[-1001] = {"cursor": 118, "gap_probe_misses": {101: 2}}
         appstate.SOURCE_IDS.clear()
         appstate.SOURCE_IDS.add(-1001)
         appstate.SOURCE_FAILURES.append(("@olmayan", ValueError("yok")))
@@ -279,10 +288,49 @@ class StatusTextTest(unittest.TestCase):
         self.assertIn("Takipçi aktif", status)
         self.assertIn("Görülen: 42", status)
         self.assertIn("Benim Grup", status)
+        self.assertIn("Kaynak kurtarma durumu", status)
+        self.assertIn("top 120 · cursor 118 · fetched 119 · dispatch 119", status)
+        self.assertIn("canlı 2 (son ID 120)", status)
+        self.assertIn("doğrulama bekleyen boşluk 1 (ID 101)", status)
+        self.assertIn("hata OSError", status)
+        self.assertIn("üç boş exact-ID sonrası unavailable", status)
+        self.assertIn("ID 99", status)
+        self.assertNotIn("mesaj gövdesi", status)
 
         sources = statusreport.build_source_text()
         self.assertIn("FırsatZ", sources)
         self.assertIn("çözülemedi", sources)
+
+    def test_status_includes_every_source_and_fits_telegram_message_chunks(self):
+        appstate.SOURCES.clear()
+        appstate.SOURCE_IDS.clear()
+        appstate.SOURCE_TELEMETRY.clear()
+        appstate.CURSOR_RAM.clear()
+        expected = []
+        for index in range(15):
+            chat_id = -2000 - index
+            name = f"RecoverySource{index:02d}"
+            unavailable_id = 8000 + index
+            expected.append((name, unavailable_id))
+            appstate.SOURCES.append({"id": chat_id, "name": name, "joined": True})
+            appstate.SOURCE_IDS.add(chat_id)
+            appstate.SOURCE_TELEMETRY[chat_id] = {
+                "poll_at": time.time(), "poll_elapsed": 0.3,
+                "poll_error": "PersistentRpcError",
+                "terminal_unavailable_ids": [unavailable_id],
+            }
+            appstate.CURSOR_RAM[chat_id] = {"cursor": 100}
+
+        text = statusreport.build_status_text({"source_chats": [str(item[0]) for item in expected]})
+        chunks = analysis_mod.chunk_text(text, 3500)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 3500 for chunk in chunks))
+        rendered = "\n".join(chunks)
+        for name, unavailable_id in expected:
+            with self.subTest(source=name):
+                self.assertIn(f"{name} [", rendered)
+                self.assertIn("hata PersistentRpcError", rendered)
+                self.assertIn(f"ID {unavailable_id}", rendered)
 
     def test_help_text_is_the_complete_unique_canonical_command_catalog(self):
         commands = tuple(command for command, _ in commandtext.COMMAND_DESCRIPTIONS)

@@ -11,6 +11,7 @@ from telethon import errors, events, utils
 from telethon.tl import functions, types
 
 import appstate
+import chatresolve
 import composer
 import pollcursor
 import price_filter
@@ -25,12 +26,25 @@ from smarttitle import smart_dedup_title
 log = logging.getLogger("telegram-filter")
 
 
+def _source_telemetry(chat_id: int) -> dict[str, Any]:
+    """Return content-free in-memory recovery counters for a known source."""
+    return appstate.SOURCE_TELEMETRY.setdefault(int(chat_id), {
+        "top_message": None, "fetched_id": None, "dispatched_id": None,
+        "poll_at": 0.0, "poll_elapsed": 0.0, "poll_error": None,
+        "live_count": 0, "last_live_id": None, "last_live_at": 0.0,
+    })
+
+
 async def on_new_message(rt: Runtime, event: events.NewMessage.Event) -> None:
     """Canlı gelen kaynak mesajını süzer (kaynak değilse, hedef/kontrol sohbetiyse, restart sırasında veya hızlı taramada zaten işlenmişse atlar) ve işlenmek üzere process_source_event'e iletir."""
     if event.chat_id not in appstate.SOURCE_IDS or event.chat_id in appstate.CONTROL_IDS:
         return
     if appstate.DESTINATION_ID is not None and event.chat_id == appstate.DESTINATION_ID:
         return  # hedefe kendi gönderdiğimiz mesajı tekrar iletmeyelim
+    source_telemetry = _source_telemetry(int(event.chat_id))
+    source_telemetry["live_count"] = int(source_telemetry.get("live_count", 0)) + 1
+    source_telemetry["last_live_id"] = int(event.id)
+    source_telemetry["last_live_at"] = time.time()
     if appstate.RESTARTING:
         return  # bilinçli restart drain — mesaj cursor ile kurtarılır
     if pollcursor.live_event_should_skip(event):
@@ -56,10 +70,13 @@ async def on_new_message(rt: Runtime, event: events.NewMessage.Event) -> None:
     pollcursor._cursor_mark_pending(int(event.chat_id), int(event.id))
     try:
         await process_source_event(rt, event)
-    except BaseException:
+    except BaseException as exc:
         appstate.LIVE_SEEN.pop(key, None)
         appstate.POLL_DISPATCHED.pop(key, None)
         pollcursor._cursor_mark_failed(int(event.chat_id), int(event.id))
+        if not isinstance(exc, asyncio.CancelledError):
+            log.exception("Canlı/poll mesaj handler'ı başarısız (kaynak=%s, mesaj=%s); cursor retry için tutuldu.",
+                          event.chat_id, event.id)
         raise
     finally:
         appstate.SOURCE_IN_FLIGHT.discard(key)
@@ -130,13 +147,13 @@ async def process_source_event(rt: Runtime, event: Any) -> None:
             price_filter.extract_price(text).confidence not in {"high", "medium"}
             and _only_channel_signature(text)):
         appstate.STATS["no_product_link"] = int(appstate.STATS.get("no_product_link", 0) or 0) + 1
-        log.info("Ürün linki ve fiyatı yok, iletilmedi (chat=%s id=%s): %.60s", event.chat_id, event.id, text)
+        log.info("Ürün linki ve fiyatı yok, iletilmedi (chat=%s id=%s).", event.chat_id, event.id)
         pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
         return
     if not matches(text, appstate.FILTER_INCLUDE, appstate.FILTER_EXCLUDE, appstate.FILTER_MODE,
                    include_enabled=appstate.FILTER_INCLUDE_ENABLED,
                    exclude_enabled=appstate.FILTER_EXCLUDE_ENABLED):
-        log.debug("Eşleşmedi (chat=%s id=%s): %.80s", event.chat_id, event.id, text)
+        log.debug("Eşleşmedi (chat=%s id=%s).", event.chat_id, event.id)
         pollcursor._cursor_mark_success(int(event.chat_id), int(event.id))
         return
 
@@ -144,7 +161,7 @@ async def process_source_event(rt: Runtime, event: Any) -> None:
     appstate.STATS["last_match"] = time.time()
     source_name = next((item["name"] for item in appstate.SOURCES if item["id"] == event.chat_id), str(event.chat_id))
     appstate.STATS["last_match_source"] = source_name
-    log.info("Eşleşti: %s / mesaj %s / %.80s", source_name, event.id, text)
+    log.info("Eşleşti: %s / mesaj %s.", source_name, event.id)
 
     # Tekrar birleştirme: aynı ürün sorgusu pencere içindeyse gruba yeni mesaj
     # ATILMAZ; ilk mesaja rozet işlenir. Kayıp hedefte yeni bildirim gönderilir.
@@ -206,8 +223,15 @@ async def fast_poll_loop(rt: Runtime) -> None:
 
     source_retry_log_at: dict[tuple[int, str], float] = {}
     source_not_before: dict[int, float] = {}
+    source_entity_failures: dict[int, int] = {}
+    source_resolution_not_before = 0.0
+    source_resolution_attempt = 0
+    poll_round = 0
 
     def defer_source_after_flood(chat_id: int, exc: BaseException, stage: str) -> None:
+        telemetry = _source_telemetry(chat_id)
+        telemetry["poll_at"] = time.time()
+        telemetry["poll_error"] = type(exc).__name__
         wait = max(1, int(getattr(exc, "seconds", 1) or 1)) + 1
         source_not_before[int(chat_id)] = max(
             source_not_before.get(int(chat_id), 0.0), time.monotonic() + wait,
@@ -229,6 +253,19 @@ async def fast_poll_loop(rt: Runtime) -> None:
             if not appstate.FAST_POLL:
                 continue
             poll_started = time.monotonic()
+            poll_round += 1
+            if appstate.SOURCE_FAILURES and time.monotonic() >= source_resolution_not_before:
+                await chatresolve.retry_failed_sources(rt.client, rt.store.config)
+                if appstate.SOURCE_FAILURES:
+                    source_resolution_attempt += 1
+                    flood_delay = max((int(getattr(exc, "seconds", 0) or 0)
+                                       for _, exc in appstate.SOURCE_FAILURES), default=0)
+                    source_resolution_not_before = time.monotonic() + max(
+                        flood_delay + 1, min(300, max(3, appstate.FAST_POLL_SECONDS * 5 * (2 ** min(source_resolution_attempt, 5)))),
+                    )
+                else:
+                    source_resolution_attempt = 0
+                    source_resolution_not_before = 0.0
             targets: list[tuple[int, Any]] = []
             for chat_id in sorted(appstate.SOURCE_IDS - appstate.CONTROL_IDS):
                 if source_not_before.get(chat_id, 0.0) > time.monotonic():
@@ -240,53 +277,108 @@ async def fast_poll_loop(rt: Runtime) -> None:
                     except errors.FloodWaitError as exc:
                         defer_source_after_flood(chat_id, exc, "entity")
                         continue
-                    except Exception as exc:  # noqa: BLE001 - source isolated; retry next cycle
+                    except Exception as exc:  # noqa: BLE001 - source isolated with bounded retry delay
+                        _source_telemetry(chat_id)["poll_error"] = type(exc).__name__
+                        attempts = source_entity_failures.get(chat_id, 0) + 1
+                        source_entity_failures[chat_id] = attempts
+                        delay = max(int(getattr(exc, "seconds", 0) or 0) + 1,
+                                    min(300, max(6, int(appstate.FAST_POLL_SECONDS * (2 ** min(attempts, 5))))))
+                        source_not_before[chat_id] = time.monotonic() + delay
                         if should_log_source_retry(chat_id, "entity"):
-                            log.warning("Hızlı taramada kaynak çözümlenemedi (kaynak=%s): %s: %s; sonraki turda yeniden denenecek.",
-                                        chat_id, type(exc).__name__, exc)
+                            log.warning("Hızlı taramada kaynak çözümlenemedi (kaynak=%s): %s; %ss sonra yeniden denenecek.",
+                                        chat_id, type(exc).__name__, delay)
                         continue
+                    source_entity_failures.pop(chat_id, None)
                     input_peers[chat_id] = peer
                 targets.append((chat_id, peer))
             if not targets:
                 appstate.POLL_TELEMETRY["last_elapsed"] = time.monotonic() - poll_started
                 continue
             dialog_started = time.monotonic()
-            result = await rt.client(functions.messages.GetPeerDialogsRequest(
-                peers=[types.InputDialogPeer(peer) for _, peer in targets],
-            ))
+            dialog_rows = []
+            try:
+                result = await rt.client(functions.messages.GetPeerDialogsRequest(
+                    peers=[types.InputDialogPeer(peer) for _, peer in targets],
+                ))
+                dialog_rows = list(getattr(result, "dialogs", ()) or ())
+            except errors.FloodWaitError:
+                raise
+            except (OSError, ConnectionError, TimeoutError, asyncio.TimeoutError):
+                raise  # transport outage: do not multiply requests against a broken connection
+            except Exception as exc:  # noqa: BLE001 - isolate a peer-specific RPC failure
+                retryable_per_peer = isinstance(exc, (errors.RPCError, ValueError)) and not isinstance(
+                    exc, (errors.ServerError, errors.TimedOutError),
+                )
+                if not retryable_per_peer:
+                    raise
+                log.warning("Toplu GetPeerDialogs başarısız (%s); kaynaklar tek tek sorgulanacak.",
+                            type(exc).__name__)
+                for chat_id, peer in targets:
+                    try:
+                        single = await rt.client(functions.messages.GetPeerDialogsRequest(
+                            peers=[types.InputDialogPeer(peer)],
+                        ))
+                        dialog_rows.extend(getattr(single, "dialogs", ()) or ())
+                    except errors.FloodWaitError as wait_exc:
+                        defer_source_after_flood(chat_id, wait_exc, "dialog")
+                    except Exception as peer_exc:  # noqa: BLE001 - one bad peer must not stop its neighbors
+                        if should_log_source_retry(chat_id, "dialog"):
+                            log.warning("GetPeerDialogs başarısız (kaynak=%s, %s); diğer kaynaklar sürüyor.",
+                                        chat_id, type(peer_exc).__name__)
             dialog_elapsed = time.monotonic() - dialog_started
             appstate.POLL_TELEMETRY["last_dialog_elapsed"] = dialog_elapsed
             if appstate.RESTARTING:
                 appstate.POLL_TELEMETRY["last_elapsed"] = time.monotonic() - poll_started
                 await asyncio.sleep(0.5)
                 continue
-            tops = {utils.get_peer_id(d.peer): int(d.top_message or 0) for d in result.dialogs}
+            tops = {}
+            for dialog in dialog_rows:
+                try:
+                    tops[utils.get_peer_id(dialog.peer)] = int(dialog.top_message or 0)
+                except Exception:  # noqa: BLE001 - malformed row is isolated to that source
+                    continue
+            # A successful batch can still omit one peer. Re-query only those peers.
+            for chat_id, peer in targets:
+                if chat_id in tops or source_not_before.get(chat_id, 0.0) > time.monotonic():
+                    continue
+                try:
+                    single = await rt.client(functions.messages.GetPeerDialogsRequest(
+                        peers=[types.InputDialogPeer(peer)],
+                    ))
+                    for dialog in getattr(single, "dialogs", ()) or ():
+                        try:
+                            tops[utils.get_peer_id(dialog.peer)] = int(dialog.top_message or 0)
+                        except Exception:  # noqa: BLE001
+                            continue
+                except errors.FloodWaitError as exc:
+                    defer_source_after_flood(chat_id, exc, "dialog")
+                except Exception as exc:  # noqa: BLE001 - per-source failure only
+                    if should_log_source_retry(chat_id, "dialog"):
+                        log.warning("Diyalog yenileme başarısız (kaynak=%s, %s); sonraki turda denenecek.",
+                                    chat_id, type(exc).__name__)
             events_by_source: dict[int, list[Any]] = {}
             for chat_id, peer in targets:
                 if appstate.RESTARTING:
                     break
+                telemetry = _source_telemetry(chat_id)
+                telemetry["poll_at"] = time.time()
                 top = tops.get(chat_id)
                 if top is None:
+                    telemetry["poll_error"] = "dialog_missing"
                     if should_log_source_retry(chat_id, "dialog"):
                         log.warning("Hızlı tarama yanıtında kaynak diyaloğu yok (kaynak=%s); sonraki turda yeniden denenecek.", chat_id)
                     continue
+                telemetry["top_message"] = int(top)
+                telemetry["poll_error"] = None
+                source_poll_started = time.monotonic()
                 cur_entry = appstate.CURSOR_RAM.get(chat_id)
                 initializing = cur_entry is None or not cur_entry.get("initialized", True)
-                # Kayıtlı (önceki oturumdan kalma) veya duraklama sonrası şüpheli imleç:
-                # önce o kullanılır, ama yaş sınırı yine uygulanır (eski birikim bildirilmez).
-                resuming = not initializing and bool(cur_entry.get("resume_check"))
-                saved_cursor = int(cur_entry.get("cursor", 0) or 0) if resuming else 0
-                if resuming:
-                    if top <= saved_cursor:
-                        cur_entry.pop("resume_check", None)  # kaçırılan mesaj yok
-                        continue
-                    initializing = True
+                saved_cursor = 0
                 if initializing:
-                    # Cursor yoksa/toparlanmış kaynaksa ya da kayıtlı cursor eskiyse
-                    # sınırlı bir pencere tara. Eski geçmişi patlatma; son
-                    # FAST_POLL_BACKFILL_MAX_AGE (15 dk) ve en fazla 100 ileti.
-                    # Geçmiş sorgusu hata verirse cursor'ı ilerletme, sonraki
-                    # turda güvenle tekrar dene.
+                    # Yalnızca ilk kez izlenen kaynakta geçmişi sınırlı bootstrap et.
+                    # Persist edilmiş/restart sonrası cursor normal history pagination
+                    # ile devam eder; yaş veya 100 mesaj sınırı uygulamaz.
+                    # Geçmiş sorgusu hata verirse cursor'ı ilerletme.
                     try:
                         messages = await rt.client.get_messages(
                             peer, limit=appstate.FAST_POLL_BACKFILL_LIMIT, max_id=int(top) + 1,
@@ -295,6 +387,8 @@ async def fast_poll_loop(rt: Runtime) -> None:
                         defer_source_after_flood(chat_id, exc, "bootstrap history")
                         continue
                     except Exception as exc:  # noqa: BLE001 - retry without changing cursor
+                        telemetry["poll_error"] = type(exc).__name__
+                        telemetry["poll_elapsed"] = time.monotonic() - source_poll_started
                         if should_log_source_retry(chat_id, "bootstrap-history"):
                             log.warning("Başlangıç geçmişi çekilemedi (kaynak=%s): %s: %s; sonraki turda yeniden denenecek.",
                                         chat_id, type(exc).__name__, exc)
@@ -317,6 +411,8 @@ async def fast_poll_loop(rt: Runtime) -> None:
                         st["initialized"] = True
                         st.pop("resume_check", None)
                         pollcursor._cursor_advance(chat_id)
+                        telemetry["cursor"] = int(st["cursor"])
+                        telemetry["poll_elapsed"] = time.monotonic() - source_poll_started
                         log.info("Yeni kaynak için cursor bootstrap: %s → %s (son %d ileti içinde son %.0f dk'da ileti yok).",
                                  chat_id, st["cursor"], appstate.FAST_POLL_BACKFILL_LIMIT, appstate.FAST_POLL_BACKFILL_MAX_AGE / 60)
                         continue
@@ -341,7 +437,9 @@ async def fast_poll_loop(rt: Runtime) -> None:
                     cur = int(st["cursor"])
                 else:
                     cur = int(cur_entry.get("cursor", 0) or 0)
-                    if top <= cur:
+                    # top_message is a useful fast gate, not an acknowledgement.
+                    # Periodic history audits catch delayed/stale dialog metadata.
+                    if top <= cur and poll_round % 3:
                         continue
                     try:
                         # oldest-first, capped batch: a noisy source cannot
@@ -353,49 +451,87 @@ async def fast_poll_loop(rt: Runtime) -> None:
                         defer_source_after_flood(chat_id, exc, "history")
                         continue
                     except Exception as exc:  # noqa: BLE001 - don't move cursor; retry next cycle
+                        telemetry["poll_error"] = type(exc).__name__
+                        telemetry["poll_elapsed"] = time.monotonic() - source_poll_started
                         if should_log_source_retry(chat_id, "history"):
                             log.warning("Geçmiş çekilemedi (kaynak=%s, cursor=%s): %s: %s; sonraki turda yeniden denenecek.",
                                         chat_id, cur, type(exc).__name__, exc)
                         continue
                     messages = sorted(messages, key=lambda message: int(getattr(message, "id", 0) or 0))
-                    # Duraklama (ağ kopması, uzun FloodWait) sonrası cursor'ın ardında eski
-                    # birikim varsa toplu bildirme: sonraki turda sınırlı pencereye atla.
-                    # Bilinen (bekleyen/başarısız/tamamlanan) ve canlıda görülmüş mesajlar sayılmaz.
-                    known = set(cur_entry["pending"]) | set(cur_entry["failed"]) | set(cur_entry["completed"])
-                    stale_cutoff = time.time() - appstate.FAST_POLL_BACKFILL_MAX_AGE
-                    for message in messages:
-                        mid = int(getattr(message, "id", 0) or 0)
-                        if mid in known or (chat_id, mid) in appstate.LIVE_SEEN:
-                            continue
-                        try:
-                            first_stamp = message.date.timestamp()
-                        except Exception:  # noqa: BLE001 - malformed date: pencere yolu karar versin
-                            first_stamp = 0.0
-                        if first_stamp < stale_cutoff:
-                            cur_entry["resume_check"] = True
-                            log.info("Duraklama sonrası eski birikim (kaynak=%s, cursor=%s): son %.0f dk penceresine atlanacak.",
-                                     chat_id, cur, appstate.FAST_POLL_BACKFILL_MAX_AGE / 60)
-                            messages = []
-                        break
-                # Poll-confirmed leading ID gaps are deleted messages; do not
-                # skip an ID currently being delivered or awaiting retry.
+                    # Never age-drop messages after an established cursor. A long
+                    # outage remains a backlog and is drained in bounded pages.
+                # An ID gap is not evidence of deletion. Ask Telegram for those
+                # exact IDs; empty results need repeated checks before terminal
+                # unavailable accounting (the API does not distinguish deleted
+                # from otherwise inaccessible messages). On RPC failure retain the
+                # cursor and retry later; later page messages can still dispatch.
                 fetched_ids = {int(getattr(m, "id", 0) or 0) for m in messages if getattr(m, "id", None)}
                 if fetched_ids:
-                    max_fetched = max(fetched_ids)
+                    telemetry["fetched_id"] = max(fetched_ids)
                     st = pollcursor._cursor_ensure(chat_id)
-                    for gid in range(int(st["cursor"]) + 1, max_fetched + 1):
-                        if gid in fetched_ids:
+                    cur = int(st["cursor"])
+                    first_fetched = min(fetched_ids)
+                    already_accounted = (set(st["pending"]) | set(st["failed"]) |
+                                         set(st["completed"]) | set(st.get("unavailable", set())))
+                    gap_ids = []
+                    for gap_id in range(cur + 1, first_fetched):
+                        if gap_id not in already_accounted:
+                            gap_ids.append(gap_id)
+                            if len(gap_ids) >= 100:
+                                break  # bound point-verification memory and request size
+                    for start in range(0, min(len(gap_ids), 100), 100):
+                        batch = gap_ids[start:start + 100]
+                        if not batch:
+                            continue
+                        try:
+                            point_results = await rt.client.get_messages(peer, ids=batch)
+                        except errors.FloodWaitError as exc:
+                            defer_source_after_flood(chat_id, exc, "gap verification")
                             break
-                        if gid in st["pending"] or gid in st["failed"]:
+                        except Exception as exc:  # noqa: BLE001 - never advance on unverifiable gaps
+                            telemetry["poll_error"] = type(exc).__name__
+                            if should_log_source_retry(chat_id, "gap verification"):
+                                log.warning("History ID boşluğu doğrulanamadı (kaynak=%s, cursor=%s, %s); cursor korunuyor.",
+                                            chat_id, cur, type(exc).__name__)
                             break
-                        st["cursor"] = gid
+                        point_messages = [item for item in (point_results or [])
+                                          if getattr(item, "id", None) and
+                                          not isinstance(item, types.MessageEmpty)]
+                        point_ids = {int(item.id) for item in point_messages}
+                        messages.extend(point_messages)
+                        for gap_id in batch:
+                            if gap_id in point_ids:
+                                pollcursor._cursor_clear_gap_probe(chat_id, gap_id)
+                                continue
+                            misses = pollcursor._cursor_note_gap_empty(chat_id, gap_id)
+                            if misses >= pollcursor.GAP_EMPTY_RETRY_LIMIT:
+                                log.warning("History ID boşluğu çözülemedi (kaynak=%s, mesaj=%s, boş sonuç %d/%d); "
+                                            "Telegram silinmiş ve geçici erişilemeyen iletiyi ayırt etmiyor. "
+                                            "Diğer iletiler işlenmeye devam eder; cursor bu açık uyarıdan sonra ilerletilecek.",
+                                            chat_id, gap_id, misses, pollcursor.GAP_EMPTY_RETRY_LIMIT)
+                                terminal_ids = telemetry.setdefault("terminal_unavailable_ids", [])
+                                if gap_id not in terminal_ids:
+                                    terminal_ids.append(gap_id)
+                                    del terminal_ids[:-10]
+                                pollcursor._cursor_mark_unavailable(chat_id, gap_id)
+                            else:
+                                log.warning("History ID şu an erişilemiyor (kaynak=%s, mesaj=%s, boş sonuç %d/%d); "
+                                            "terminal saymadan yeniden sorgulanacak, sonraki iletiler bloke edilmiyor.",
+                                            chat_id, gap_id, misses, pollcursor.GAP_EMPTY_RETRY_LIMIT)
+                    messages = sorted({int(getattr(item, "id", 0) or 0): item for item in messages}.values(),
+                                      key=lambda item: int(getattr(item, "id", 0) or 0))
                     pollcursor._cursor_advance(chat_id)
                     cur = int(st["cursor"])
+                telemetry["poll_elapsed"] = time.monotonic() - source_poll_started
+                telemetry["cursor"] = int(pollcursor._cursor_ensure(chat_id)["cursor"])
                 for message in messages:
                     mid = int(getattr(message, "id", 0) or 0)
-                    if mid <= cur or (chat_id, mid) in appstate.LIVE_SEEN:
+                    current_state = pollcursor._cursor_ensure(chat_id)
+                    if (mid <= cur or mid in current_state["completed"]
+                            or mid in current_state["pending"] or (chat_id, mid) in appstate.LIVE_SEEN):
                         continue
                     pollcursor._remember(appstate.POLL_DISPATCHED, chat_id, mid)
+                    telemetry["dispatched_id"] = mid
                     event = events.NewMessage.Event(message)
                     try:
                         event._set_client(rt.client)
@@ -445,6 +581,10 @@ async def fast_poll_loop(rt: Runtime) -> None:
             await asyncio.sleep(wait)
         except Exception as exc:  # noqa: BLE001 - geçici hata; canlı olaylar çalışmaya devam eder
             failures += 1
+            for chat_id in appstate.SOURCE_IDS - appstate.CONTROL_IDS:
+                telemetry = _source_telemetry(chat_id)
+                telemetry["poll_at"] = time.time()
+                telemetry["poll_error"] = type(exc).__name__
             if failures in {1, 5, 20}:
                 log.warning("Hızlı tarama hatası (%s): %s", type(exc).__name__, exc)
             await asyncio.sleep(min(30, 2 * failures))

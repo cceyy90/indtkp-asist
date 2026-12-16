@@ -237,7 +237,7 @@ class CursorGapAndBloatTest(unittest.TestCase):
         """Poll 101'in silindiğini doğrulayınca 102,103 completed zinciri ilerlemeli."""
         cid = -1005
         pollcursor._cursor_ensure(cid)["cursor"] = 100
-        # 102 ve 103 işlendi, completed içinde; 101 silinmiş
+        # 102 ve 103 işlendi, completed içinde; 101 exact-ID sorgusu boş dönüyor
         pollcursor._cursor_mark_pending(cid, 102)
         pollcursor._cursor_mark_success(cid, 102)
         pollcursor._cursor_mark_pending(cid, 103)
@@ -245,23 +245,36 @@ class CursorGapAndBloatTest(unittest.TestCase):
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
         self.assertIn(102, appstate.CURSOR_RAM[cid]["completed"])
         self.assertIn(103, appstate.CURSOR_RAM[cid]["completed"])
-        # Poll gap: 101 silinmiş → gap skip 101 + completed zinciri 102,103
-        st = pollcursor._cursor_ensure(cid)
-        fetched_ids = {102, 103}
-        max_fetched = 103
-        for gid in range(int(st["cursor"]) + 1, max_fetched + 1):
-            if gid in fetched_ids:
-                break
-            if gid in st["pending"] or gid in st["failed"]:
-                break
-            st["cursor"] = gid
-        pollcursor._cursor_advance(cid)
+        # An empty point lookup is not terminal. Only the third successful empty
+        # result records unavailable and permits the completed chain to advance.
+        for attempt in range(1, pollcursor.GAP_EMPTY_RETRY_LIMIT + 1):
+            self.assertEqual(pollcursor._cursor_note_gap_empty(cid, 101), attempt)
+            if attempt < pollcursor.GAP_EMPTY_RETRY_LIMIT:
+                self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
+                self.assertIn(102, appstate.CURSOR_RAM[cid]["completed"])
+            else:
+                pollcursor._cursor_mark_unavailable(cid, 101)
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 103)
         self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 0)
 
+    def test_gap_that_appears_on_retry_is_processed_instead_of_marked_unavailable(self):
+        cid = -1006
+        pollcursor._cursor_ensure(cid)["cursor"] = 100
+        for mid in (102, 103):
+            pollcursor._cursor_mark_pending(cid, mid)
+            pollcursor._cursor_mark_success(cid, mid)
+        self.assertEqual(pollcursor._cursor_note_gap_empty(cid, 101), 1)
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
+        # The next exact-ID query finds 101; clear its empty probe and process it.
+        pollcursor._cursor_clear_gap_probe(cid, 101)
+        pollcursor._cursor_mark_pending(cid, 101)
+        pollcursor._cursor_mark_success(cid, 101)
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 103)
+        self.assertNotIn(101, appstate.CURSOR_RAM[cid]["unavailable"])
+
 
     def test_unverified_gap_with_mass_completed_not_pruned(self):
-        """cursor=100, 101 henüz doğrulanmamış, 102-700 başarılı: budama tetiklense bile 101 poll ile silinmiş olarak doğrulanınca cursor 700'e ilerlemeli."""
+        """Cursor 100 stays until three empty exact-ID checks; then the completed 102-700 chain proceeds."""
         cid = -1007
         pollcursor._cursor_ensure(cid)["cursor"] = 100
         # 102-700 başarılı → 599 kayıt, eski koşulda budanırdı
@@ -274,19 +287,18 @@ class CursorGapAndBloatTest(unittest.TestCase):
         self.assertIn(102, appstate.CURSOR_RAM[cid]["completed"])
         self.assertIn(350, appstate.CURSOR_RAM[cid]["completed"])
         self.assertIn(700, appstate.CURSOR_RAM[cid]["completed"])
-        # Poll 101'in silinmiş olduğunu doğrulayana kadar cursor ilerleyemez
-        # (poll akışı gibi gap skip + _cursor_advance)
-        st = pollcursor._cursor_ensure(cid)
-        fetched_ids = set(range(102, 701))  # poll 102-700 döndürdü, 101 yok
-        # Gap skip mantığı — 101 silinmiş
-        for gid in range(int(st["cursor"]) + 1, max(fetched_ids) + 1):
-            if gid in fetched_ids:
-                break
-            if gid in st["pending"] or gid in st["failed"]:
-                break
-            st["cursor"] = gid
-        pollcursor._cursor_advance(cid)
-        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 700, "101 silinmiş doğrulayınca completed zinciri 700'e kadar ilerlemeli")
+        # Three successful empty exact-ID checks are required before terminal
+        # handling; the completed chain is retained until then.
+        for attempt in range(1, pollcursor.GAP_EMPTY_RETRY_LIMIT + 1):
+            self.assertEqual(pollcursor._cursor_note_gap_empty(cid, 101), attempt)
+            if attempt < pollcursor.GAP_EMPTY_RETRY_LIMIT:
+                pollcursor._cursor_advance(cid)
+                self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
+                self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 599)
+            else:
+                pollcursor._cursor_mark_unavailable(cid, 101)
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 700,
+                         "after three empty checks the completed chain may continue")
         self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 0)
 
 
@@ -299,8 +311,9 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
         self.addCleanup(lambda: (appstate.CURSOR_RAM.clear(), ti.reset_state()))
 
     def test_unverified_gap_with_mass_completed_via_real_poll(self):
-        """Cursor 100, 101 doğrulanmamış, 102-700 done — gerçek poll 101 gap'ini doğrulayınca 700'e ilerlemeli (budama yok)."""
+        """Cursor 100, 101 has repeated empty exact-ID checks, 102-700 done; terminal warning then advances the chain."""
         polls = [0]
+        gap_lookups = []
 
         async def get_input_entity(client_self, chat_id):
             return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
@@ -312,13 +325,18 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
             top = 100 if polls[0] == 1 else 700
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=top)])
 
-        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
+        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False, ids=None):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
             channel_id = utils.get_peer(chat_id).channel_id
             now = datetime.datetime.now(datetime.timezone.utc)
+            if ids is not None:
+                gap_lookups.extend(ids)
+                return []  # Telegram point lookup has no accessible message for 101.
             if min_id == 100:
-                # 101 silinmiş, 102-700 döner — üretim mantığı gap skip + completed zincirini test eder
-                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True, date=now, message=f"çay ürün {i} 5 TL") for i in range(700, 101, -1)]
+                # Respect the actual requested page size while verifying the leading gap.
+                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True,
+                                      date=now, message=f"çay ürün {i} 5 TL")
+                        for i in range(min_id + 2, min(701, min_id + int(limit or 30) + 2))]
             return []
 
         async def run_until_disconnected(client_self):
@@ -330,7 +348,11 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
                 pollcursor._cursor_mark_success(cid, mid)
             self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
             self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 599)
-            await asyncio.sleep(3.0)
+            for _ in range(160):
+                if len(gap_lookups) >= pollcursor.GAP_EMPTY_RETRY_LIMIT:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertGreaterEqual(len(gap_lookups), pollcursor.GAP_EMPTY_RETRY_LIMIT)
 
         config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False)
         self.addCleanup(os.unlink, config)
@@ -341,14 +363,70 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
             client = self._run_main(config)
         cid = sorted(appstate.SOURCE_IDS)[0]
-        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 700, "poll 101 silinmiş doğrulayınca completed 102-700 zinciri 700'e ilerlemeli")
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 700, "three empty checks should advance the completed chain")
         self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 0)
 
+    def test_history_gap_lookup_failure_does_not_advance_cursor(self):
+        """A transient point-lookup error is not proof of deletion; the safe cursor stays put."""
+        polls = [0]
+
+        async def get_input_entity(client_self, chat_id):
+            return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
+
+        async def call(client_self, request):
+            polls[0] += 1
+            chat_id = sorted(appstate.SOURCE_IDS)[0]
+            return SimpleNamespace(dialogs=[SimpleNamespace(
+                peer=utils.get_peer(chat_id), top_message=100 if polls[0] == 1 else 103,
+            )])
+
+        async def get_messages(client_self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+            channel_id = peer.channel_id
+            now = datetime.datetime.now(datetime.timezone.utc)
+            if ids is not None:
+                raise OSError("temporary exact-ID verification failure")
+            if max_id:
+                return []
+            if min_id == 100:
+                return [
+                    types.Message(id=102, peer_id=types.PeerChannel(channel_id), post=True,
+                                  date=now, message="çay ürün 102 5 TL"),
+                    types.Message(id=103, peer_id=types.PeerChannel(channel_id), post=True,
+                                  date=now, message="çay ürün 103 5 TL"),
+                ][:limit]
+            return []
+
+        async def run_until_disconnected(client_self):
+            await asyncio.sleep(3.2)
+
+        config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False)
+        self.addCleanup(os.unlink, config)
+        with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
+             mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
+             mock.patch.object(ti.FakeClient, "_mb_entity_cache",
+                               SimpleNamespace(get=lambda *a, **k: None), create=True), \
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
+             self.assertLogs("telegram-filter", level="INFO") as logs:
+            self._run_main(config)
+
+        cid = sorted(appstate.SOURCE_IDS)[0]
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100, logs.output)
+        telemetry = appstate.SOURCE_TELEMETRY[cid]
+        self.assertEqual(telemetry["top_message"], 103)
+        self.assertEqual(telemetry["fetched_id"], 103)
+        self.assertEqual(telemetry["dispatched_id"], 103)
+        self.assertEqual(telemetry["poll_error"], "OSError")
+        self.assertTrue(any("ID boşluğu doğrulanamadı" in line for line in logs.output))
+        self.assertTrue(any("yeni mesajı yakaladı" in line and "102" in line for line in logs.output),
+                        "available page messages are still dispatched while the cursor stays behind the gap")
+
     def test_poll_gap_with_completed_chain_via_real_poll(self):
-        """Cursor 100, 102+103 completed, poll 101 silinmiş → gap+chain 103'e ilerler."""
+        """Cursor 100 stays for repeated empty checks, then 102+103 completed chain advances."""
         # Önce cursor durumunu hazırla: 100, 102-103 completed
         # Sonra gerçek poll akışını simüle et (min_id=100, dönen mesajlar 102,103)
         polls = [0]
+        gap_lookups = []
         async def get_input_entity(client_self, chat_id):
             return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
 
@@ -361,12 +439,15 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
             top = 100 if polls[0] == 1 else 103
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=top)])
 
-        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
+        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False, ids=None):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
             channel_id = utils.get_peer(chat_id).channel_id
             now = datetime.datetime.now(datetime.timezone.utc)
+            if ids is not None:
+                gap_lookups.extend(ids)
+                return []  # Repeatedly confirm ID 101 is not retrievable.
             if min_id == 100:
-                # 101 silinmiş, sadece 102 ve 103 döner
+                # 101 is absent; only 102 and 103 are available in history.
                 return [
                     types.Message(id=103, peer_id=types.PeerChannel(channel_id), post=True, date=now, message="çay ürün 103 5 TL"),
                     types.Message(id=102, peer_id=types.PeerChannel(channel_id), post=True, date=now, message="çay ürün 102 5 TL"),
@@ -374,17 +455,25 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
             return []
 
         async def run_until_disconnected(client_self):
-            # İlk bootstrap sonrası completed doldur
-            await asyncio.sleep(1.5)
-            # Poll öncesi completed hazırla
+            # Bootstrap establishes cursor 100; preserve an already-completed
+            # later chain while exact-ID empty results are retried.
+            await asyncio.sleep(1.2)
             cid = sorted(appstate.SOURCE_IDS)[0]
-            # Bootstrap sonrası cursor=100, şimdi 102,103 completed ekle
-            pollcursor._cursor_mark_pending(cid, 102)
-            pollcursor._cursor_mark_success(cid, 102)
-            pollcursor._cursor_mark_pending(cid, 103)
-            pollcursor._cursor_mark_success(cid, 103)
-            # Poll tetiklensin
-            await asyncio.sleep(3.0)
+            for mid in (102, 103):
+                pollcursor._cursor_mark_pending(cid, mid)
+                pollcursor._cursor_mark_success(cid, mid)
+            for _ in range(160):
+                if gap_lookups:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(gap_lookups)
+            self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
+            self.assertIn(102, appstate.CURSOR_RAM[cid]["completed"])
+            for _ in range(160):
+                if len(gap_lookups) >= pollcursor.GAP_EMPTY_RETRY_LIMIT:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertGreaterEqual(len(gap_lookups), pollcursor.GAP_EMPTY_RETRY_LIMIT)
 
         config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False)
         self.addCleanup(os.unlink, config)
@@ -392,11 +481,16 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
              mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
              mock.patch.object(ti.FakeClient, "_mb_entity_cache", SimpleNamespace(get=lambda *a, **k: None), create=True), \
-             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
+             self.assertLogs("telegram-filter", level="WARNING") as logs:
             client = self._run_main(config)
         cid = sorted(appstate.SOURCE_IDS)[0]
-        # Gap 101 atlandı + completed 102,103 zinciri ilerledi → cursor 103
+        # After three explicitly warned empty results, completed 102-103 can advance.
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 103)
+        self.assertEqual(len(gap_lookups), pollcursor.GAP_EMPTY_RETRY_LIMIT)
+        self.assertEqual(appstate.SOURCE_TELEMETRY[cid]["terminal_unavailable_ids"], [101])
+        self.assertTrue(any("boş sonuç 1/3" in line for line in logs.output))
+        self.assertTrue(any("boş sonuç 3/3" in line for line in logs.output))
 
 
 class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
@@ -459,7 +553,7 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
         self.assertTrue(True)
 
     def test_pagination_over_30min_gap(self):
-        """30dk+ kesinti: cursor sonrası 200 mesaj sayfalı kurtarılır (limit=None paginated)."""
+        """30 dakikadan uzun kesintide gerçek 30'luk sayfalar 200 mesajı kurtarır."""
         polls = [0]
         async def get_input_entity(client_self, chat_id):
             return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
@@ -469,15 +563,24 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
             peer = utils.get_peer(chat_id)
             top = 10 if polls[0] == 1 else 210
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=top)])
-        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
+        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False, ids=None):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
             channel_id = utils.get_peer(chat_id).channel_id
             now = datetime.datetime.now(datetime.timezone.utc)
-            if min_id == 10:
-                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True, date=now, message=f"çay ürün {i} 5 TL") for i in range(210,10,-1)]
+            if ids is not None:
+                return []
+            if min_id >= 10:
+                # Match Telegram's requested limit: subsequent polls must fetch
+                # the remaining pages instead of receiving a fake 200-item page.
+                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True,
+                                      date=now, message=f"çay ürün {i} 5 TL")
+                        for i in range(min_id + 1, min(211, min_id + int(limit or 30) + 1))]
             return []
         async def run_until_disconnected(client_self):
-            await asyncio.sleep(3.5)
+            for _ in range(400):
+                if appstate.STATS["forwarded"] >= 200:
+                    return
+                await asyncio.sleep(0.05)
         config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
@@ -602,7 +705,7 @@ class RestartBehaviorTest(ti.MainHarness, unittest.TestCase):
                 self.assertFalse(appstate.RESTARTING, "persist fail sonrası RESTARTING false olmalı")
                 self.assertTrue(any("Restart iptal" in r for r in ev.replies), "handler Restart iptal yanıtı vermeli")
             await asyncio.sleep(0.1)
-        config = self._write_config(fast_poll=False)
+        config = self._write_config(fast_poll=True)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
@@ -632,7 +735,7 @@ class RestartBehaviorTest(ti.MainHarness, unittest.TestCase):
                 self.assertEqual(len(dispatch_calls), 1, "persist başarılıysa gerçek handler dispatch etmeli")
                 self.assertTrue(any("yedek ok" in r for r in ev.replies), "handler yedek ok yanıtı vermeli")
             await asyncio.sleep(0.1)
-        config = self._write_config(fast_poll=False)
+        config = self._write_config(fast_poll=True)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
@@ -715,7 +818,7 @@ class RestartBehaviorTest(ti.MainHarness, unittest.TestCase):
             await clearer
             appstate.RESTARTING = False
             await asyncio.sleep(0.1)
-        config = self._write_config(fast_poll=False)
+        config = self._write_config(fast_poll=True)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
