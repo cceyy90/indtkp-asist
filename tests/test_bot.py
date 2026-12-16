@@ -272,7 +272,7 @@ class StatusTextTest(unittest.TestCase):
             "poll_at": time.time(), "poll_elapsed": 0.2, "poll_error": None,
             "live_count": 2, "last_live_id": 120, "last_live_at": time.time(),
         }
-        appstate.CURSOR_RAM[-1001] = {"cursor": 118}
+        appstate.CURSOR_RAM[-1001] = {"cursor": 118, "gap_probe_misses": {101: 2}}
         appstate.SOURCE_IDS.clear()
         appstate.SOURCE_IDS.add(-1001)
         appstate.SOURCE_FAILURES.append(("@olmayan", ValueError("yok")))
@@ -290,6 +290,7 @@ class StatusTextTest(unittest.TestCase):
         self.assertIn("Kaynak kurtarma durumu", status)
         self.assertIn("top 120 · cursor 118 · fetched 119 · dispatch 119", status)
         self.assertIn("canlı 2 (son ID 120)", status)
+        self.assertIn("doğrulama bekleyen boşluk 1 (ID 101)", status)
         self.assertNotIn("mesaj gövdesi", status)
 
         sources = statusreport.build_source_text()

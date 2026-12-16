@@ -6,6 +6,8 @@ import collections
 import time
 from typing import Any
 
+GAP_EMPTY_RETRY_LIMIT = 3
+
 import appstate
 import gitops
 from commandtext import ConfigStore
@@ -42,9 +44,11 @@ def _cursor_ensure(chat_id: int) -> dict[str, Any]:
     cid = int(chat_id)
     if cid not in appstate.CURSOR_RAM:
         appstate.CURSOR_RAM[cid] = {"cursor": 0, "pending": set(), "completed": set(), "failed": set(),
-                                   "failed_at": {}, "unavailable": set(), "initialized": True}
+                                   "failed_at": {}, "unavailable": set(), "gap_probe_misses": {},
+                                   "initialized": True}
     else:
         appstate.CURSOR_RAM[cid].setdefault("unavailable", set())
+        appstate.CURSOR_RAM[cid].setdefault("gap_probe_misses", {})
     return appstate.CURSOR_RAM[cid]
 
 
@@ -61,7 +65,7 @@ def _cursor_advance(chat_id: int) -> None:
             st["completed"].remove(nxt)
             st["cursor"] = nxt
             continue
-        # An explicit point lookup found no retrievable message for this ID.
+        # Repeated successful exact-ID lookups found no retrievable message.
         # Keep this distinct from successful processing and consume it only when
         # the safe cursor reaches it; the caller emits a warning for the gap.
         if nxt in st.setdefault("unavailable", set()):
@@ -76,6 +80,7 @@ def _cursor_mark_pending(chat_id: int, msg_id: int) -> None:
     st = _cursor_ensure(chat_id)
     mid = int(msg_id)
     st["pending"].add(mid)
+    st.setdefault("gap_probe_misses", {}).pop(mid, None)
     # önceki failed aynı ID yeniden deneniyorsa temizle
     st["failed"].discard(mid)
     st["failed_at"].pop(mid, None)
@@ -88,6 +93,7 @@ def _cursor_mark_success(chat_id: int, msg_id: int) -> None:
     st["pending"].discard(mid)
     st["failed"].discard(mid)
     st["failed_at"].pop(mid, None)
+    st.setdefault("gap_probe_misses", {}).pop(mid, None)
     st["completed"].add(mid)
     _cursor_advance(chat_id)
 
@@ -101,13 +107,28 @@ def _cursor_mark_failed(chat_id: int, msg_id: int) -> None:
     st["failed_at"][mid] = time.time()
 
 
+def _cursor_note_gap_empty(chat_id: int, msg_id: int) -> int:
+    """Count a successful exact-ID lookup with no retrievable message; caller retries before terminal skip."""
+    st = _cursor_ensure(chat_id)
+    mid = int(msg_id)
+    attempts = st.setdefault("gap_probe_misses", {})
+    attempts[mid] = int(attempts.get(mid, 0) or 0) + 1
+    return attempts[mid]
+
+
+def _cursor_clear_gap_probe(chat_id: int, msg_id: int) -> None:
+    """Forget empty exact-ID results once the message is retrievable or processed."""
+    _cursor_ensure(chat_id).setdefault("gap_probe_misses", {}).pop(int(msg_id), None)
+
+
 def _cursor_mark_unavailable(chat_id: int, msg_id: int) -> None:
-    """History'de olmayan ID'yi noktasal sorguyla doğruladıktan sonra terminal boşluk olarak işaretle."""
+    """Tekrarlanan boş exact-ID yanıtlarından sonra terminal, uyarılı boşluk olarak işaretle."""
     st = _cursor_ensure(chat_id)
     mid = int(msg_id)
     st["pending"].discard(mid)
     st["failed"].discard(mid)
     st["failed_at"].pop(mid, None)
+    st.setdefault("gap_probe_misses", {}).pop(mid, None)
     st.setdefault("unavailable", set()).add(mid)
     _cursor_advance(chat_id)
 
@@ -124,7 +145,8 @@ def cursor_load_from_config(config: dict) -> None:
             cur = int(v)
             # resume_check: bu imleç bir önceki oturumdan kalma; ilk taramada yaş sınırı uygulanır
             appstate.CURSOR_RAM[cid] = {"cursor": cur, "pending": set(), "completed": set(), "failed": set(), "failed_at": {},
-                               "unavailable": set(), "initialized": True, "resume_check": True}
+                               "unavailable": set(), "gap_probe_misses": {},
+                               "initialized": True, "resume_check": True}
         except Exception:
             continue
 

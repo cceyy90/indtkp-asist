@@ -461,9 +461,10 @@ async def fast_poll_loop(rt: Runtime) -> None:
                     # Never age-drop messages after an established cursor. A long
                     # outage remains a backlog and is drained in bounded pages.
                 # An ID gap is not evidence of deletion. Ask Telegram for those
-                # exact IDs; absent results are logged as unavailable (the API does
-                # not distinguish deleted from otherwise inaccessible messages).
-                # On RPC failure leave the cursor behind the gap and retry later.
+                # exact IDs; empty results need repeated checks before terminal
+                # unavailable accounting (the API does not distinguish deleted
+                # from otherwise inaccessible messages). On RPC failure retain the
+                # cursor and retry later; later page messages can still dispatch.
                 fetched_ids = {int(getattr(m, "id", 0) or 0) for m in messages if getattr(m, "id", None)}
                 if fetched_ids:
                     telemetry["fetched_id"] = max(fetched_ids)
@@ -498,12 +499,21 @@ async def fast_poll_loop(rt: Runtime) -> None:
                                           not isinstance(item, types.MessageEmpty)]
                         point_ids = {int(item.id) for item in point_messages}
                         messages.extend(point_messages)
-                        for missing_id in batch:
-                            if missing_id not in point_ids:
-                                log.warning("History mesaj ID'si şu anda erişilebilir değil (kaynak=%s, mesaj=%s); "
-                                            "API silinmiş ve erişilemeyen mesajı ayırt etmiyor.",
-                                            chat_id, missing_id)
-                                pollcursor._cursor_mark_unavailable(chat_id, missing_id)
+                        for gap_id in batch:
+                            if gap_id in point_ids:
+                                pollcursor._cursor_clear_gap_probe(chat_id, gap_id)
+                                continue
+                            misses = pollcursor._cursor_note_gap_empty(chat_id, gap_id)
+                            if misses >= pollcursor.GAP_EMPTY_RETRY_LIMIT:
+                                log.warning("History ID boşluğu çözülemedi (kaynak=%s, mesaj=%s, boş sonuç %d/%d); "
+                                            "Telegram silinmiş ve geçici erişilemeyen iletiyi ayırt etmiyor. "
+                                            "Diğer iletiler işlenmeye devam eder; cursor bu açık uyarıdan sonra ilerletilecek.",
+                                            chat_id, gap_id, misses, pollcursor.GAP_EMPTY_RETRY_LIMIT)
+                                pollcursor._cursor_mark_unavailable(chat_id, gap_id)
+                            else:
+                                log.warning("History ID şu an erişilemiyor (kaynak=%s, mesaj=%s, boş sonuç %d/%d); "
+                                            "terminal saymadan yeniden sorgulanacak, sonraki iletiler bloke edilmiyor.",
+                                            chat_id, gap_id, misses, pollcursor.GAP_EMPTY_RETRY_LIMIT)
                     messages = sorted({int(getattr(item, "id", 0) or 0): item for item in messages}.values(),
                                       key=lambda item: int(getattr(item, "id", 0) or 0))
                     pollcursor._cursor_advance(chat_id)

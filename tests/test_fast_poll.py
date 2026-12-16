@@ -823,9 +823,12 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
 
     def test_backfill_window_is_configurable_and_defaults_to_fifteen_minutes(self):
         original = appstate.FAST_POLL_BACKFILL_MAX_AGE
+        original_fast_poll = appstate.FAST_POLL
         self.addCleanup(setattr, appstate, "FAST_POLL_BACKFILL_MAX_AGE", original)
+        self.addCleanup(setattr, appstate, "FAST_POLL", original_fast_poll)
         self.assertEqual(original, 900.0)
         runtimecfg.apply_runtime_config({})
+        self.assertTrue(appstate.FAST_POLL, "fast_poll yoksa eski config varsayılan olarak açık kalmalı")
         self.assertEqual(appstate.FAST_POLL_BACKFILL_MAX_AGE, 900.0)
         runtimecfg.apply_runtime_config({"fast_poll_backfill_minutes": 5})
         self.assertEqual(appstate.FAST_POLL_BACKFILL_MAX_AGE, 300.0)

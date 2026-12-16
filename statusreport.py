@@ -44,7 +44,9 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
     for source in appstate.SOURCES[:8]:
         chat_id = int(source.get("id", 0))
         telemetry = appstate.SOURCE_TELEMETRY.get(chat_id, {})
-        cursor = appstate.CURSOR_RAM.get(chat_id, {}).get("cursor", 0)
+        cursor_state = appstate.CURSOR_RAM.get(chat_id, {})
+        cursor = cursor_state.get("cursor", 0)
+        gap_misses = cursor_state.get("gap_probe_misses", {}) or {}
         polled_at = float(telemetry.get("poll_at", 0) or 0)
         poll_age = f"{humanize(time.time() - polled_at)} önce" if polled_at else "yok"
         top = telemetry.get("top_message")
@@ -58,6 +60,9 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
                   f" · dispatch {dispatched if dispatched is not None else '—'}"
                   f" · poll {poll_age}/{duration:.1f}s · canlı {live}"
                   f" (son ID {live_id if live_id is not None else '—'})")
+        if gap_misses:
+            gap_preview = ",".join(str(mid) for mid in sorted(gap_misses)[:3])
+            detail += f" · doğrulama bekleyen boşluk {len(gap_misses)} (ID {gap_preview})"
         if telemetry.get("poll_error"):
             detail += f" · hata {telemetry['poll_error']}"
         source_lines.append(f"  {source.get('name', chat_id)} [{chat_id}]{detail}")
