@@ -41,6 +41,8 @@ def _reset_appstate() -> None:
     appstate.PENDING_TASK_TIMESTAMPS.clear()
     appstate.CURSOR_RAM.clear()
     appstate.DELIVERY_STATE.clear()
+    appstate.NOTIFY_RETRY_QUEUE.clear()
+    appstate.NOTIFY_RETRY_INFLIGHT.clear()
     appstate.DEDUP_CACHE.clear()
     appstate.SOURCE_TELEMETRY.clear()
     appstate.SOURCES.clear()
@@ -1189,12 +1191,23 @@ class DeliveryStateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(account_calls, 1)
             self.assertEqual(ping_calls, 3)  # initial + 2 retries inside notify_offer_with_retry
             self.assertEqual(info1["bot_status"], "pending_retry")
+            self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 1)
 
+            # Aynı mesaj tekrar gelir: retry işi kuyrukta olduğu için deliver()
+            # paralel bildirim göndermez, mevcut pending durumu döndürür.
             ok2, _, info2 = await delivery.deliver(rt, ev, "TestKaynak")
             self.assertTrue(ok2)
             self.assertEqual(account_calls, 1)
+            self.assertEqual(ping_calls, 3)
+            self.assertEqual(info2["bot_status"], "pending_retry")
+
+            # Nihai başarıyı yalnızca retry worker'ı üretir (4. mantıksal deneme).
+            processed = await delivery.process_notify_retries(_make_runtime())
+            self.assertEqual(processed, 1)
+            self.assertEqual(account_calls, 1)
             self.assertEqual(ping_calls, 4)
-            self.assertEqual(info2["bot_status"], "sent")
+            self.assertEqual(appstate.DELIVERY_STATE[(-1001, 607)]["bot_status"], "sent")
+            self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 0)
 
 
 class StatusReportMetricsTests(unittest.IsolatedAsyncioTestCase):

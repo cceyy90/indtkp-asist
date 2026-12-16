@@ -213,6 +213,89 @@ class GatewayClassificationTests(unittest.TestCase):
         self.assertFalse(delivery._is_ambiguous_transport_error(ValueError("bad")))
 
 
+class QueueOverflowTests(unittest.IsolatedAsyncioTestCase):
+    """Kuyruk kapasitesi aşıldığında pending_retry KALMAZ; terminal durum kaydedilir."""
+
+    def setUp(self):
+        _reset_appstate()
+
+    def tearDown(self):
+        _reset_appstate()
+
+    async def test_enqueue_overflow_marks_dropped_state_failed(self):
+        """İlk enqueue taşması: düşen işin DELIVERY_STATE kaydı failed'a çekilir."""
+        rt = _make_runtime()
+        for i in range(appstate.NOTIFY_RETRY_MAX + 1):  # 201. iş taşıracak
+            key = (-1001, 10_000 + i)
+            appstate.DELIVERY_STATE[key] = {
+                "account_status": "sent", "bot_status": "pending_retry",
+                "bot_attempts": 1, "bot_error": "",
+            }
+            delivery._notify_retry_enqueue(
+                key, rt, _fake_event(-1001, 10_000 + i), "TestKaynak",
+            )
+        dropped_key = (-1001, 10_000)  # en eski iş düştü
+        self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), appstate.NOTIFY_RETRY_MAX)
+        self.assertNotIn(dropped_key, appstate.NOTIFY_RETRY_QUEUE)
+        state = appstate.DELIVERY_STATE[dropped_key]
+        self.assertEqual(state["bot_status"], "failed")
+        self.assertIn("retry_queue_overflow", state["bot_error"])
+        # Kalan işler pending kuyrukta; sayaçlar (/durum) doğru gösterir.
+        text = statusreport.build_status_text({"source_chats": []}, connected=True)
+        self.assertIn("gerçek kuyruk 200", text)
+        self.assertIn("başarısız durum 1", text)
+        # Kuyrukta kalan 200 iş hâlâ pending (yanlışlıkla failed olmamalı).
+        pending_in_queue = sum(
+            1 for k in appstate.NOTIFY_RETRY_QUEUE
+            if appstate.DELIVERY_STATE[k]["bot_status"] == "pending_retry"
+        )
+        self.assertEqual(pending_in_queue, 200)
+
+    async def test_requeue_overflow_marks_oldest_pending_state_failed(self):
+        """Worker'ın requeue sırasında taşması: en eski iş failed'a çekilir."""
+        rt = _make_runtime()
+        keys = []
+        for i in range(appstate.NOTIFY_RETRY_MAX):  # kuyruk tam dolu (200)
+            key = (-1001, 20_000 + i)
+            keys.append(key)
+            appstate.DELIVERY_STATE[key] = {
+                "account_status": "sent", "bot_status": "pending_retry",
+                "bot_attempts": 1, "bot_error": "",
+            }
+            delivery._notify_retry_enqueue(
+                key, rt, _fake_event(-1001, 20_000 + i), "TestKaynak",
+            )
+        # Worker bir işi kuyruktan aldı (uçuşta) → kuyrukta 1 boşluk.
+        victim = keys[5]
+        job = appstate.NOTIFY_RETRY_QUEUE.pop(victim)
+        appstate.NOTIFY_RETRY_INFLIGHT.add(victim)
+        # Bu sırada yeni bir mesaj kuyruğa girer → kapasite yeniden dolu (200).
+        new_key = (-1001, 29_999)
+        appstate.DELIVERY_STATE[new_key] = {
+            "account_status": "sent", "bot_status": "pending_retry",
+            "bot_attempts": 1, "bot_error": "",
+        }
+        delivery._notify_retry_enqueue(
+            new_key, rt, _fake_event(-1001, 29_999), "TestKaynak",
+        )
+        self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), appstate.NOTIFY_RETRY_MAX)
+        # Worker işi tekrar kuyruğa koyar → taşma → en eski iş (keys[0]) düşer.
+        appstate.NOTIFY_RETRY_INFLIGHT.discard(victim)
+        delivery._notify_retry_requeue(victim, job)
+        self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), appstate.NOTIFY_RETRY_MAX)
+        self.assertNotIn(keys[0], appstate.NOTIFY_RETRY_QUEUE)
+        dropped_state = appstate.DELIVERY_STATE[keys[0]]
+        self.assertEqual(dropped_state["bot_status"], "failed")
+        self.assertIn("retry_queue_overflow", dropped_state["bot_error"])
+        # Geri konan iş ve yeni iş kuyrukta kaldı; yalnızca en eski düştü.
+        self.assertIn(victim, appstate.NOTIFY_RETRY_QUEUE)
+        self.assertIn(new_key, appstate.NOTIFY_RETRY_QUEUE)
+        self.assertEqual(appstate.DELIVERY_STATE[victim]["bot_status"], "pending_retry")
+        text = statusreport.build_status_text({"source_chats": []}, connected=True)
+        self.assertIn("gerçek kuyruk 200", text)
+        self.assertIn("başarısız durum 1", text)
+
+
 class AutomaticRetryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         _reset_appstate()
@@ -257,7 +340,9 @@ class AutomaticRetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ping_calls, 3)
             key = (-1001, 701)
             self.assertIn(key, appstate.NOTIFY_RETRY_QUEUE)
-            self.assertEqual(appstate.NOTIFY_RETRY_QUEUE[key]["attempts"], 0)
+            # İlk deliver() denemesi (1 mantıksal deneme) bütçeye dâhil:
+            # kuyruk işi attempts=1 ile devralır.
+            self.assertEqual(appstate.NOTIFY_RETRY_QUEUE[key]["attempts"], 1)
 
             # Üretimde deliver() çağrısını yapan mekanizma: retry worker'ı.
             worker = asyncio.create_task(delivery.notify_retry_worker(rt))
@@ -324,7 +409,7 @@ class AutomaticRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(appstate.STATS["notification_sent"], 1)
 
     async def test_same_message_gets_single_retry_job(self):
-        """Aynı mesaj için ikinci bir retry görevi oluşmaz; mevcut iş korunur."""
+        """Aynı mesaj için ikinci bir retry görevi oluşmaz; işi yalnızca worker yönetir."""
         rt = _make_runtime()
         ev = _fake_event(-1001, 703, "SSD 1500 TL")
         key = (-1001, 703)
@@ -339,7 +424,7 @@ class AutomaticRetryTests(unittest.IsolatedAsyncioTestCase):
         async def fake_notify(_rt, _ev, _src):
             nonlocal notify_calls
             notify_calls += 1
-            if notify_calls <= 2:  # deliver1 + deliver2/site-A başarısız
+            if notify_calls == 1:  # yalnızca ilk deliver() denemesi başarısız
                 return False, {}, "HTTP 504: gateway timeout"
             return True, {"message_id": 7303, "kind": "text", "text": "x",
                           "entities": [], "keyboard": None}, ""
@@ -348,24 +433,179 @@ class AutomaticRetryTests(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(delivery, "notify_offer_with_retry", fake_notify), \
              mock.patch.object(delivery, "delete_account_copy", mock.AsyncMock(return_value=True)), \
              mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
-            await delivery.deliver(rt, ev, "TestKaynak")  # → pending_retry, kuyrukta 1
+            ok1, _, info1 = await delivery.deliver(rt, ev, "TestKaynak")  # → pending, kuyrukta 1
+            self.assertTrue(ok1)
+            self.assertEqual(info1["bot_status"], "pending_retry")
+            self.assertEqual(notify_calls, 1)
             self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 1)
             first_job = appstate.NOTIFY_RETRY_QUEUE[key]
 
-            await delivery.deliver(rt, ev, "TestKaynak")  # site-A tekrar → hâlâ tek iş
+            # İkinci deliver(): iş kuyrukta → paralel bildirim YOK, mevcut durum döner.
+            ok2, _, info2 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok2)
+            self.assertEqual(info2["bot_status"], "pending_retry")
+            self.assertEqual(notify_calls, 1)  # notify_offer_with_retry çağrılmadı
             self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 1)
             self.assertIs(appstate.NOTIFY_RETRY_QUEUE[key], first_job)
 
             # Doğrudan ikinci enqueue da görevi çoğaltmaz.
             delivery._notify_retry_enqueue(key, rt, ev, "TestKaynak")
             self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 1)
+            self.assertEqual(notify_calls, 1)
 
+            # Retry çağrısını yalnızca worker yapar.
             processed = await delivery.process_notify_retries(rt)
             self.assertEqual(processed, 1)
+            self.assertEqual(notify_calls, 2)
 
-        self.assertEqual(account_calls, 1)  # üç deliver çağrısında da tek kopya
+        self.assertEqual(account_calls, 1)  # tüm adımlarda tek hesap kopyası
         self.assertEqual(appstate.DELIVERY_STATE[key]["bot_status"], "sent")
         self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 0)
+
+    async def test_total_logical_limit_four_attempts_ends_failed_after_12_http(self):
+        """Toplam 4 mantıksal deneme (ilk deliver dâhil) → gerçek HTTP üst sınırı 12.
+
+        Gerçek sabitler kullanılır: her mantıksal deneme kesin 503'te
+        1 + 2 kısa retry = 3 HTTP çağrısı yapar; worker bekleme ``ignore_due``
+        ile atlanır. Sürekli 503 senaryosunda çağrılar 3 → 6 → 9 → 12'de biter,
+        durum kesin ``failed`` olur ve kuyruk boşalır.
+        """
+        rt = _make_runtime()
+        ev = _fake_event(-1001, 8101, "SSD 1500 TL")
+        key = (-1001, 8101)
+        account_calls = 0
+        ping_calls = 0
+
+        async def fake_send_account(_rt, _mode, _ev):
+            nonlocal account_calls
+            account_calls += 1
+            return SimpleNamespace(id=9801, raw_text="SSD 1500 TL", entities=[])
+
+        async def fake_ping(*_a, **_k):
+            nonlocal ping_calls
+            ping_calls += 1
+            return botapi.BotSendResult(False, "HTTP 503: Service Unavailable", ambiguous=False)
+
+        with mock.patch.object(delivery, "send_account_with_retry", fake_send_account), \
+             mock.patch.object(delivery.botapi, "send_bot_ping", fake_ping), \
+             mock.patch.object(delivery.asyncio, "sleep", mock.AsyncMock()), \
+             mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
+            # 1. mantıksal deneme = deliver(): gerçek inline kısa retry'lar dâhil 3 HTTP.
+            await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertEqual(ping_calls, 3)
+            self.assertEqual(account_calls, 1)
+            job = appstate.NOTIFY_RETRY_QUEUE[key]
+            self.assertEqual(job["attempts"], 1)  # ilk deneme bütçeye dâhil
+
+            # 2.-4. mantıksal deneme = worker; bekleme ignore_due ile atlanır.
+            for expected_total in (6, 9, 12):
+                processed = await delivery.process_notify_retries(rt, ignore_due=True)
+                self.assertEqual(processed, 1)
+                self.assertEqual(ping_calls, expected_total)
+
+            state = appstate.DELIVERY_STATE[key]
+            self.assertEqual(state["bot_status"], "failed")
+            self.assertIn("yeniden deneme sınırı (4/4 mantıksal deneme)", state["bot_error"])
+            self.assertEqual(state["bot_attempts"], 4)
+            self.assertEqual(appstate.STATS["notification_failed"], 4)
+            self.assertEqual(appstate.STATS["notification_sent"], 0)
+            self.assertEqual(account_calls, 1)
+            self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 0)
+            self.assertEqual(len(appstate.NOTIFY_RETRY_INFLIGHT), 0)
+
+            # Sınır sonrası kuyrukta iş kalmaz: yeni worker çağrısı bir şey yapmaz.
+            self.assertEqual(await delivery.process_notify_retries(rt, ignore_due=True), 0)
+            self.assertEqual(ping_calls, 12)
+
+    async def test_rearriving_message_cannot_notify_while_worker_in_flight(self):
+        """Worker denemesi uçarken aynı mesaj tekrar gelirse paralel bildirim gönderilmez."""
+        rt = _make_runtime()
+        ev = _fake_event(-1001, 8111, "SSD 1500 TL")
+        key = (-1001, 8111)
+        account_calls = 0
+        notify_calls = 0
+        in_flight = 0
+        max_concurrent = 0
+        release = asyncio.Event()
+
+        async def fake_send_account(_rt, _mode, _ev):
+            nonlocal account_calls
+            account_calls += 1
+            return SimpleNamespace(id=9811, raw_text="SSD 1500 TL", entities=[])
+
+        async def fake_notify(_rt, _ev, _src):
+            nonlocal notify_calls, in_flight, max_concurrent
+            notify_calls += 1
+            in_flight += 1
+            max_concurrent = max(max_concurrent, in_flight)
+            try:
+                if notify_calls == 1:
+                    return False, {}, "HTTP 503: Service Unavailable"
+                # Worker'ın uçuşta kalan denemesi: test sırayı serbest bırakana kadar bekler.
+                await release.wait()
+                return True, {"message_id": 9811, "kind": "text", "text": "x",
+                              "entities": [], "keyboard": None}, ""
+            finally:
+                in_flight -= 1
+
+        with mock.patch.object(delivery, "send_account_with_retry", fake_send_account), \
+             mock.patch.object(delivery, "notify_offer_with_retry", fake_notify), \
+             mock.patch.object(delivery, "delete_account_copy", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(delivery, "_NOTIFY_INLINE_RETRY_DELAYS", ()), \
+             mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
+            # 1. deneme başarısız → iş kuyrukta.
+            await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertEqual(notify_calls, 1)
+            self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 1)
+
+            # Worker'ı başlat; fake_notify release.wait() içinde UÇUŞTA kalsın.
+            worker = asyncio.create_task(delivery.process_notify_retries(rt))
+            for _ in range(50):
+                if notify_calls >= 2 and in_flight >= 1:
+                    break
+                await asyncio.sleep(0)
+            self.assertEqual(notify_calls, 2)
+            self.assertIn(key, appstate.NOTIFY_RETRY_INFLIGHT)
+
+            # Aynı mesaj bu sırada tekrar gelir: deliver() notify ÇAĞIRMAZ.
+            ok, _, info = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok)
+            self.assertEqual(info["bot_status"], "pending_retry")
+            self.assertEqual(notify_calls, 2)  # paralel bildirim yok
+            self.assertEqual(account_calls, 1)  # hesap kopyası da yeniden atılmadı
+
+            release.set()
+            processed = await worker
+            self.assertEqual(processed, 1)
+            self.assertEqual(notify_calls, 2)  # yalnızca worker denemesi
+            self.assertEqual(max_concurrent, 1)  # asla çakışan iki gönderim yok
+            self.assertEqual(appstate.DELIVERY_STATE[key]["bot_status"], "sent")
+            self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 0)
+            self.assertEqual(len(appstate.NOTIFY_RETRY_INFLIGHT), 0)
+
+    async def test_durum_shows_inflight_retry_count_separately(self):
+        """/durum: gerçek kuyruk ile uçuşta (worker denemesi) olan iş ayrı görünür."""
+        rt = _make_runtime()
+        for chat_id in (1, 2):
+            appstate.DELIVERY_STATE[(-1001, chat_id)] = {
+                "account_status": "sent", "bot_status": "pending_retry",
+                "bot_attempts": 1, "bot_error": "",
+            }
+            delivery._notify_retry_enqueue(
+                (-1001, chat_id), rt, _fake_event(-1001, chat_id), "TestKaynak",
+            )
+        # İkinci işi worker uçuşuna al.
+        job = appstate.NOTIFY_RETRY_QUEUE.pop((-1001, 2))
+        appstate.NOTIFY_RETRY_INFLIGHT.add((-1001, 2))
+        text = statusreport.build_status_text({"source_chats": []}, connected=True)
+        self.assertIn("gerçek kuyruk 1", text)   # yalnızca kuyrukta bekleyen
+        self.assertIn("uçuşta 1", text)          # worker denemesi ayrı sayaç
+        self.assertIn("tekrar bekleyen 2", text)  # RAM toplamı (pending) eski formülle
+        appstate.NOTIFY_RETRY_INFLIGHT.discard((-1001, 2))
+        delivery._notify_retry_requeue((-1001, 2), job)
+        text = statusreport.build_status_text({"source_chats": []}, connected=True)
+        self.assertIn("gerçek kuyruk 2", text)
+        self.assertIn("uçuşta 0", text)
 
     async def test_durum_reports_real_queue_failed_and_ambiguous_separately(self):
         """RAM durumları tek başına retry kuyruğu gibi sunulmaz; üçlü ayrım görünür."""
