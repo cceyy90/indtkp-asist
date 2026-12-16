@@ -40,6 +40,30 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         listening = "• Dinleme: KAYNAK YOK — kaynak listesini kontrol et."
     else:
         listening = "• Dinleme: AKTİF — kaynak mesajları bekleniyor."
+    source_lines = []
+    for source in appstate.SOURCES[:8]:
+        chat_id = int(source.get("id", 0))
+        telemetry = appstate.SOURCE_TELEMETRY.get(chat_id, {})
+        cursor = appstate.CURSOR_RAM.get(chat_id, {}).get("cursor", 0)
+        polled_at = float(telemetry.get("poll_at", 0) or 0)
+        poll_age = f"{humanize(time.time() - polled_at)} önce" if polled_at else "yok"
+        top = telemetry.get("top_message")
+        fetched = telemetry.get("fetched_id")
+        dispatched = telemetry.get("dispatched_id")
+        live = int(telemetry.get("live_count", 0) or 0)
+        live_id = telemetry.get("last_live_id")
+        duration = float(telemetry.get("poll_elapsed", 0.0) or 0.0)
+        detail = (f"  · top {top if top is not None else '—'} · cursor {cursor}"
+                  f" · fetched {fetched if fetched is not None else '—'}"
+                  f" · dispatch {dispatched if dispatched is not None else '—'}"
+                  f" · poll {poll_age}/{duration:.1f}s · canlı {live}"
+                  f" (son ID {live_id if live_id is not None else '—'})")
+        if telemetry.get("poll_error"):
+            detail += f" · hata {telemetry['poll_error']}"
+        source_lines.append(f"  {source.get('name', chat_id)} [{chat_id}]{detail}")
+    if len(appstate.SOURCES) > len(source_lines):
+        source_lines.append(f"  … {len(appstate.SOURCES) - len(source_lines)} kaynak daha")
+    source_telemetry_line = "• Kaynak kurtarma durumu:\n" + ("\n".join(source_lines) or "  henüz yok")
     return (
         "✅ Takipçi aktif\n"
         f"{listening}\n"
@@ -84,6 +108,8 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
             + (f" (son {appstate.POLL_TELEMETRY['last_flood_wait']:.0f} sn)" if appstate.POLL_TELEMETRY["flood_count"] else "")
             if appstate.FAST_POLL else "• Hızlı tarama: kapalı"
         )
+        + "\n"
+        + source_telemetry_line
         + "\n"
         + botapi._bot_api_stats_line()
     )

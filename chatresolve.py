@@ -294,6 +294,65 @@ async def resolve_sources(client: TelegramClient, config: dict, quiet: bool = Fa
     return notes
 
 
+async def retry_failed_sources(client: TelegramClient, config: dict) -> int:
+    """Retry only sources that failed resolution; retain working sources on every outcome."""
+    if not appstate.SOURCE_FAILURES:
+        return 0
+
+    source_ids = config.get("source_chat_ids")
+    source_ids = source_ids if isinstance(source_ids, dict) else {}
+    remaining: list[tuple[Any, Exception]] = []
+    recovered = 0
+    for requested, previous_error in list(appstate.SOURCE_FAILURES):
+        cached_id = _lookup_source_id(source_ids, requested)
+        candidates: list[Any] = []
+        if cached_id is not None:
+            try:
+                candidates.append(int(cached_id))
+            except (TypeError, ValueError):
+                pass
+        if requested not in candidates:
+            candidates.append(requested)
+
+        resolved_entry = None
+        last_error: Exception = previous_error
+        for candidate in candidates:
+            try:
+                peer_id, name, entity = await resolve_chat(client, candidate)
+                resolved_entry = {
+                    "id": peer_id,
+                    "name": name,
+                    "requested": requested,
+                    "username": getattr(entity, "username", None),
+                    "joined": not bool(getattr(entity, "left", False)),
+                }
+                break
+            except Exception as exc:  # noqa: BLE001 - keep this source parked, continue others
+                last_error = exc
+                if candidate != candidates[-1] and not _is_stale_id_error(exc):
+                    break
+
+        if resolved_entry is None:
+            remaining.append((requested, last_error))
+            log.warning("Kaynak hâlâ çözülemedi: %r (%s); kontrollü aralıkla yeniden denenecek.",
+                        requested, type(last_error).__name__)
+            continue
+
+        peer_id = int(resolved_entry["id"])
+        appstate.SOURCES = [item for item in appstate.SOURCES
+                            if item.get("requested") != requested and int(item.get("id", 0)) != peer_id]
+        appstate.SOURCES.append(resolved_entry)
+        appstate.SOURCE_IDS.add(peer_id)
+        source_ids[str(requested).strip()] = peer_id
+        recovered += 1
+        log.warning("Kaynak yeniden çözüldü ve dinlemeye eklendi: %r (id=%s).", requested, peer_id)
+
+    appstate.SOURCE_FAILURES = remaining
+    if recovered:
+        log.info("Kaynak çözümleme toparlandı: %d kaynak dinlemeye eklendi.", recovered)
+    return recovered
+
+
 async def resolve_control(client: TelegramClient, config: dict,
                           quiet: bool = False) -> tuple[list[str], bool]:  # noqa: ARG001 - dış API uyumu
     """Kontrol sohbetlerini çöz; Kayıtlı Mesajlar her zaman açık kalır.

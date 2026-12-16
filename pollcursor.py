@@ -41,7 +41,10 @@ def _cursor_ensure(chat_id: int) -> dict[str, Any]:
     """Kaynağın imleç kaydını döner; yoksa oluşturur."""
     cid = int(chat_id)
     if cid not in appstate.CURSOR_RAM:
-        appstate.CURSOR_RAM[cid] = {"cursor": 0, "pending": set(), "completed": set(), "failed": set(), "failed_at": {}, "initialized": True}
+        appstate.CURSOR_RAM[cid] = {"cursor": 0, "pending": set(), "completed": set(), "failed": set(),
+                                   "failed_at": {}, "unavailable": set(), "initialized": True}
+    else:
+        appstate.CURSOR_RAM[cid].setdefault("unavailable", set())
     return appstate.CURSOR_RAM[cid]
 
 
@@ -56,6 +59,13 @@ def _cursor_advance(chat_id: int) -> None:
             break  # başarısız — sonraki poll’de retry edilecek, kaybetme yok
         if nxt in st["completed"]:
             st["completed"].remove(nxt)
+            st["cursor"] = nxt
+            continue
+        # An explicit point lookup found no retrievable message for this ID.
+        # Keep this distinct from successful processing and consume it only when
+        # the safe cursor reaches it; the caller emits a warning for the gap.
+        if nxt in st.setdefault("unavailable", set()):
+            st["unavailable"].remove(nxt)
             st["cursor"] = nxt
             continue
         break
@@ -91,6 +101,17 @@ def _cursor_mark_failed(chat_id: int, msg_id: int) -> None:
     st["failed_at"][mid] = time.time()
 
 
+def _cursor_mark_unavailable(chat_id: int, msg_id: int) -> None:
+    """History'de olmayan ID'yi noktasal sorguyla doğruladıktan sonra terminal boşluk olarak işaretle."""
+    st = _cursor_ensure(chat_id)
+    mid = int(msg_id)
+    st["pending"].discard(mid)
+    st["failed"].discard(mid)
+    st["failed_at"].pop(mid, None)
+    st.setdefault("unavailable", set()).add(mid)
+    _cursor_advance(chat_id)
+
+
 def cursor_load_from_config(config: dict) -> None:
     """config.json → source_cursors RAM’e yükle (main başlangıcında)."""
     appstate.CURSOR_RAM.clear()
@@ -103,7 +124,7 @@ def cursor_load_from_config(config: dict) -> None:
             cur = int(v)
             # resume_check: bu imleç bir önceki oturumdan kalma; ilk taramada yaş sınırı uygulanır
             appstate.CURSOR_RAM[cid] = {"cursor": cur, "pending": set(), "completed": set(), "failed": set(), "failed_at": {},
-                               "initialized": True, "resume_check": True}
+                               "unavailable": set(), "initialized": True, "resume_check": True}
         except Exception:
             continue
 

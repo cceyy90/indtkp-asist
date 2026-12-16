@@ -335,6 +335,7 @@ def patch_owner(name: str):
 def reset_state():
     appstate.SOURCES.clear()
     appstate.SOURCE_FAILURES.clear()
+    appstate.SOURCE_TELEMETRY.clear()
     appstate.CONTROL_NAMES.clear()
     appstate.SOURCE_IDS.clear()
     appstate.CONTROL_IDS.clear()

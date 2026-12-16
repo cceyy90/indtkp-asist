@@ -87,6 +87,10 @@ def _check_config_flags_and_dm(config: dict, problems: list[str]) -> None:
     for flag in ("smart_header", "fast_notify", "fast_poll"):
         if not isinstance(config.get(flag, False), bool):
             problems.append(f"config.json → {flag} true/false olmalı.")
+    # Live updates have no durable acknowledgement path of their own. Refuse a
+    # configuration that disables the history reconciliation safety net.
+    if config.get("fast_poll", True) is False:
+        problems.append("config.json → fast_poll kapatılamaz: canlı update kayıplarını telafi eden history taraması gerekir.")
     if config.get("private_control") and not os.getenv("NOTIFY_BOT_TOKEN", "").strip():
         log.warning("Özel komutlar için NOTIFY_BOT_TOKEN gerekli; Kayıtlı Mesajlar yedek kontrol olarak açık.")
 

@@ -22,7 +22,7 @@ import appstate  # noqa: E402
 import listener  # noqa: E402
 import dedupmatch  # noqa: E402
 import test_integration as ti  # noqa: E402
-from telethon import events, utils  # noqa: E402
+from telethon import errors, events, utils  # noqa: E402
 from telethon.tl import types  # noqa: E402
 
 
@@ -77,6 +77,200 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
         late_live = SimpleNamespace(chat_id=chat_id, id=11)
         self.assertTrue(pollcursor.live_event_should_skip(late_live))
         self.assertFalse(pollcursor.live_event_should_skip(SimpleNamespace(chat_id=chat_id, id=12)))
+
+    def test_stale_top_message_is_overridden_by_periodic_history_audit(self):
+        chat_id = -2001111111111
+        channel_id = utils.get_peer(chat_id).channel_id
+        history_calls = []
+
+        async def get_input_entity(client_self, source_id):
+            return types.InputPeerChannel(channel_id=channel_id, access_hash=1)
+
+        async def call(client_self, request):
+            # Simulate GetPeerDialogs lagging behind the actual history.
+            return SimpleNamespace(dialogs=[SimpleNamespace(peer=utils.get_peer(chat_id), top_message=10)])
+
+        async def get_messages(client_self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+            if ids is not None:
+                return []
+            history_calls.append((min_id, limit, max_id, reverse))
+            if min_id <= 10 < 11 and limit:
+                return [self._make_message(channel_id, 11, "çay gecikmiş top mesajı 5 TL")]
+            return []
+
+        async def run_until_disconnected(client_self):
+            await asyncio.sleep(3.3)
+
+        config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False,
+                                    source_cursors={str(chat_id): 10})
+        self.addCleanup(os.unlink, config)
+        with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
+             mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
+             mock.patch.object(ti.FakeClient, "_mb_entity_cache",
+                               SimpleNamespace(get=lambda *a, **k: None), create=True), \
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
+            client = self._run_main(config)
+
+        self.assertTrue(history_calls, "ara sıra top_message güncelliğinden bağımsız history taraması yapılmalı")
+        self.assertEqual(len([item for item in client.delivered if item[0] != "me"]), 1)
+
+    def test_live_handler_exception_is_logged_and_poll_retries_same_id(self):
+        chat_id = -2001111111111
+        channel_id = utils.get_peer(chat_id).channel_id
+        attempts = {"n": 0}
+        real_process = listener.process_source_event
+
+        async def flaky_process(rt, event):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("simulated live handler failure")
+            return await real_process(rt, event)
+
+        async def get_input_entity(client_self, source_id):
+            return types.InputPeerChannel(channel_id=channel_id, access_hash=1)
+
+        async def call(client_self, request):
+            return SimpleNamespace(dialogs=[SimpleNamespace(peer=utils.get_peer(chat_id), top_message=11)])
+
+        async def get_messages(client_self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+            if ids is not None:
+                return []
+            if min_id < 11:
+                return [self._make_message(channel_id, 11, "çay handler retry ürünü 5 TL")]
+            return []
+
+        async def run_until_disconnected(client_self):
+            try:
+                await client_self.handlers[1][1](ti.FakeEvent(
+                    chat_id, ti.ADMIN_ID, "çay handler retry ürünü 5 TL", message_id=11, media=False,
+                ))
+            except RuntimeError:
+                pass  # Telethon would report the handler error; the poll must still recover it.
+            await asyncio.sleep(2.4)
+
+        config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False,
+                                    source_cursors={str(chat_id): 10})
+        self.addCleanup(os.unlink, config)
+        with mock.patch.object(listener, "process_source_event", flaky_process), \
+             mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
+             mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
+             mock.patch.object(ti.FakeClient, "_mb_entity_cache",
+                               SimpleNamespace(get=lambda *a, **k: None), create=True), \
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
+             self.assertLogs("telegram-filter", level="ERROR") as logs:
+            client = self._run_main(config)
+
+        self.assertGreaterEqual(attempts["n"], 2)
+        self.assertEqual(len([item for item in client.delivered if item[0] != "me"]), 1)
+        self.assertTrue(any("Canlı/poll mesaj handler'ı başarısız" in line for line in logs.output))
+
+    def test_source_resolution_failure_is_retried_and_added_when_recovered(self):
+        channel_ids = (2000, 2001)
+        peer_ids = tuple(utils.get_peer_id(types.PeerChannel(cid)) for cid in channel_ids)
+        attempts = {"@src0": 0, "@src1": 0}
+
+        real_get_entity = ti.FakeClient.get_entity
+
+        async def get_entity(client_self, value):
+            if isinstance(value, str) and value.startswith("@src"):
+                attempts[value] += 1
+                if value == "@src1" and attempts[value] == 1:
+                    raise ValueError("temporary source resolution failure")
+                index = int(value[4:])
+                cid = channel_ids[index]
+                return types.Channel(id=cid, title=value, username=value[1:],
+                                     photo=types.ChatPhotoEmpty(), date=0)
+            return await real_get_entity(client_self, value)
+
+        async def get_input_entity(client_self, chat_id):
+            channel = channel_ids[peer_ids.index(chat_id)]
+            return types.InputPeerChannel(channel_id=channel, access_hash=1)
+
+        async def call(client_self, request):
+            return SimpleNamespace(dialogs=[SimpleNamespace(peer=utils.get_peer(cid), top_message=1)
+                                            for cid in appstate.SOURCE_IDS])
+
+        async def get_messages(client_self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+            if ids is not None:
+                return []
+            return [self._make_message(peer.channel_id, 1,
+                                       f"çay ürün {peer.channel_id} 5 TL")]
+
+        async def run_until_disconnected(client_self):
+            await asyncio.sleep(3.2)
+
+        config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False,
+                                    source_chats=["@src0", "@src1"])
+        self.addCleanup(os.unlink, config)
+        with mock.patch.object(ti.FakeClient, "get_entity", get_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
+             mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
+             mock.patch.object(ti.FakeClient, "_mb_entity_cache",
+                               SimpleNamespace(get=lambda *a, **k: None), create=True), \
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
+            client = self._run_main(config)
+
+        self.assertGreaterEqual(attempts["@src1"], 2)
+        self.assertEqual(appstate.SOURCE_IDS, set(peer_ids))
+        self.assertEqual(len([item for item in client.delivered if item[0] != "me"]), 2)
+
+    def test_dialogs_batch_rpc_failure_isolated_to_bad_source(self):
+        channel_ids = (2000, 2001)
+        peer_ids = tuple(utils.get_peer_id(types.PeerChannel(cid)) for cid in channel_ids)
+        calls = []
+        real_get_entity = ti.FakeClient.get_entity
+
+        async def get_entity(client_self, value):
+            if isinstance(value, str) and value.startswith("@src"):
+                index = int(value[4:])
+                cid = channel_ids[index]
+                return types.Channel(id=cid, title=value, username=value[1:],
+                                     photo=types.ChatPhotoEmpty(), date=0)
+            return await real_get_entity(client_self, value)
+
+        async def get_input_entity(client_self, chat_id):
+            return types.InputPeerChannel(channel_id=channel_ids[peer_ids.index(chat_id)], access_hash=1)
+
+        async def call(client_self, request):
+            requested = list(request.peers)
+            calls.append(len(requested))
+            if len(requested) > 1:
+                raise errors.PeerIdInvalidError(request=mock.Mock())
+            peer = requested[0].peer
+            chat_id = utils.get_peer_id(peer)
+            if chat_id == min(peer_ids):
+                raise errors.PeerIdInvalidError(request=mock.Mock())
+            return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=1)])
+
+        async def get_messages(client_self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+            if ids is not None:
+                return []
+            return [self._make_message(peer.channel_id, 1, "çay ürün diğer kaynak 5 TL")]
+
+        async def run_until_disconnected(client_self):
+            await asyncio.sleep(2.2)
+
+        config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False,
+                                    source_chats=["@src0", "@src1"])
+        self.addCleanup(os.unlink, config)
+        with mock.patch.object(ti.FakeClient, "get_entity", get_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
+             mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
+             mock.patch.object(ti.FakeClient, "_mb_entity_cache",
+                               SimpleNamespace(get=lambda *a, **k: None), create=True), \
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
+             self.assertLogs("telegram-filter", level="WARNING") as logs:
+            client = self._run_main(config)
+
+        self.assertGreaterEqual(calls.count(2), 1, "toplu çağrı denenmeli")
+        self.assertGreaterEqual(calls.count(1), 2, "başarısız toplu çağrı kaynak bazında izole edilmeli")
+        delivered_sources = {item[0] for item in client.delivered if item[0] != "me"}
+        self.assertTrue(delivered_sources, "hatalı bir kaynak diğer kaynağın teslimatını durdurmamalı")
+        self.assertTrue(any("GetPeerDialogs başarısız" in line for line in logs.output))
 
     def test_source_entity_flood_wait_isolated_and_retried_after_deadline(self):
         from telethon import errors
@@ -202,8 +396,8 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
                                SimpleNamespace(get=lambda *a, **k: None), create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
             client = self._run_main(config)
-        # Diğer kaynak (cursor 0, kayıtlı) yaş sınırlı pencereyle, backlog kaynağı 30'luk dilimle taranır.
-        self.assertEqual(fetches, [(other_channel, appstate.FAST_POLL_BACKFILL_LIMIT, False),
+        # Her iki kaynak kayıtlı cursor'dan 30'luk, eskiden-yeniye sayfayla taranır.
+        self.assertEqual(fetches, [(other_channel, appstate.FAST_POLL_BATCH_LIMIT, True),
                                    (backlog_channel, appstate.FAST_POLL_BATCH_LIMIT, True)])
         self.assertEqual(appstate.STATS["forwarded"], 31, "30-item batch + diğer kaynağın iletisi tamamlanmalı")
         self.assertEqual(len([item for item in client.delivered if item[0] != "me"]), 31)
@@ -533,9 +727,9 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
              mock.patch.object(bot.asyncio, "sleep", sleep):
             client = self._run_main(config)
-        # Geçici history hatası cursor'ı ilerletmez; ikinci deneme (kayıtlı cursor için
-        # yaş sınırlı pencere) ilk 30 mesajı, sonraki tur kalan 10 mesajı alır.
-        self.assertEqual(fetches[:3], [(0, 100), (0, 100), (30, 30)])
+        # Geçici history hatası cursor'ı ilerletmez; kayıtlı cursor'dan sonraki
+        # gerçek 30'luk sayfalar sonraki poll turlarında tamamlanır.
+        self.assertEqual(fetches[:3], [(0, 30), (0, 30), (30, 30)])
         self.assertEqual(len([item for item in client.delivered if item[0] != "me"]), 40)
         self.assertFalse(appstate.SOURCE_IN_FLIGHT)
 
@@ -593,18 +787,17 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
             client = self._run_main(config)
         return client, calls
 
-    def test_stale_saved_cursor_replays_only_recent_window(self):
-        # Kayıtlı cursor (5) çok eski: 6-7 numaralı mesajlar 2 saat önceki. Yalnızca son
-        # 15 dk içindeki 8-10 bildirilir; cursor'dan itibaren tam geçmiş çekilmez.
+    def test_stale_saved_cursor_replays_all_available_history_after_cursor(self):
+        # Kayıtlı cursor (5) eski olsa bile history'deki bütün yeni ID'ler yaş
+        # filtresi olmadan, bounded poll sayfalarıyla geri alınır.
         client, calls = self._run_resume_scenario(
             saved_cursor=5, tops=[10],
             ages={10: 5, 9: 200, 8: 600, 7: 7200, 6: 7500}, expect_deliveries=3)
         delivered = list(client.delivered)
-        self.assertEqual(len(delivered), 3, "yalnızca 15 dk içindeki 3 mesaj bildirilmeli")
-        self.assertEqual(calls[0]["max_id"], 11, "kayıtlı cursor önce yaş sınırlı pencere yolundan geçmeli")
-        self.assertEqual(calls[0]["limit"], appstate.FAST_POLL_BACKFILL_LIMIT)
-        self.assertFalse(any(c["reverse"] and c["min_id"] == 5 for c in calls),
-                         "eski cursor'dan başlayıp tüm birikimi çekmemeli")
+        self.assertEqual(len(delivered), 5, "cursor sonrası erişilebilir 5 mesajın tamamı bildirilmeli")
+        self.assertEqual(calls[0]["min_id"], 5)
+        self.assertEqual(calls[0]["limit"], appstate.FAST_POLL_BATCH_LIMIT)
+        self.assertTrue(calls[0]["reverse"], "history cursor'dan eski-yeni yönde devam etmeli")
 
     def test_recent_saved_cursor_is_kept_and_not_replayed(self):
         # Kopukluk kısa: cursor (8) pencere içinde. 8 zaten bildirilmişti; yalnızca 9-10 gelir.
@@ -619,14 +812,14 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
         self.assertEqual(calls, [], "kaçırılan mesaj yoksa geçmiş istenmemeli")
         self.assertEqual(list(client.delivered), [])
 
-    def test_pause_gap_skips_old_backlog_and_delivers_recent_only(self):
-        # Çalışırken duraklama: cursor 10 iken top 20'ye sıçradı; 11-13 saatler önceki,
-        # 14-20 taze. Eski birikim toplu bildirilmez; yalnızca taze 7 mesaj gider.
+    def test_pause_gap_recovers_old_and_recent_backlog(self):
+        # Çalışırken duraklama: kayıtlı cursor 10'dan sonra gelen mesajların yaşı
+        # ne olursa olsun bounded history sayfalarıyla yeniden alınması gerekir.
         ages = {20: 3, 19: 8, 18: 20, 17: 40, 16: 60, 15: 90, 14: 120, 13: 9000, 12: 9100, 11: 9200, 10: 9300}
         client, calls = self._run_resume_scenario(
             saved_cursor=10, tops=[10, 20], ages=ages, expect_deliveries=7, run_seconds=4.5)
         delivered = list(client.delivered)
-        self.assertEqual(len(delivered), 7, "yalnızca 15 dk içindeki mesajlar bildirilmeli")
+        self.assertEqual(len(delivered), 10, "cursor 10'dan sonraki 10 mesajın tamamı bildirilmeli")
 
     def test_backfill_window_is_configurable_and_defaults_to_fifteen_minutes(self):
         original = appstate.FAST_POLL_BACKFILL_MAX_AGE
@@ -641,12 +834,11 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
         runtimecfg.apply_runtime_config({"fast_poll_backfill_minutes": "bozuk"})
         self.assertEqual(appstate.FAST_POLL_BACKFILL_MAX_AGE, 900.0)
 
-    def test_fast_poll_can_be_disabled(self):
+    def test_fast_poll_cannot_be_disabled_without_a_recovery_path(self):
         config = self._write_config(fast_poll=False)
         self.addCleanup(os.unlink, config)
-        client = self._run_main(config)
-        self.assertFalse(appstate.FAST_POLL)
-        self.assertEqual(client.delivered, [])
+        with self.assertRaises(SystemExit):
+            self._run_main(config)
 
 
 class PollIntervalRecoveryTest(unittest.TestCase):

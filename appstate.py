@@ -150,6 +150,9 @@ POLL_TELEMETRY: dict[str, float] = {
     "last_flood_wait": 0.0,          # son tarama FloodWait beklemesi (sn)
 }
 
+# İçeriksiz, oturumluk kaynak telemetrisi: mesaj gövdesi saklanmaz.
+SOURCE_TELEMETRY: dict[int, dict[str, Any]] = {}
+
 LIVE_SEEN: "collections.OrderedDict[tuple[int, int], float]" = collections.OrderedDict()
 
 POLL_DISPATCHED: "collections.OrderedDict[tuple[int, int], float]" = collections.OrderedDict()

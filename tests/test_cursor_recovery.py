@@ -312,13 +312,17 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
             top = 100 if polls[0] == 1 else 700
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=top)])
 
-        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
+        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False, ids=None):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
             channel_id = utils.get_peer(chat_id).channel_id
             now = datetime.datetime.now(datetime.timezone.utc)
+            if ids is not None:
+                return []  # Telegram point lookup explicitly returns no accessible message for 101.
             if min_id == 100:
-                # 101 silinmiş, 102-700 döner — üretim mantığı gap skip + completed zincirini test eder
-                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True, date=now, message=f"çay ürün {i} 5 TL") for i in range(700, 101, -1)]
+                # Respect the actual requested page size while verifying the leading gap.
+                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True,
+                                      date=now, message=f"çay ürün {i} 5 TL")
+                        for i in range(min_id + 2, min(701, min_id + int(limit or 30) + 2))]
             return []
 
         async def run_until_disconnected(client_self):
@@ -344,6 +348,61 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 700, "poll 101 silinmiş doğrulayınca completed 102-700 zinciri 700'e ilerlemeli")
         self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 0)
 
+    def test_history_gap_lookup_failure_does_not_advance_cursor(self):
+        """A transient point-lookup error is not proof of deletion; the safe cursor stays put."""
+        polls = [0]
+
+        async def get_input_entity(client_self, chat_id):
+            return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
+
+        async def call(client_self, request):
+            polls[0] += 1
+            chat_id = sorted(appstate.SOURCE_IDS)[0]
+            return SimpleNamespace(dialogs=[SimpleNamespace(
+                peer=utils.get_peer(chat_id), top_message=100 if polls[0] == 1 else 103,
+            )])
+
+        async def get_messages(client_self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+            channel_id = peer.channel_id
+            now = datetime.datetime.now(datetime.timezone.utc)
+            if ids is not None:
+                raise OSError("temporary exact-ID verification failure")
+            if max_id:
+                return []
+            if min_id == 100:
+                return [
+                    types.Message(id=102, peer_id=types.PeerChannel(channel_id), post=True,
+                                  date=now, message="çay ürün 102 5 TL"),
+                    types.Message(id=103, peer_id=types.PeerChannel(channel_id), post=True,
+                                  date=now, message="çay ürün 103 5 TL"),
+                ][:limit]
+            return []
+
+        async def run_until_disconnected(client_self):
+            await asyncio.sleep(3.2)
+
+        config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False)
+        self.addCleanup(os.unlink, config)
+        with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
+             mock.patch.object(ti.FakeClient, "__call__", call, create=True), \
+             mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
+             mock.patch.object(ti.FakeClient, "_mb_entity_cache",
+                               SimpleNamespace(get=lambda *a, **k: None), create=True), \
+             mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
+             self.assertLogs("telegram-filter", level="INFO") as logs:
+            self._run_main(config)
+
+        cid = sorted(appstate.SOURCE_IDS)[0]
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100, logs.output)
+        telemetry = appstate.SOURCE_TELEMETRY[cid]
+        self.assertEqual(telemetry["top_message"], 103)
+        self.assertEqual(telemetry["fetched_id"], 103)
+        self.assertEqual(telemetry["dispatched_id"], 103)
+        self.assertEqual(telemetry["poll_error"], "OSError")
+        self.assertTrue(any("ID boşluğu doğrulanamadı" in line for line in logs.output))
+        self.assertTrue(any("yeni mesajı yakaladı" in line and "102" in line for line in logs.output),
+                        "available page messages are still dispatched while the cursor stays behind the gap")
+
     def test_poll_gap_with_completed_chain_via_real_poll(self):
         """Cursor 100, 102+103 completed, poll 101 silinmiş → gap+chain 103'e ilerler."""
         # Önce cursor durumunu hazırla: 100, 102-103 completed
@@ -361,12 +420,14 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
             top = 100 if polls[0] == 1 else 103
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=top)])
 
-        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
+        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False, ids=None):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
             channel_id = utils.get_peer(chat_id).channel_id
             now = datetime.datetime.now(datetime.timezone.utc)
+            if ids is not None:
+                return []  # Explicitly confirm that ID 101 is not retrievable.
             if min_id == 100:
-                # 101 silinmiş, sadece 102 ve 103 döner
+                # 101 is absent; only 102 and 103 are available in history.
                 return [
                     types.Message(id=103, peer_id=types.PeerChannel(channel_id), post=True, date=now, message="çay ürün 103 5 TL"),
                     types.Message(id=102, peer_id=types.PeerChannel(channel_id), post=True, date=now, message="çay ürün 102 5 TL"),
@@ -459,7 +520,7 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
         self.assertTrue(True)
 
     def test_pagination_over_30min_gap(self):
-        """30dk+ kesinti: cursor sonrası 200 mesaj sayfalı kurtarılır (limit=None paginated)."""
+        """30 dakikadan uzun kesintide gerçek 30'luk sayfalar 200 mesajı kurtarır."""
         polls = [0]
         async def get_input_entity(client_self, chat_id):
             return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
@@ -469,15 +530,24 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
             peer = utils.get_peer(chat_id)
             top = 10 if polls[0] == 1 else 210
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=top)])
-        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
+        async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False, ids=None):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
             channel_id = utils.get_peer(chat_id).channel_id
             now = datetime.datetime.now(datetime.timezone.utc)
-            if min_id == 10:
-                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True, date=now, message=f"çay ürün {i} 5 TL") for i in range(210,10,-1)]
+            if ids is not None:
+                return []
+            if min_id >= 10:
+                # Match Telegram's requested limit: subsequent polls must fetch
+                # the remaining pages instead of receiving a fake 200-item page.
+                return [types.Message(id=i, peer_id=types.PeerChannel(channel_id), post=True,
+                                      date=now, message=f"çay ürün {i} 5 TL")
+                        for i in range(min_id + 1, min(211, min_id + int(limit or 30) + 1))]
             return []
         async def run_until_disconnected(client_self):
-            await asyncio.sleep(3.5)
+            for _ in range(400):
+                if appstate.STATS["forwarded"] >= 200:
+                    return
+                await asyncio.sleep(0.05)
         config = self._write_config(fast_poll=True, fast_poll_seconds=1, dedup_enabled=False)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
@@ -602,7 +672,7 @@ class RestartBehaviorTest(ti.MainHarness, unittest.TestCase):
                 self.assertFalse(appstate.RESTARTING, "persist fail sonrası RESTARTING false olmalı")
                 self.assertTrue(any("Restart iptal" in r for r in ev.replies), "handler Restart iptal yanıtı vermeli")
             await asyncio.sleep(0.1)
-        config = self._write_config(fast_poll=False)
+        config = self._write_config(fast_poll=True)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
@@ -632,7 +702,7 @@ class RestartBehaviorTest(ti.MainHarness, unittest.TestCase):
                 self.assertEqual(len(dispatch_calls), 1, "persist başarılıysa gerçek handler dispatch etmeli")
                 self.assertTrue(any("yedek ok" in r for r in ev.replies), "handler yedek ok yanıtı vermeli")
             await asyncio.sleep(0.1)
-        config = self._write_config(fast_poll=False)
+        config = self._write_config(fast_poll=True)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
@@ -715,7 +785,7 @@ class RestartBehaviorTest(ti.MainHarness, unittest.TestCase):
             await clearer
             appstate.RESTARTING = False
             await asyncio.sleep(0.1)
-        config = self._write_config(fast_poll=False)
+        config = self._write_config(fast_poll=True)
         self.addCleanup(os.unlink, config)
         with mock.patch.object(ti.FakeClient, "get_input_entity", get_input_entity, create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):

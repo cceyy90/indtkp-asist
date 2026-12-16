@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import asyncio
+import time
 import unittest
 import urllib.error
 from collections import Counter
@@ -265,6 +266,13 @@ class StatusTextTest(unittest.TestCase):
         appstate.SOURCES.clear()
         appstate.SOURCE_FAILURES.clear()
         appstate.SOURCES.append({"id": -1001, "name": "FırsatZ", "requested": "@firsatz", "joined": True})
+        appstate.SOURCE_TELEMETRY.clear()
+        appstate.SOURCE_TELEMETRY[-1001] = {
+            "top_message": 120, "fetched_id": 119, "dispatched_id": 119,
+            "poll_at": time.time(), "poll_elapsed": 0.2, "poll_error": None,
+            "live_count": 2, "last_live_id": 120, "last_live_at": time.time(),
+        }
+        appstate.CURSOR_RAM[-1001] = {"cursor": 118}
         appstate.SOURCE_IDS.clear()
         appstate.SOURCE_IDS.add(-1001)
         appstate.SOURCE_FAILURES.append(("@olmayan", ValueError("yok")))
@@ -279,6 +287,10 @@ class StatusTextTest(unittest.TestCase):
         self.assertIn("Takipçi aktif", status)
         self.assertIn("Görülen: 42", status)
         self.assertIn("Benim Grup", status)
+        self.assertIn("Kaynak kurtarma durumu", status)
+        self.assertIn("top 120 · cursor 118 · fetched 119 · dispatch 119", status)
+        self.assertIn("canlı 2 (son ID 120)", status)
+        self.assertNotIn("mesaj gövdesi", status)
 
         sources = statusreport.build_source_text()
         self.assertIn("FırsatZ", sources)
