@@ -29,6 +29,7 @@ import contextlib
 import contextvars
 import logging
 import math
+import re
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -86,9 +87,55 @@ _CHAT_SCOPED_METHODS = _NEW_MESSAGE_METHODS | frozenset({
 _GLOBAL_LIMIT_MARKERS = (
     "global",
     "all chats",
+    "across chats",
+    "multiple chats",
+    "other chats",
     "too many broadcasts",
+    "broadcast",
+    "bot-wide",
+    "bot wide",
+    "token limit",
     "overall",
     "server flood",
+)
+
+_CHAT_LIMIT_MARKERS = (
+    "in this chat",
+    "in this group",
+    "in this supergroup",
+    "in this channel",
+    "to this chat",
+    "to this group",
+    "to this supergroup",
+    "to this channel",
+    "for this chat",
+    "for this group",
+    "for this supergroup",
+    "for this channel",
+    "in the chat",
+    "in the group",
+    "same chat",
+    "same group",
+    "this chat",
+    "this group",
+    "this supergroup",
+    "this channel",
+    "group limit",
+    "group chat limit",
+    "chat limit",
+    "group_limit",
+    "chat_limit",
+    "per chat",
+    "per-chat",
+    "per group",
+    "per-group",
+    "slowmode",
+    "slow mode",
+    "too many requests in chat",
+    "too many messages in chat",
+    "too many messages in channel",
+    "flood control exceeded in chat",
+    "flood control exceeded for chat",
 )
 
 _CURRENT_REQUEST_CLASS: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -143,17 +190,29 @@ def _retry_after_seconds(body: dict[str, Any]) -> float:
 
 
 def classify_429_scope(method: str, chat_id: int | str | None, body: dict[str, Any]) -> str:
-    """Return ``'chat'`` only when the 429 can be safely scoped to ``chat_id``."""
+    """Return ``'chat'`` only when the 429 carries positive chat-scope evidence.
+
+    Presence of ``chat_id`` or absence of global wording does NOT prove a 429
+    is chat-scoped (for example, bare ``"Too Many Requests: retry after N"``
+    can reflect a token-wide limit). Unknown or ambiguous responses fail safe
+    to ``'global'``.
+    """
     chat_key = normalize_chat_key(chat_id)
     if chat_key is None or method not in _CHAT_SCOPED_METHODS:
-        return "global"
-    description = str(body.get("description") or "").casefold()
-    if any(marker in description for marker in _GLOBAL_LIMIT_MARKERS):
         return "global"
     parameters = body.get("parameters")
     if isinstance(parameters, dict) and parameters.get("migrate_to_chat_id") is not None:
         return "global"
-    return "chat"
+    description = str(body.get("description") or "").casefold()
+    if not description:
+        return "global"
+    if any(marker in description for marker in _GLOBAL_LIMIT_MARKERS):
+        return "global"
+    if any(marker in description for marker in _CHAT_LIMIT_MARKERS):
+        return "chat"
+    if re.search(rf"(?<![\w-])chat(?:_id)?[:=\s]+{re.escape(str(chat_key))}(?![\w-])", description):
+        return "chat"
+    return "global"
 
 
 @dataclass

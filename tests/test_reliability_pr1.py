@@ -372,7 +372,11 @@ class SchedulerAnd429Tests(unittest.IsolatedAsyncioTestCase):
             group_calls += 1
             if group_calls == 1:
                 events.append("group-429")
-                return {"ok": False, "error_code": 429, "parameters": {"retry_after": 3}}
+                return {
+                    "ok": False, "error_code": 429,
+                    "description": "Too Many Requests: group limit exceeded",
+                    "parameters": {"retry_after": 3},
+                }
             events.append("group-ok")
             return {"ok": True, "result": {"message_id": 10}}
 
@@ -413,7 +417,11 @@ class SchedulerAnd429Tests(unittest.IsolatedAsyncioTestCase):
             priv_calls += 1
             if priv_calls == 1:
                 events.append("priv-429")
-                return {"ok": False, "error_code": 429, "parameters": {"retry_after": 3}}
+                return {
+                    "ok": False, "error_code": 429,
+                    "description": "Too Many Requests: too many messages in this chat",
+                    "parameters": {"retry_after": 3},
+                }
             events.append("priv-ok")
             return {"ok": True, "result": {"message_id": 1}}
 
@@ -444,28 +452,109 @@ class SchedulerAnd429Tests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_429_never_shortens_deadline_and_global_scope_fallback(self):
         token = f"tok-max-global-{id(self)}"
         gate = telegram_retry.gate_for(token)
-        gate.defer({"error_code": 429, "parameters": {"retry_after": 10}}, "sendMessage", chat_id=-556)
+        chat_429 = {"error_code": 429, "description": "Too Many Requests: group limit exceeded", "parameters": {"retry_after": 10}}
+        chat_429_short = {"error_code": 429, "description": "Too Many Requests: in this group", "parameters": {"retry_after": 1}}
+        gate.defer(chat_429, "sendMessage", chat_id=-556)
         first = gate.chat_until[-556]
-        gate.defer({"error_code": 429, "parameters": {"retry_after": 1}}, "sendMessage", chat_id=-556)
+        gate.defer(chat_429_short, "sendMessage", chat_id=-556)
         self.assertGreaterEqual(gate.chat_until[-556], first)
         self.assertEqual(gate.until, 0.0)
 
-        # Global indicators must escalate to token-wide deadline.
-        self.assertEqual(telegram_retry.classify_429_scope("sendMessage", None, {}), "global")
-        self.assertEqual(telegram_retry.classify_429_scope("getMe", 123, {}), "global")
+        # Definite chat-scoped 429s stay scoped to the chat.
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests: group limit exceeded"}),
+            "chat",
+        )
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests: too many messages in this chat"}),
+            "chat",
+        )
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests: slowmode wait"}),
+            "chat",
+        )
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -5569562901, {"description": "Too Many Requests: retry after 5 for chat -5569562901"}),
+            "chat",
+        )
+
+        # Global indicators and ambiguous responses (even when chat_id is present) fail safe to global.
+        self.assertEqual(telegram_retry.classify_429_scope("sendMessage", None, {"description": "group limit"}), "global")
+        self.assertEqual(telegram_retry.classify_429_scope("getMe", 123, {"description": "in this chat"}), "global")
+        self.assertEqual(telegram_retry.classify_429_scope("sendMessage", -556, {}), "global")
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests: retry after 5"}),
+            "global",
+        )
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests"}),
+            "global",
+        )
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests: retry after 5 for chat -5569562901"}),
+            "global",
+        )
         self.assertEqual(
             telegram_retry.classify_429_scope("sendMessage", -556, {"description": "Too Many Requests: global flood"}),
             "global",
         )
         self.assertEqual(
-            telegram_retry.classify_429_scope("sendMessage", -556, {"parameters": {"migrate_to_chat_id": -100999}}),
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "global limit for this chat"}),
             "global",
         )
-        gate.defer(
-            {"error_code": 429, "description": "all chats limited", "parameters": {"retry_after": 4}},
-            "sendMessage", chat_id=-556,
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "all chats limited", "parameters": {"retry_after": 4}}),
+            "global",
         )
-        self.assertGreater(gate.until, 0.0)
+        self.assertEqual(
+            telegram_retry.classify_429_scope("sendMessage", -556, {"description": "in this group", "parameters": {"migrate_to_chat_id": -100999}}),
+            "global",
+        )
+
+        # Concurrent global/ambiguous 429s never shorten gate.until.
+        gate.defer({"error_code": 429, "description": "Too Many Requests: retry after 8", "parameters": {"retry_after": 8}}, "sendMessage", chat_id=-556)
+        first_global = gate.until
+        self.assertGreater(first_global, 0.0)
+        gate.defer({"error_code": 429, "description": "all chats limited", "parameters": {"retry_after": 1}}, "sendMessage", chat_id=-556)
+        self.assertGreaterEqual(gate.until, first_global)
+
+    async def test_global_or_ambiguous_429_waits_all_chats_including_control(self):
+        token = f"tok-global-all-{id(self)}"
+        clock = _VirtualClock()
+        with mock.patch.object(telegram_retry.time, "monotonic", clock.monotonic), \
+             mock.patch.object(telegram_retry.asyncio, "sleep", clock.sleep):
+            gate = telegram_retry.gate_for(token)
+            # chat_id is present, but description carries no chat-scope evidence -> global.
+            scope = gate.defer(
+                {"error_code": 429, "description": "Too Many Requests: retry after 4", "parameters": {"retry_after": 4}},
+                "sendMessage", chat_id=-5569562901,
+            )
+            self.assertEqual(scope, "global")
+            self.assertEqual(gate.chat_until, {})
+            self.assertGreater(gate.until, clock.now)
+
+            called_at: dict[str, float] = {}
+
+            async def send_group():
+                called_at["group"] = clock.now
+                return {"ok": True, "result": {"message_id": 1}}
+
+            async def send_ctrl():
+                called_at["ctrl"] = clock.now
+                return {"ok": True, "result": {"message_id": 2}}
+
+            await asyncio.gather(
+                telegram_retry.request_with_retry(
+                    token, "sendMessage", send_group,
+                    chat_id=-5569562901, traffic_class=telegram_retry.CLASS_NOTIFICATION,
+                ),
+                telegram_retry.request_with_retry(
+                    token, "sendMessage", send_ctrl,
+                    chat_id=1143378073, traffic_class=telegram_retry.CLASS_CONTROL,
+                ),
+            )
+            self.assertGreaterEqual(called_at["group"], 1004.25)
+            self.assertGreaterEqual(called_at["ctrl"], 1004.25)
 
     async def test_different_tokens_are_independent(self):
         tok_a = f"tok-indep-a-{id(self)}"
@@ -687,7 +776,11 @@ class GroupRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
-                    return {"ok": False, "error_code": 429, "parameters": {"retry_after": 2}}
+                    return {
+                        "ok": False, "error_code": 429,
+                        "description": "Too Many Requests: group limit exceeded",
+                        "parameters": {"retry_after": 2},
+                    }
                 sent_at.append(clock.now)
                 return {"ok": True, "result": {"message_id": calls}}
 
@@ -938,6 +1031,171 @@ class DeliveryStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["bot_status"], "ambiguous")
         self.assertEqual(account_calls, 1)
 
+    async def test_fast_notify_ambiguous_with_account_failure_never_replays_bot(self):
+        appstate.FAST_NOTIFY = True
+        rt = _make_runtime()
+        ev = _fake_event(-1001, 604, "Klavye 850 TL")
+        bot_calls = 0
+        account_calls = 0
+        fail_account = True
+
+        async def fake_send_ping(*_a, **_k):
+            nonlocal bot_calls
+            bot_calls += 1
+            return botapi.BotSendResult(False, "TimeoutError", ambiguous=True)
+
+        async def fake_send_account(_rt, _mode, _ev):
+            nonlocal account_calls
+            account_calls += 1
+            if fail_account:
+                raise RuntimeError("telethon down")
+            return SimpleNamespace(id=9400, raw_text="Klavye 850 TL", entities=[])
+
+        with mock.patch.object(delivery.botapi, "send_bot_ping", fake_send_ping), \
+             mock.patch.object(delivery, "send_account_with_retry", fake_send_account), \
+             mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
+            # Attempt 1: bot ambiguous + account copy fails.
+            ok1, _, _ = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertFalse(ok1)
+            self.assertEqual(bot_calls, 1)
+            self.assertEqual(account_calls, 1)
+            state1 = appstate.DELIVERY_STATE[(-1001, 604)]
+            self.assertEqual(state1["account_status"], "failed")
+            self.assertEqual(state1["bot_status"], "ambiguous")
+            self.assertEqual(state1["bot_attempts"], 1)
+            self.assertEqual(appstate.STATS["notification_ambiguous"], 1)
+
+            # Attempt 2: account copy retried (still failing), bot NOT replayed.
+            ok2, _, _ = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertFalse(ok2)
+            self.assertEqual(bot_calls, 1)
+            self.assertEqual(account_calls, 2)
+            state2 = appstate.DELIVERY_STATE[(-1001, 604)]
+            self.assertEqual(state2["account_status"], "failed")
+            self.assertEqual(state2["bot_status"], "ambiguous")
+            self.assertEqual(state2["bot_attempts"], 1)
+            self.assertEqual(appstate.STATS["notification_ambiguous"], 1)
+
+            # Attempt 3: account copy succeeds, bot STILL NOT replayed.
+            fail_account = False
+            ok3, _, info3 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok3)
+            self.assertEqual(bot_calls, 1)
+            self.assertEqual(account_calls, 3)
+            self.assertEqual(info3["account_status"], "sent")
+            self.assertEqual(info3["bot_status"], "ambiguous")
+
+            # Attempt 4: neither account copy nor bot replayed.
+            ok4, _, info4 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok4)
+            self.assertEqual(bot_calls, 1)
+            self.assertEqual(account_calls, 3)
+            self.assertEqual(info4["account_status"], "sent")
+            self.assertEqual(info4["bot_status"], "ambiguous")
+
+    async def test_fast_notify_definite_failure_distinct_from_ambiguous_on_retry(self):
+        appstate.FAST_NOTIFY = True
+        rt = _make_runtime()
+        ev = _fake_event(-1001, 605, "Mouse 450 TL")
+        bot_calls = 0
+        account_calls = 0
+
+        async def fake_send_ping(*_a, **_k):
+            nonlocal bot_calls
+            bot_calls += 1
+            if bot_calls == 1:
+                return botapi.BotSendResult(False, "HTTP 403: Forbidden", ambiguous=False)
+            return botapi.BotSendResult(True, "ok", message_id=7500, ambiguous=False)
+
+        async def fake_send_account(_rt, _mode, _ev):
+            nonlocal account_calls
+            account_calls += 1
+            raise RuntimeError("telethon down")
+
+        with mock.patch.object(delivery.botapi, "send_bot_ping", fake_send_ping), \
+             mock.patch.object(delivery, "send_account_with_retry", fake_send_account), \
+             mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
+            ok1, _, _ = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertFalse(ok1)
+            self.assertEqual(appstate.DELIVERY_STATE[(-1001, 605)]["bot_status"], "failed")
+            self.assertEqual(appstate.DELIVERY_STATE[(-1001, 605)]["account_status"], "failed")
+            self.assertEqual(appstate.STATS["notification_ambiguous"], 0)
+
+            # Definite bot failure is allowed to retry on next deliver().
+            ok2, mode2, info2 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok2)
+            self.assertEqual(mode2, "bot")
+            self.assertEqual(bot_calls, 2)
+            self.assertEqual(account_calls, 1)
+            self.assertEqual(info2["bot_status"], "sent")
+            self.assertEqual(appstate.DELIVERY_STATE[(-1001, 605)]["bot_attempts"], 2)
+
+    async def test_fast_notify_cancel_persists_ambiguous_and_blocks_bot_replay(self):
+        appstate.FAST_NOTIFY = True
+        rt = _make_runtime()
+        ev = _fake_event(-1001, 606, "Hoparlör 700 TL")
+        bot_calls = 0
+        account_calls = 0
+
+        async def fake_notify(_rt, _ev, _src):
+            nonlocal bot_calls
+            bot_calls += 1
+            raise asyncio.CancelledError()
+
+        async def fake_send_account(_rt, _mode, _ev):
+            nonlocal account_calls
+            account_calls += 1
+            return SimpleNamespace(id=9600, raw_text="Hoparlör 700 TL", entities=[])
+
+        with mock.patch.object(delivery, "notify_offer_with_retry", fake_notify), \
+             mock.patch.object(delivery, "send_account_with_retry", fake_send_account), \
+             mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
+            with self.assertRaises(asyncio.CancelledError):
+                await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertEqual(appstate.DELIVERY_STATE[(-1001, 606)]["bot_status"], "ambiguous")
+            self.assertEqual(bot_calls, 1)
+
+            ok2, mode2, info2 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok2)
+            self.assertEqual(mode2, "copy")
+            self.assertEqual(bot_calls, 1)
+            self.assertEqual(account_calls, 1)
+            self.assertEqual(info2["bot_status"], "ambiguous")
+
+    async def test_existing_503_retry_after_account_success_never_resends_account_copy(self):
+        rt = _make_runtime()
+        ev = _fake_event(-1001, 607, "SSD 1500 TL")
+        account_calls = 0
+        ping_calls = 0
+
+        async def fake_send_account(_rt, _mode, _ev):
+            nonlocal account_calls
+            account_calls += 1
+            return SimpleNamespace(id=9700, raw_text="SSD 1500 TL", entities=[])
+
+        async def fake_send_ping(*_a, **_k):
+            nonlocal ping_calls
+            ping_calls += 1
+            if ping_calls <= 3:
+                return botapi.BotSendResult(False, "HTTP 503: Service Unavailable", ambiguous=False)
+            return botapi.BotSendResult(True, "ok", message_id=7700, ambiguous=False)
+
+        with mock.patch.object(delivery, "send_account_with_retry", fake_send_account), \
+             mock.patch.object(delivery.botapi, "send_bot_ping", fake_send_ping), \
+             mock.patch.object(delivery.asyncio, "sleep", return_value=None), \
+             mock.patch.object(delivery, "enqueue_private_offer", lambda *a, **k: None):
+            ok1, _, info1 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok1)
+            self.assertEqual(account_calls, 1)
+            self.assertEqual(ping_calls, 3)  # initial + 2 retries inside notify_offer_with_retry
+            self.assertEqual(info1["bot_status"], "pending_retry")
+
+            ok2, _, info2 = await delivery.deliver(rt, ev, "TestKaynak")
+            self.assertTrue(ok2)
+            self.assertEqual(account_calls, 1)
+            self.assertEqual(ping_calls, 4)
+            self.assertEqual(info2["bot_status"], "sent")
+
 
 class StatusReportMetricsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -974,7 +1232,14 @@ class StatusReportMetricsTests(unittest.IsolatedAsyncioTestCase):
 
         gate = telegram_retry.gate_for(appstate.NOTIFY_BOT_TOKEN)
         for cid in (-100, -200, -300, -400, -500, -600, -700):
-            gate.defer({"error_code": 429, "parameters": {"retry_after": 5}}, "sendMessage", chat_id=cid)
+            gate.defer(
+                {
+                    "error_code": 429,
+                    "description": "Too Many Requests: group limit exceeded",
+                    "parameters": {"retry_after": 5},
+                },
+                "sendMessage", chat_id=cid,
+            )
 
         text = statusreport.build_status_text({"source_chats": []}, connected=True)
         for required in (
@@ -1023,7 +1288,11 @@ class BurstAndShutdownTests(unittest.IsolatedAsyncioTestCase):
                     nonlocal first_429_done
                     if not first_429_done and ev.id == 5:
                         first_429_done = True
-                        return {"ok": False, "error_code": 429, "parameters": {"retry_after": 3}}
+                        return {
+                            "ok": False, "error_code": 429,
+                            "description": "Too Many Requests: group limit exceeded",
+                            "parameters": {"retry_after": 3},
+                        }
                     send_times.append(clock.now)
                     delivered_ids.append((ev.chat_id, ev.id))
                     return {"ok": True, "result": {"message_id": ev.id}}

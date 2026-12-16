@@ -486,9 +486,13 @@ async def deliver(rt: Runtime,
     # Hesap kopyası daha önce başarıyla teslim edildiyse ikinci kopya GÖNDERME;
     # yalnızca kesin başarısız bot bildirimini yeniden dene.
     existing = appstate.DELIVERY_STATE.get(event_key) if event_key is not None else None
+    existing_bot_status = str(existing.get("bot_status") or "none") if existing else "none"
+    existing_bot_error = str(existing.get("bot_error") or "") if existing else ""
+    existing_bot_attempts = int(existing.get("bot_attempts", 0) or 0) if existing else 0
+    bot_attempts = existing_bot_attempts
     if existing and existing.get("account_status") == "sent":
         existing_mode = str(existing.get("account_mode") or "account")
-        bot_status = str(existing.get("bot_status") or "none")
+        bot_status = existing_bot_status
         if bot_status == "sent":
             return True, existing_mode, _info_from_delivery_state(existing)
         if bot_status == "ambiguous":
@@ -499,7 +503,7 @@ async def deliver(rt: Runtime,
             )
             return True, existing_mode, _info_from_delivery_state(existing)
         if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
-            existing["bot_attempts"] = int(existing.get("bot_attempts", 0) or 0) + 1
+            existing["bot_attempts"] = existing_bot_attempts + 1
             try:
                 bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
             except BaseException:
@@ -528,10 +532,39 @@ async def deliver(rt: Runtime,
                 note_notification_failure(str(bot_error), ambiguous=ambiguous)
         return True, existing_mode, _info_from_delivery_state(existing)
 
-    if appstate.FAST_NOTIFY and appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
+    if existing and existing_bot_status == "ambiguous":
+        # Önceki denemede bot bildirimi belirsiz sonuç verdi (hesap kopyası
+        # başarısız olmuş olabilir): hesap kopyası mevcut kurallara göre
+        # tekrar denenebilir, ancak belirsiz bot bildirimi körlemesine tekrarlanmaz.
+        skip_bot = True
+        prior_bot_status = "ambiguous"
+        prior_bot_error = existing_bot_error
+        log.warning(
+            "Önceki bot bildirimi belirsiz sonuç verdi; hesap kopyası tekrar denenirken "
+            "bot bildirimi körlemesine tekrarlanmıyor (kaynak=%s, mesaj=%s).",
+            source_name, getattr(event, "id", "?"),
+        )
+
+    if not skip_bot and appstate.FAST_NOTIFY and appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
         # Hızlı yol: önce bildirim botu. Başarılıysa hesap kopyası hiç atılmaz
         # (silinecek bir şey kalmaz); başarısızsa normal zincir aynen çalışır.
-        bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
+        bot_attempts += 1
+        try:
+            bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
+        except BaseException:
+            _save_delivery_state(event_key, {
+                "account_status": str(existing.get("account_status") or "none") if existing else "none",
+                "account_mode": existing.get("account_mode") if existing else None,
+                "account_ids": list(existing.get("account_ids") or []) if existing else [],
+                "account_deleted": bool(existing.get("account_deleted", False)) if existing else False,
+                "account_text": existing.get("account_text") if existing else None,
+                "account_entities": existing.get("account_entities") if existing else None,
+                "bot_status": "ambiguous",
+                "bot_info": None,
+                "bot_error": "interrupted",
+                "bot_attempts": bot_attempts,
+            })
+            raise
         if bot_sent:
             appstate.STATS["forwarded"] += 1
             appstate.STATS["notification_sent"] = int(appstate.STATS.get("notification_sent", 0) or 0) + 1
@@ -546,7 +579,7 @@ async def deliver(rt: Runtime,
                 "bot_status": "sent",
                 "bot_info": bot_info,
                 "bot_error": "",
-                "bot_attempts": 1,
+                "bot_attempts": bot_attempts,
             })
             info = {
                 "mode": "bot", "bot": bot_info, "account_ids": [], "account_deleted": False,
@@ -603,7 +636,7 @@ async def deliver(rt: Runtime,
             "bot_status": prior_bot_status if skip_bot else "none",
             "bot_info": None,
             "bot_error": prior_bot_error if skip_bot else "",
-            "bot_attempts": 1 if skip_bot else 0,
+            "bot_attempts": bot_attempts,
         }
         # Hesap kopyası başarısını bot bildiriminden ÖNCE kaydet: bildirim
         # sırasında hata/iptal olursa tekrar deneme hesap kopyasını çoğaltmasın.
@@ -615,7 +648,8 @@ async def deliver(rt: Runtime,
             bot_status = prior_bot_status
         else:
             if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
-                delivery_state["bot_attempts"] = 1
+                bot_attempts += 1
+                delivery_state["bot_attempts"] = bot_attempts
                 try:
                     bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
                 except BaseException:
@@ -674,7 +708,7 @@ async def deliver(rt: Runtime,
         "bot_status": prior_bot_status if skip_bot else "none",
         "bot_info": None,
         "bot_error": prior_bot_error if skip_bot else "",
-        "bot_attempts": 1 if skip_bot else 0,
+        "bot_attempts": bot_attempts,
     })
     appstate.STATS["failed"] += 1
     log.error("Hiçbir iletim yolu çalışmadı (kaynak=%s, mesaj=%s). Son hata: %s",
