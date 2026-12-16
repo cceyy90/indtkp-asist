@@ -37,7 +37,7 @@ import startup
 import timefmt
 from commandtext import ConfigStore
 from confutil import config_flag, config_path, load_config
-from delivery import send_copy, send_forward, send_link_card, send_media, send_text_only
+from delivery import notify_retry_worker, send_copy, send_forward, send_link_card, send_media, send_text_only
 from dmcontrol import prepare_private_offer
 from lifecycle import private_status_changed
 from listener import fast_poll_loop
@@ -459,6 +459,13 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if poll_health()["status"] not in {"off", "starting"}:
                     break
                 await asyncio.sleep(0.25)
+
+    # Kesin 502/503/504 bildirimleri: sınırlı ve tekilleştirilmiş retry kuyruğu
+    # (bkz. delivery.notify_retry_worker). Yalnızca bildirim botu yapılandırıldıysa
+    # başlar; görev, diğer özel görevler gibi checkpoint/drain sırasında RESTARTING
+    # ile durur ve kapanışta iptal edilir.
+    if appstate.NOTIFY_BOT_TOKEN:
+        private_tasks.append(asyncio.create_task(notify_retry_worker(rt)))
 
     lifecycle.start_background_tasks(rt, auto_restart, restart_minutes)
 

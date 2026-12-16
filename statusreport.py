@@ -94,6 +94,15 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         1 for st in appstate.DELIVERY_STATE.values()
         if st.get("bot_status") == "ambiguous"
     )
+    # Gerçeği RAM durumundan ayır: "gerçek kuyruk" gerçekten denenecek iş
+    # (delivery.NOTIFY_RETRY_QUEUE), "başarısız durum" kesinleşip kuyrukta
+    # olmayan bildirimlerdir. RAM'deki tekrar-denenebilir durumlar tek başına
+    # retry kuyruğu gibi sunulmaz.
+    real_retry_queue = len(appstate.NOTIFY_RETRY_QUEUE)
+    failed_bot_states = sum(
+        1 for st in appstate.DELIVERY_STATE.values()
+        if st.get("bot_status") == "failed"
+    )
     notif_sent = int(appstate.STATS.get("notification_sent", 0) or 0)
     notif_failed = int(appstate.STATS.get("notification_failed", 0) or 0)
     notif_ambiguous = int(appstate.STATS.get("notification_ambiguous", 0) or 0)
@@ -113,6 +122,7 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         + (f" (belirsiz {notif_ambiguous})" if notif_ambiguous else "")
         + f" · tekrar bekleyen {retry_waiting}"
         + (f" · belirsiz durum {ambiguous_waiting}" if ambiguous_waiting else "")
+        + f" · gerçek kuyruk {real_retry_queue} · başarısız durum {failed_bot_states}"
     )
     return (
         "✅ Takipçi aktif\n"
