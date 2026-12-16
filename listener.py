@@ -349,7 +349,8 @@ async def fast_poll_loop(rt: Runtime) -> None:
     def should_log_source_retry(chat_id: int, stage: str) -> bool:
         key = (int(chat_id), stage)
         now = time.monotonic()
-        if now - source_retry_log_at.get(key, 0.0) >= 300:
+        last = source_retry_log_at.get(key)
+        if last is None or now - last >= 300:
             source_retry_log_at[key] = now
             return True
         return False

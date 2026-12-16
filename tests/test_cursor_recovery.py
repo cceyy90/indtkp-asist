@@ -421,6 +421,101 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
         self.assertTrue(any("yeni mesajı yakaladı" in line and "102" in line for line in logs.output),
                         "available page messages are still dispatched while the cursor stays behind the gap")
 
+    def test_should_log_source_retry_logs_first_warning_below_300s_then_throttles(self):
+        """First warning logs even when monotonic uptime < 300s; repeats wait 300s."""
+        import listener
+        import time as real_time
+
+        real_sleep = asyncio.sleep
+        cid = -2001111111111
+        appstate.SOURCE_IDS = {cid}
+        appstate.SOURCE_NAMES = {cid: "firsatz"}
+        appstate.SOURCE_TELEMETRY = {}
+        appstate.CURSOR_RAM = {
+            cid: {
+                "cursor": 100,
+                "initialized": True,
+                "pending": set(),
+                "failed": set(),
+                "failed_at": {},
+                "completed": set(),
+                "unavailable": set(),
+                "gap_probe_misses": {},
+            }
+        }
+        appstate.FAST_POLL = True
+        appstate.FAST_POLL_SECONDS = 1
+        appstate.RESTARTING = False
+
+        # Poll timestamps: first failure at 0.0s (< 300s), repeat at 299.9s (+299.9s),
+        # third failure at 300.0s (+300.0s), fourth failure at 599.9s (+299.9s after 300.0s).
+        schedule = [0.0, 299.9, 300.0, 599.9]
+        fake_now = [0.0]
+        sleep_calls = [0]
+        gap_calls = [0]
+        logged_at = []
+
+        async def fake_sleep(_delay):
+            if sleep_calls[0] >= len(schedule):
+                raise asyncio.CancelledError()
+            fake_now[0] = schedule[sleep_calls[0]]
+            sleep_calls[0] += 1
+            await real_sleep(0)
+
+        class _FakeClient:
+            async def get_input_entity(self, chat_id):
+                return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
+
+            async def __call__(self, request):
+                return SimpleNamespace(dialogs=[SimpleNamespace(
+                    peer=utils.get_peer(cid), top_message=103,
+                )])
+
+            async def get_messages(self, peer, min_id=0, limit=30, max_id=0, reverse=False, ids=None):
+                if ids is not None:
+                    gap_calls[0] += 1
+                    raise OSError("temporary exact-ID verification failure")
+                now = datetime.datetime.now(datetime.timezone.utc)
+                return [
+                    types.Message(id=102, peer_id=types.PeerChannel(peer.channel_id), post=True,
+                                  date=now, message="çay ürün 102 5 TL"),
+                    types.Message(id=103, peer_id=types.PeerChannel(peer.channel_id), post=True,
+                                  date=now, message="çay ürün 103 5 TL"),
+                ][:limit]
+
+        class _AsyncioProxy:
+            sleep = staticmethod(fake_sleep)
+
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+        orig_warning = listener.log.warning
+
+        def record_warning(msg, *args, **kwargs):
+            if "ID boşluğu doğrulanamadı" in str(msg):
+                logged_at.append(fake_now[0])
+            return orig_warning(msg, *args, **kwargs)
+
+        time_proxy = SimpleNamespace(time=real_time.time, monotonic=lambda: fake_now[0])
+        rt = SimpleNamespace(client=_FakeClient(), store=SimpleNamespace(config={}), poll_delivery_tasks=set())
+
+        async def noop_process(_rt, _event):
+            return None
+
+        with mock.patch.object(listener, "time", time_proxy), \
+             mock.patch.object(listener, "asyncio", _AsyncioProxy()), \
+             mock.patch.object(listener, "process_source_event", noop_process), \
+             mock.patch.object(listener.log, "warning", side_effect=record_warning), \
+             self.assertLogs("telegram-filter", level="INFO") as logs:
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(listener.fast_poll_loop(rt))
+
+        gap_warnings = [line for line in logs.output if "ID boşluğu doğrulanamadı" in line]
+        self.assertEqual(gap_calls[0], 4)
+        self.assertEqual(logged_at, [0.0, 300.0])
+        self.assertEqual(len(gap_warnings), 2, logs.output)
+        self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 100)
+
     def test_poll_gap_with_completed_chain_via_real_poll(self):
         """Cursor 100 stays for repeated empty checks, then 102+103 completed chain advances."""
         # Önce cursor durumunu hazırla: 100, 102-103 completed
