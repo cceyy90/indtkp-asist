@@ -185,6 +185,18 @@ DELIVERY_TELEMETRY: dict[str, Any] = {
 # (chat_id, message_id) -> hesap kopyası ve bot bildirimi ayrı teslimat durumu (LRU, maks 5000).
 DELIVERY_STATE: "collections.OrderedDict[tuple[int, int], dict[str, Any]]" = collections.OrderedDict()
 
+# Bildirim botu GERÇEK retry kuyruğu: yalnızca kesin 502/503/504 sonrası
+# "pending_retry" durumuna düşen işler buraya alınır (bkz. delivery.py).
+# (chat_id, msg_id) -> iş sözlüğü; aynı mesaj için TEK iş (tekilleştirme),
+# sınır dolunca en eski iş bırakılır. Belirsiz (ambiguous) sonuç ASLA kuyruğa
+# girmez. Aynı sözlük DELIVERY_STATE gibi yalnızca RAM'dedir.
+NOTIFY_RETRY_QUEUE: "collections.OrderedDict[tuple[int, int], dict[str, Any]]" = collections.OrderedDict()
+NOTIFY_RETRY_MAX = 200
+
+# Update checkpoint / restart / SIGTERM drain'inde tamamlanması beklenen retry
+# denemeleri (process_notify_retries içinde işaretlenir, lifecycle bekler).
+NOTIFY_RETRY_INFLIGHT: set[tuple[int, int]] = set()
+
 # Kaynak bazlı kalıcı cursor (yalnızca RAM — bilinçli /restart’ta tek commit)
 CURSOR_RAM: dict[int, dict[str, Any]] = {}
 

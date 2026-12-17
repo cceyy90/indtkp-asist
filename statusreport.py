@@ -86,13 +86,27 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
     slot_wait_total = float(appstate.DELIVERY_TELEMETRY.get("slot_wait_total_seconds", 0.0) or 0.0)
     slot_wait_avg = (slot_wait_total / slot_wait_count) if slot_wait_count else 0.0
     slot_wait_max = float(appstate.DELIVERY_TELEMETRY.get("slot_wait_max_seconds", 0.0) or 0.0)
+    # "Tekrar bekleyen" yalnızca bot bildirimi hâlâ ``pending_retry`` olan
+    # kayıtlardır: ``failed`` (kesinleşmiş) bu sayaçya girmez; hesap durumu
+    # (sent/ambiguous/none) sayımı değiştirmez — bot bildirimi beklentideyse
+    # kayıt yeniden denenebilirdir. Kesinleşenler "başarısız durum"da.
     retry_waiting = sum(
         1 for st in appstate.DELIVERY_STATE.values()
-        if st.get("account_status") == "sent" and st.get("bot_status") in ("failed", "pending_retry")
+        if st.get("bot_status") == "pending_retry"
     )
     ambiguous_waiting = sum(
         1 for st in appstate.DELIVERY_STATE.values()
         if st.get("bot_status") == "ambiguous"
+    )
+    # Gerçeği RAM durumundan ayır: "gerçek kuyruk" gerçekten denenecek iş
+    # (delivery.NOTIFY_RETRY_QUEUE), "başarısız durum" kesinleşip kuyrukta
+    # olmayan bildirimlerdir. RAM'deki tekrar-denenebilir durumlar tek başına
+    # retry kuyruğu gibi sunulmaz.
+    real_retry_queue = len(appstate.NOTIFY_RETRY_QUEUE)
+    inflight_retries = len(appstate.NOTIFY_RETRY_INFLIGHT)
+    failed_bot_states = sum(
+        1 for st in appstate.DELIVERY_STATE.values()
+        if st.get("bot_status") == "failed"
     )
     notif_sent = int(appstate.STATS.get("notification_sent", 0) or 0)
     notif_failed = int(appstate.STATS.get("notification_failed", 0) or 0)
@@ -113,6 +127,8 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
         + (f" (belirsiz {notif_ambiguous})" if notif_ambiguous else "")
         + f" · tekrar bekleyen {retry_waiting}"
         + (f" · belirsiz durum {ambiguous_waiting}" if ambiguous_waiting else "")
+        + f" · gerçek kuyruk {real_retry_queue} · uçuşta {inflight_retries}"
+        + f" · başarısız durum {failed_bot_states}"
     )
     return (
         "✅ Takipçi aktif\n"

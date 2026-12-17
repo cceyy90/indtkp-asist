@@ -15,6 +15,7 @@ import appstate
 import gitops
 import pollcursor
 import updateflow
+from delivery import _NOTIFY_FLUSH_BUDGET_SECONDS, process_notify_retries
 from runtime import Runtime
 from telegram_retry import gate_stats
 from textutil import humanize
@@ -51,6 +52,7 @@ async def private_status_changed(rt: Runtime, status: str, detail: str) -> None:
 
 async def prepare_scheduled_restart(
     rt: Runtime, *, drain_timeout: float = 6.0, require_drained: bool = False,
+    notify_flush_budget: float | None = None,
 ) -> bool:
     """Stop intake, drain bounded in-flight work, then persist one conservative cursor snapshot.
 
@@ -58,6 +60,13 @@ async def prepare_scheduled_restart(
     listener and reject the checkpoint rather than handing an in-flight delivery
     to a different release. Existing /restart behavior retains its conservative
     cursor snapshot when ``require_drained`` is false.
+
+    Bildirim retry kuyruğu da bu düzene girer: ``RESTARTING`` açılır açılmaz
+    worker yeni deneme başlatmaz; vadesi gelen işler çıkıştan önce
+    ``notify_flush_budget`` içinde tek kez denenir (best-effort), süresi dolan
+    deneme iptal edilip ``ambiguous`` kaydedilir; ayrıca ``NOTIFY_RETRY_INFLIGHT``
+    drain bekleme koşuluna dahildir — yarım kalmış bir retry denemesi checkpoint,
+    restart veya SIGTERM tarafından yarıda bırakılmaz.
     """
     lock = getattr(rt, "shutdown_lock", None)
     if lock is None:
@@ -67,16 +76,38 @@ async def prepare_scheduled_restart(
         if getattr(rt, "shutdown_prepared", False):
             return True
         appstate.RESTARTING = True
+        budget = (
+            _NOTIFY_FLUSH_BUDGET_SECONDS if notify_flush_budget is None
+            else max(0.0, notify_flush_budget)
+        )
+        if budget > 0 and appstate.NOTIFY_RETRY_QUEUE:
+            try:
+                flushed = await process_notify_retries(
+                    rt, ignore_due=True, force=True, budget=budget,
+                )
+                if flushed:
+                    log.info("Kapanış öncesi %d bildirim retry işi denendi.", flushed)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - flush, restart'i engellemez
+                log.warning("Kapanış öncesi bildirim retry denenemedi: %s: %s",
+                            type(exc).__name__, exc)
         deadline = time.monotonic() + max(0.0, drain_timeout)
-        while time.monotonic() < deadline and (appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks):
+        while time.monotonic() < deadline and (
+            appstate.SOURCE_IN_FLIGHT or rt.poll_delivery_tasks or appstate.NOTIFY_RETRY_INFLIGHT
+        ):
             await asyncio.sleep(0.2)
         in_flight = len(appstate.SOURCE_IN_FLIGHT)
         poll_tasks = len(rt.poll_delivery_tasks)
-        if in_flight or poll_tasks:
-            log.warning("Restart drain %.0fs doldu — %s uçuş + %s poll görevi kaldı.",
-                        drain_timeout, in_flight, poll_tasks)
+        retry_inflight = len(appstate.NOTIFY_RETRY_INFLIGHT)
+        if in_flight or poll_tasks or retry_inflight:
+            log.warning("Restart drain %.0fs doldu — %s uçuş + %s poll görevi + %s bildirim retry kaldı.",
+                        drain_timeout, in_flight, poll_tasks, retry_inflight)
             if require_drained:
-                rt.shutdown_note = f"drain_timeout: {in_flight} in-flight, {poll_tasks} poll tasks"
+                rt.shutdown_note = (
+                    f"drain_timeout: {in_flight} in-flight, {poll_tasks} poll tasks, "
+                    f"{retry_inflight} notify retries"
+                )
                 if not getattr(rt, "sigterm_requested", False):
                     appstate.RESTARTING = False
                 return False

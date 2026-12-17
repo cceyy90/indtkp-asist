@@ -164,6 +164,8 @@ async def prepare_caches(rt: Runtime) -> None:
     appstate.SOURCE_PENDING_TASKS.clear()
     appstate.PENDING_TASK_TIMESTAMPS.clear()
     appstate.DELIVERY_STATE.clear()
+    appstate.NOTIFY_RETRY_QUEUE.clear()
+    appstate.NOTIFY_RETRY_INFLIGHT.clear()
     appstate.DELIVERY_TELEMETRY.update({
         "active_tasks": 0,
         "pending_tasks": 0,

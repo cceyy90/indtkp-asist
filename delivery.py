@@ -46,6 +46,25 @@ _AMBIGUOUS_ERROR_NAMES = (
     "SSLError",
 )
 
+# Tek MANTIKSAL bildirim denemesi (``notify_offer_with_retry`` çağrısı): kesin
+# 502/503/504 durumunda ilk HTTP çağrısına ek olarak aşağıdaki kadar kısa
+# retry yapar — yani 1 mantıksal deneme ≤ 3 HTTP çağrısı. 429 bekleme ve
+# öncelik telegram_retry scheduler'ında kalır (burada tekrarlanmaz).
+_NOTIFY_INLINE_RETRY_DELAYS = (0.5, 2.0)
+# Toplam mantıksal deneme sınırı: İLK deliver() denemesi (kendi kısa
+# retry'ları dahil) + kuyruk (worker) denemeleri = 4. ``job["attempts"]``
+# baştan sona tüketilen mantıksal deneme sayısını tutar; enqueue, ilk
+# deliver() denemesini (bot_attempts ≥ 1) hesaba katarak işi ``attempts ≥ 1``
+# ile kuyruğa alır. Kalıcı 502/503/504 senaryosunda gerçek HTTP üst sınırı
+# = 4 mantıksal × 3 HTTP = 12 çağrı.
+_NOTIFY_RETRY_MAX_ATTEMPTS = 4
+# Worker denemeleri arası bekleme; index = o ana kadar tamamlanan mantıksal
+# deneme − 2 (worker'ın ilk denemesi mantıksal 2'dir; 15 sn, sonra 60 sn).
+_NOTIFY_RETRY_DELAYS = (15.0, 60.0)
+_NOTIFY_RETRY_POLL_SECONDS = 2.0
+# Kapanış (checkpoint/restart/SIGTERM) öncesi kuyruk flush bütçesi.
+_NOTIFY_FLUSH_BUDGET_SECONDS = 3.0
+
 
 class _AmbiguousDetail(str):
     """``str`` detail marker indicating an uncertain transport result."""
@@ -80,6 +99,49 @@ def _is_retryable_gateway_detail(detail: Any, ambiguous: bool) -> bool:
     return any(f"HTTP {status}:" in text for status in (502, 503, 504))
 
 
+def _is_ambiguous_transport_error(exc: BaseException) -> bool:
+    """Hesap gönderiminde belirsiz taşıma hatası: istek Telegram'a ulaşmış olabilir.
+
+    Kesin başarısızlık gibi ele ALINMAZ (fallback zincirini sürdürmek çift
+    gönderim riski doğurur). TimeoutError/ConnectionError ailesi OSError'a
+    gömülüdür; asyncio.IncompleteReadError ayrıca yakalanır.
+    """
+    return isinstance(exc, (OSError, asyncio.IncompleteReadError))
+
+
+def classify_bot_failure(detail: Any) -> tuple[bool, str]:
+    """Bot bildirimi hatasını sınıflandır: (belirsiz_mi, durum).
+
+    - belirsiz ağ sonucu → ``ambiguous`` (körlemesine tekrar YOK)
+    - kesin 502/503/504 → ``pending_retry`` (gerçek retry kuyruğu adayı)
+    - diğer kesin hata → ``failed``
+    """
+    ambiguous = _is_ambiguous_result(None, detail)
+    if ambiguous:
+        return True, "ambiguous"
+    if _is_retryable_gateway_detail(detail, ambiguous=False):
+        return False, "pending_retry"
+    return False, "failed"
+
+
+def _note_notification_failure(
+    source_name: str, event: Any, detail: str = "", *, ambiguous: bool = False,
+) -> None:
+    """Başarısız/belirsiz telefon bildirimini sayaçlara ve loga işler."""
+    if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
+        appstate.STATS["notification_failed"] = int(appstate.STATS.get("notification_failed", 0) or 0) + 1
+        if ambiguous:
+            appstate.STATS["notification_ambiguous"] = (
+                int(appstate.STATS.get("notification_ambiguous", 0) or 0) + 1
+            )
+        log.error(
+            "Hedef içeriği iletilmiş olsa da telefon bildirimi %s (kaynak=%s, mesaj=%s, neden=%s); toplam=%d.",
+            "belirsiz ağ sonucu verdi" if ambiguous else "başarısız",
+            source_name, getattr(event, "id", "?"), detail or "bilinmeyen hata",
+            appstate.STATS["notification_failed"],
+        )
+
+
 def _save_delivery_state(key: tuple[int, int] | None, state: dict[str, Any]) -> None:
     if key is None:
         return
@@ -88,6 +150,88 @@ def _save_delivery_state(key: tuple[int, int] | None, state: dict[str, Any]) -> 
     appstate.DELIVERY_STATE.move_to_end(key)
     while len(appstate.DELIVERY_STATE) > _DELIVERY_STATE_MAX:
         appstate.DELIVERY_STATE.popitem(last=False)
+    # Kuyruk gerçeği DELIVERY_STATE ile hizala: pending_retry bitmiş (sent /
+    # ambiguous / failed) iş kuyrukta kalmasın.
+    if state.get("bot_status") != "pending_retry":
+        appstate.NOTIFY_RETRY_QUEUE.pop(key, None)
+
+
+def _retry_job_active(key: tuple[int, int] | None) -> bool:
+    """Bu mesajın retry işi kuyrukta mı yoksa worker denemesi mi uçuyor?
+
+    ``deliver()`` bunu görürse ``notify_offer_with_retry()``'yı doğrudan
+    ÇAĞIRMAZ; mevcut durumu döndürür. Aynı mesajın paralel (çift) bildirim
+    gönderilmemesi için işin tek sahibi retry worker'ıdır.
+    """
+    return key is not None and (
+        key in appstate.NOTIFY_RETRY_QUEUE or key in appstate.NOTIFY_RETRY_INFLIGHT
+    )
+
+
+def _notify_retry_drop_overflow(dropped_key: tuple[int, int], dropped_job: dict[str, Any]) -> None:
+    """Kuyruk taşmasında düşen işi terminal duruma taşı.
+
+    İlgili ``DELIVERY_STATE`` kaydı ``pending_retry`` olarak BIRAKILMAZ:
+    ``bot_status="failed"``, ``bot_error`` içinde ``retry_queue_overflow``
+    nedeniyle açık bir terminal durum kaydedilir; ``/durum``'un başarısız
+    durum sayacı bunu otomatik görür.
+    """
+    reason = "retry_queue_overflow: bildirim retry kuyruğu sınırı aşıldı"
+    log.error(
+        "Bildirim retry kuyruğu dolu (%d); en eski iş düşürüldü (kaynak=%s, mesaj=%s).",
+        appstate.NOTIFY_RETRY_MAX, dropped_key[0], dropped_key[1],
+    )
+    state = appstate.DELIVERY_STATE.get(dropped_key)
+    if state is not None and state.get("bot_status") == "pending_retry":
+        state["bot_status"] = "failed"
+        state["bot_error"] = reason
+        _save_delivery_state(dropped_key, state)  # kuyruk zaten düştü; pop no-op
+        _note_notification_failure(
+            str(dropped_job.get("source_name") or "?"),
+            dropped_job.get("event"), reason, ambiguous=False,
+        )
+
+
+def _notify_retry_enqueue(
+    key: tuple[int, int] | None, rt: Runtime, event: Any, source_name: str,
+) -> None:
+    """Kesin 502/503/504 için bot-only retry işi kuyruğa al (aynı mesaj TEK iş).
+
+    ``attempts``, bu işe kadar tüketilen MANTIKSAL deneme sayısını (ilk
+    deliver() denemesi dâhil) ``DELIVERY_STATE.bot_attempts`` üzerinden taşır;
+    böylece worker toplam 4 mantıksal deneme bütçesini devralır.
+    """
+    if key is None:
+        return
+    queue = appstate.NOTIFY_RETRY_QUEUE
+    state = appstate.DELIVERY_STATE.get(key)
+    consumed = int((state or {}).get("bot_attempts", 0) or 0) or 1
+    if key in queue:
+        # Tekilleştirme: ikinci görev oluşmaz; mevcut iş korunur, deneme
+        # sayacı en az mevcut durum kadar güncellenir.
+        job = queue[key]
+        job["attempts"] = max(int(job.get("attempts", 0) or 0), consumed)
+        queue.move_to_end(key)
+        return
+    queue[key] = {
+        "event": event,
+        "source_name": source_name,
+        "attempts": consumed,
+        "due_at": time.monotonic(),
+    }
+    while len(queue) > appstate.NOTIFY_RETRY_MAX:
+        dropped_key, dropped_job = queue.popitem(last=False)
+        _notify_retry_drop_overflow(dropped_key, dropped_job)
+
+
+def _notify_retry_requeue(key: tuple[int, int], job: dict[str, Any]) -> None:
+    """Denemesi tamamlanıp yeniden bekleme süresine alınan işi kuyruğa geri koy."""
+    queue = appstate.NOTIFY_RETRY_QUEUE
+    queue[key] = job
+    queue.move_to_end(key)
+    while len(queue) > appstate.NOTIFY_RETRY_MAX:
+        dropped_key, dropped_job = queue.popitem(last=False)
+        _notify_retry_drop_overflow(dropped_key, dropped_job)
 
 
 def _info_from_delivery_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -411,8 +555,16 @@ async def notify_offer(rt: Runtime,
 async def notify_offer_with_retry(rt: Runtime, 
     event: events.NewMessage.Event, source_name: str,
 ) -> tuple[bool, dict[str, Any], str]:
-    """Explicit gateway failures are retryable; ambiguous network errors are not replayed."""
-    retry_delays = (0.5, 2.0)
+    """Tek MANTIKSAL bildirim denemesi: kesin gateway hatasında kısa retry, belirsiz sonucu tekrar oynamaz.
+
+    Bu çağrı toplam retry politikasının yalnızca bir mantıksal denemesidir
+    (``_NOTIFY_RETRY_MAX_ATTEMPTS = 4``, ilk deliver() denemesi dâhil). İçinde:
+    kesin 502/503/504 için ilk deneme + ``_NOTIFY_INLINE_RETRY_DELAYS``
+    kadar iki kısa retry (≤ 3 HTTP çağrısı); 429 telegram_retry
+    scheduler'ında bekler; belirsiz ağ sonucu (timeout/kopma) körlemesine
+    tekrarlanmaz.
+    """
+    retry_delays = _NOTIFY_INLINE_RETRY_DELAYS
     for attempt in range(len(retry_delays) + 1):
         sent, info, detail = await notify_offer(rt, event, source_name)
         if sent:
@@ -429,6 +581,175 @@ async def notify_offer_with_retry(rt: Runtime,
                     delay, attempt + 1, len(retry_delays))
         await asyncio.sleep(delay)
     return False, {}, "yeniden deneme sınırı"
+
+
+def _next_notify_retry_job(
+    *, ignore_due: bool, exclude: set[tuple[int, int]] | None = None,
+) -> tuple[tuple[int, int], dict[str, Any]] | None:
+    """Kuyruktaki sıradaki işi bul: vadesi gelen ilk iş (eskiden yeniye)."""
+    now = time.monotonic()
+    for key, job in appstate.NOTIFY_RETRY_QUEUE.items():
+        if exclude and key in exclude:
+            continue
+        if ignore_due or float(job.get("due_at", 0.0) or 0.0) <= now:
+            return key, job
+    return None
+
+
+async def _notify_retry_attempt(rt: Runtime, key: tuple[int, int], job: dict[str, Any]) -> None:
+    """Tek bir kuyruk işini dener: YALNIZCA bot bildirimi (hesap kopyası asla).
+
+    Deneme bütçesi: ``job["attempts"]``, ilk deliver() denemesi dâhil o ana
+    kadar tüketilen MANTIKSAL deneme sayısıdır; bu çağrı bir sonraki mantıksal
+    denemedir. Toplam ``_NOTIFY_RETRY_MAX_ATTEMPTS`` (4) denemeden sonra durum
+    kesin ``failed`` olur. Her mantıksal deneme, kesin 502/503/504'te
+    ``_NOTIFY_INLINE_RETRY_DELAYS`` ile en fazla 3 HTTP çağrısı yapar.
+
+    - Durum bayatsa (sent/ambiguous/pending_retry değil) iş sessizce bırakılır.
+    - İptal/beklenmedik hata → durum ``ambiguous``: sonuç belirsiz olduğu için
+      körlemesine tekrar yapılmaz (deliver ile aynı kural).
+    """
+    event, source_name = job["event"], job["source_name"]
+    state = appstate.DELIVERY_STATE.get(key)
+    if (
+        state is None
+        or state.get("account_status") not in ("sent", "ambiguous")
+        or state.get("bot_status") != "pending_retry"
+    ):
+        return  # bayat iş: durum kuyruk dışında değişmiş
+    consumed_before = int(job.get("attempts", 0) or 0)
+    appstate.NOTIFY_RETRY_INFLIGHT.add(key)
+    try:
+        try:
+            sent, info, error = await notify_offer_with_retry(rt, event, source_name)
+        except BaseException as exc:
+            # İptal/beklenmedik hata: gönderim belirsiz → körlemesine tekrar yok.
+            state = appstate.DELIVERY_STATE.get(key)
+            if state is not None and state.get("bot_status") == "pending_retry":
+                state["bot_status"] = "ambiguous"
+                state["bot_error"] = (
+                    "interrupted" if isinstance(exc, asyncio.CancelledError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+                _save_delivery_state(key, state)
+            raise
+        state = appstate.DELIVERY_STATE.get(key)
+        if state is None or state.get("bot_status") != "pending_retry":
+            return  # bu sırada durum değişti (ör. deliver çağrısı sonuçlandırdı)
+        total_attempts = consumed_before + 1
+        state["bot_attempts"] = int(state.get("bot_attempts", 0) or 0) + 1
+        if sent:
+            appstate.STATS["notification_sent"] = int(appstate.STATS.get("notification_sent", 0) or 0) + 1
+            state["bot_status"] = "sent"
+            state["bot_info"] = info
+            state["bot_error"] = ""
+            if (
+                appstate.SINGLE_MESSAGE and not state.get("account_deleted")
+                and state.get("account_ids")
+            ):
+                state["account_deleted"] = await delete_account_copy(
+                    rt, state["account_ids"], source_name,
+                )
+            _save_delivery_state(key, state)
+            log.info(
+                "Bildirim retry ile gönderildi; hesap kopyası yeniden atılmadı (kaynak=%s, mesaj=%s).",
+                source_name, getattr(event, "id", "?"),
+            )
+            return
+        ambiguous, next_status = classify_bot_failure(error)
+        if next_status == "pending_retry" and total_attempts >= _NOTIFY_RETRY_MAX_ATTEMPTS:
+            next_status = "failed"
+            error = (
+                f"yeniden deneme sınırı ({total_attempts}/{_NOTIFY_RETRY_MAX_ATTEMPTS} "
+                f"mantıksal deneme): {error}"
+            )
+        state["bot_status"] = next_status
+        state["bot_error"] = str(error)
+        _save_delivery_state(key, state)
+        _note_notification_failure(source_name, event, str(error), ambiguous=ambiguous)
+        if next_status == "pending_retry":
+            # Bekleme index'i: worker'ın ilk denemesi mantıksal 2'dir → 15 sn,
+            # sonra 60 sn (index = tamamlanan mantıksal deneme − 2, sınırlı).
+            delay_index = max(0, min(total_attempts - 2, len(_NOTIFY_RETRY_DELAYS) - 1))
+            delay = _NOTIFY_RETRY_DELAYS[delay_index]
+            _notify_retry_requeue(key, {
+                **job, "attempts": total_attempts, "due_at": time.monotonic() + delay,
+            })
+            log.warning(
+                "Bildirim retry %d/%d mantıksal deneme başarısız (%s); %.0f sn sonra yeniden denenecek "
+                "(kaynak=%s, mesaj=%s).",
+                total_attempts, _NOTIFY_RETRY_MAX_ATTEMPTS, error, delay,
+                source_name, getattr(event, "id", "?"),
+            )
+        else:
+            log.error(
+                "Bildirim retry sonlandı — durum=%s (kaynak=%s, mesaj=%s): %s",
+                next_status, source_name, getattr(event, "id", "?"), error,
+            )
+    finally:
+        appstate.NOTIFY_RETRY_INFLIGHT.discard(key)
+
+
+async def process_notify_retries(
+    rt: Runtime, *, ignore_due: bool = False, force: bool = False,
+    budget: float | None = None,
+) -> int:
+    """Kuyruktaki retry işlerini sırayla dener; dönen değer denenmiş iş sayısı.
+
+    - Vadesi gelmemiş işler atlanır (``ignore_due`` yalnızca kapanış flush'ında).
+    - ``RESTARTING`` sırasında (checkpoint/drain) yeni deneme BAŞLATILMAZ;
+      ``force=True`` yalnızca kapanış flush'ının kuralı aşması içindir.
+    - ``budget`` verilirse süre dolan iş ``wait_for`` ile iptal edilir; iptal
+      ``_notify_retry_attempt`` içinde ``ambiguous`` olarak kaydedilir.
+    - ``ignore_due`` ile flush'ta aynı iş çağrı içinde en fazla bir kez denenir.
+    """
+    if not force and appstate.RESTARTING:
+        return 0
+    processed = 0
+    deadline = (time.monotonic() + max(0.0, budget)) if budget is not None else None
+    seen: set[tuple[int, int]] = set()
+    while True:
+        if not force and appstate.RESTARTING:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        found = _next_notify_retry_job(ignore_due=ignore_due, exclude=seen)
+        if found is None:
+            break
+        key, job = found
+        appstate.NOTIFY_RETRY_QUEUE.pop(key, None)  # deneme işi sahiplenir
+        try:
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                await asyncio.wait_for(_notify_retry_attempt(rt, key, job), timeout=remaining)
+            else:
+                await _notify_retry_attempt(rt, key, job)
+        except asyncio.TimeoutError:
+            break  # bütçe doldu; iptal edilen deneme ambiguous kaydetti
+        processed += 1
+        seen.add(key)
+    return processed
+
+
+async def notify_retry_worker(rt: Runtime) -> None:
+    """Kesin 502/503/504 bildirimlerini kuyruktan sınırlı/tekilleştirilmiş dener.
+
+    429 bekleme ve öncelik her zamanki gibi telegram_retry scheduler'ından geçer
+    (notify → botapi → request_with_retry). ``RESTARTING`` (checkpoint/drain)
+    sırasında yeni deneme başlatmaz; iptalde iş ``ambiguous`` kalır.
+    """
+    log.info(
+        "Bildirim retry kuyruğu izleniyor (sınır=%d, deneme sınır=%d, aralık=%.1f sn).",
+        appstate.NOTIFY_RETRY_MAX, _NOTIFY_RETRY_MAX_ATTEMPTS, _NOTIFY_RETRY_POLL_SECONDS,
+    )
+    while True:
+        await asyncio.sleep(_NOTIFY_RETRY_POLL_SECONDS)
+        try:
+            await process_notify_retries(rt)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - tek iş hatası döngüyü öldürmesin
+            log.exception("Bildirim retry işlenemedi; kuyruk korunuyor.")
 
 
 async def deliver(rt: Runtime, 
@@ -462,35 +783,16 @@ async def deliver(rt: Runtime,
     prior_bot_error = ""
 
     def note_notification_failure(detail: str = "", *, ambiguous: bool = False) -> None:
-        if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
-            appstate.STATS["notification_failed"] = int(appstate.STATS.get("notification_failed", 0) or 0) + 1
-            if ambiguous:
-                appstate.STATS["notification_ambiguous"] = (
-                    int(appstate.STATS.get("notification_ambiguous", 0) or 0) + 1
-                )
-            log.error(
-                "Hedef içeriği iletilmiş olsa da telefon bildirimi %s (kaynak=%s, mesaj=%s, neden=%s); toplam=%d.",
-                "belirsiz ağ sonucu verdi" if ambiguous else "başarısız",
-                source_name, getattr(event, "id", "?"), detail or "bilinmeyen hata",
-                appstate.STATS["notification_failed"],
-            )
+        _note_notification_failure(source_name, event, detail, ambiguous=ambiguous)
 
-    def classify_bot_failure(detail: Any) -> tuple[bool, str]:
-        ambiguous = _is_ambiguous_result(None, detail)
-        if ambiguous:
-            return True, "ambiguous"
-        if _is_retryable_gateway_detail(detail, ambiguous=False):
-            return False, "pending_retry"
-        return False, "failed"
-
-    # Hesap kopyası daha önce başarıyla teslim edildiyse ikinci kopya GÖNDERME;
-    # yalnızca kesin başarısız bot bildirimini yeniden dene.
+    # Hesap kopyası daha önce başarılı BELİRSİZ bir sonuçla gönderildiyse de
+    # ikinci kopya GÖNDERME; yalnızca bot bildirimi yeniden denenir.
     existing = appstate.DELIVERY_STATE.get(event_key) if event_key is not None else None
     existing_bot_status = str(existing.get("bot_status") or "none") if existing else "none"
     existing_bot_error = str(existing.get("bot_error") or "") if existing else ""
     existing_bot_attempts = int(existing.get("bot_attempts", 0) or 0) if existing else 0
     bot_attempts = existing_bot_attempts
-    if existing and existing.get("account_status") == "sent":
+    if existing and existing.get("account_status") in ("sent", "ambiguous"):
         existing_mode = str(existing.get("account_mode") or "account")
         bot_status = existing_bot_status
         if bot_status == "sent":
@@ -503,6 +805,16 @@ async def deliver(rt: Runtime,
             )
             return True, existing_mode, _info_from_delivery_state(existing)
         if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
+            if _retry_job_active(event_key):
+                # Aynı mesajın retry işi kuyrukta ya da worker denemesi uçuyor:
+                # deliver() doğrudan notify_offer_with_retry ÇAĞIRMAZ; mevcut
+                # durumu döndürür. Bildirimin tek sahibi retry worker'ıdır.
+                log.info(
+                    "Bildirim retry işi kuyrukta/uçuşta; deliver() paralel deneme yapmadı "
+                    "(kaynak=%s, mesaj=%s).",
+                    source_name, getattr(event, "id", "?"),
+                )
+                return True, existing_mode, _info_from_delivery_state(existing)
             existing["bot_attempts"] = existing_bot_attempts + 1
             try:
                 bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
@@ -530,6 +842,10 @@ async def deliver(rt: Runtime,
                 existing["bot_error"] = str(bot_error)
                 _save_delivery_state(event_key, existing)
                 note_notification_failure(str(bot_error), ambiguous=ambiguous)
+                if next_status == "pending_retry":
+                    # Hesap kopyası zaten gitti: kuyrukta yalnızca bot
+                    # bildirimi yeniden denenecek.
+                    _notify_retry_enqueue(event_key, rt, event, source_name)
         return True, existing_mode, _info_from_delivery_state(existing)
 
     if existing and existing_bot_status == "ambiguous":
@@ -545,7 +861,23 @@ async def deliver(rt: Runtime,
             source_name, getattr(event, "id", "?"),
         )
 
-    if not skip_bot and appstate.FAST_NOTIFY and appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
+    fast_notify_ready = (
+        not skip_bot and appstate.FAST_NOTIFY
+        and appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None
+    )
+    if fast_notify_ready and _retry_job_active(event_key):
+        # Aynı mesajın retry işi kuyrukta/uçuşta: hızlı yol da dâhil deliver()
+        # doğrudan bildirim ÇAĞIRMAZ; işin tek sahibi retry worker'ıdır. Hesap
+        # zinciri mevcut kurallarla (kopya tek gönderilir) normal akışa devam eder.
+        skip_bot = True
+        prior_bot_status = "pending_retry"
+        prior_bot_error = str(existing.get("bot_error") or "") if existing else ""
+        log.info(
+            "Hızlı bildirim atlandı: retry işi kuyrukta/uçuşta, yalnızca worker deneyecek "
+            "(kaynak=%s, mesaj=%s).",
+            source_name, getattr(event, "id", "?"),
+        )
+    elif fast_notify_ready:
         # Hızlı yol: önce bildirim botu. Başarılıysa hesap kopyası hiç atılmaz
         # (silinecek bir şey kalmaz); başarısızsa normal zincir aynen çalışır.
         bot_attempts += 1
@@ -613,34 +945,65 @@ async def deliver(rt: Runtime,
         reason = "temizleme" if sanitized.changed else "ürün başlığı"
         log.info("Mesaj %s gerektiriyor; 'forward' atlanacak (kaynak: %s).", reason, source_name)
     for mode in modes:
+        account_uncertain = False
         try:
             result = await send_account_with_retry(rt, mode, event)
         except Exception as exc:  # noqa: BLE001 - bir yol patlarsa sıradakini dene
             last_error = f"{type(exc).__name__}: {exc}"
-            log.info("İletim yolu '%s' başarısız (%s) → sıradaki deneniyor.", mode, last_error)
-            continue
-        appstate.STATS["forwarded"] += 1
-        appstate.STATS["modes"][mode] = appstate.STATS["modes"].get(mode, 0) + 1
-        if mode not in ("forward", "copy"):
-            log.info("Mesaj '%s' yedeğiyle iletildi (kaynak: %s).", mode, source_name)
-        account_ids = sent_message_ids(result)
-        account_text = first_sent_text(result)
-        account_entities = first_sent_entities(result)
-        delivery_state = {
-            "account_status": "sent",
-            "account_mode": mode,
-            "account_ids": list(account_ids),
-            "account_deleted": False,
-            "account_text": account_text,
-            "account_entities": account_entities,
-            "bot_status": prior_bot_status if skip_bot else "none",
-            "bot_info": None,
-            "bot_error": prior_bot_error if skip_bot else "",
-            "bot_attempts": bot_attempts,
-        }
-        # Hesap kopyası başarısını bot bildiriminden ÖNCE kaydet: bildirim
-        # sırasında hata/iptal olursa tekrar deneme hesap kopyasını çoğaltmasın.
-        _save_delivery_state(event_key, delivery_state)
+            if not _is_ambiguous_transport_error(exc):
+                log.info("İletim yolu '%s' başarısız (%s) → sıradaki deneniyor.", mode, last_error)
+                continue
+            # Belirsiz taşıma hatası (timeout/kopma): istek Telegram'a ulaşmış
+            # olabilir. Sonraki yoldan tekrar göndermek çift kopya riski doğurur;
+            # kesin başarısızlık gibi davranılmaz, zincir burada durur ve durum
+            # "ambiguous" kaydedilir. Bot bildirimi aynı turda yine de denenir.
+            account_uncertain = True
+            result = None
+            log.warning(
+                "İletim yolu '%s' belirsiz ağ sonucu verdi (%s); çift gönderim riskine "
+                "karşı zincir durduruldu, körlemesine tekrar gönderilmeyecek (kaynak=%s, mesaj=%s).",
+                mode, last_error, source_name, getattr(event, "id", "?"),
+            )
+        if account_uncertain:
+            account_ids: list[int] = []
+            account_text = None
+            account_entities = None
+            delivery_state = {
+                "account_status": "ambiguous",
+                "account_mode": mode,
+                "account_ids": [],
+                "account_deleted": False,
+                "account_text": None,
+                "account_entities": None,
+                "bot_status": prior_bot_status if skip_bot else "none",
+                "bot_info": None,
+                "bot_error": prior_bot_error if skip_bot else "",
+                "bot_attempts": bot_attempts,
+            }
+            _save_delivery_state(event_key, delivery_state)
+        else:
+            appstate.STATS["forwarded"] += 1
+            appstate.STATS["modes"][mode] = appstate.STATS["modes"].get(mode, 0) + 1
+            if mode not in ("forward", "copy"):
+                log.info("Mesaj '%s' yedeğiyle iletildi (kaynak: %s).", mode, source_name)
+            account_ids = sent_message_ids(result)
+            account_text = first_sent_text(result)
+            account_entities = first_sent_entities(result)
+            delivery_state = {
+                "account_status": "sent",
+                "account_mode": mode,
+                "account_ids": list(account_ids),
+                "account_deleted": False,
+                "account_text": account_text,
+                "account_entities": account_entities,
+                "bot_status": prior_bot_status if skip_bot else "none",
+                "bot_info": None,
+                "bot_error": prior_bot_error if skip_bot else "",
+                "bot_attempts": bot_attempts,
+            }
+            # Hesap kopyası başarısını bot bildiriminden ÖNCE kaydet: bildirim
+            # sırasında hata/iptal olursa tekrar deneme hesap kopyasını çoğaltmasın.
+            _save_delivery_state(event_key, delivery_state)
         t_account = time.perf_counter()
         # Tek mesaj modu: bildirim botu gönderdiyse hesabın attığı kopyayı sil.
         if skip_bot:
@@ -648,30 +1011,48 @@ async def deliver(rt: Runtime,
             bot_status = prior_bot_status
         else:
             if appstate.NOTIFY_BOT_TOKEN and appstate.DESTINATION_ID is not None:
-                bot_attempts += 1
-                delivery_state["bot_attempts"] = bot_attempts
-                try:
-                    bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
-                except BaseException:
-                    delivery_state["bot_status"] = "ambiguous"
+                if _retry_job_active(event_key):
+                    # Aynı mesajın retry işi kuyrukta/uçuşta: zincir de dâhil
+                    # deliver() doğrudan bildirim ÇAĞIRMAZ; mevcut pending durumu
+                    # korur ve işi retry worker'ına bırakır (tek sahip).
+                    bot_sent, bot_info = False, {}
+                    bot_status = "pending_retry"
+                    delivery_state["bot_status"] = "pending_retry"
                     _save_delivery_state(event_key, delivery_state)
-                    raise
-                if bot_sent:
-                    appstate.STATS["notification_sent"] = int(appstate.STATS.get("notification_sent", 0) or 0) + 1
-                    bot_status = "sent"
-                    delivery_state["bot_info"] = bot_info
-                    delivery_state["bot_error"] = ""
+                    log.info(
+                        "Zincir bildirimi atlandı: retry işi kuyrukta/uçuşta, yalnızca worker "
+                        "deneyecek (kaynak=%s, mesaj=%s).",
+                        source_name, getattr(event, "id", "?"),
+                    )
                 else:
-                    ambiguous, bot_status = classify_bot_failure(bot_error)
-                    delivery_state["bot_error"] = str(bot_error)
-                    note_notification_failure(str(bot_error), ambiguous=ambiguous)
-                delivery_state["bot_status"] = bot_status
-                _save_delivery_state(event_key, delivery_state)
+                    bot_attempts += 1
+                    delivery_state["bot_attempts"] = bot_attempts
+                    try:
+                        bot_sent, bot_info, bot_error = await notify_offer_with_retry(rt, event, source_name)
+                    except BaseException:
+                        delivery_state["bot_status"] = "ambiguous"
+                        _save_delivery_state(event_key, delivery_state)
+                        raise
+                    if bot_sent:
+                        appstate.STATS["notification_sent"] = int(appstate.STATS.get("notification_sent", 0) or 0) + 1
+                        bot_status = "sent"
+                        delivery_state["bot_info"] = bot_info
+                        delivery_state["bot_error"] = ""
+                    else:
+                        ambiguous, bot_status = classify_bot_failure(bot_error)
+                        delivery_state["bot_error"] = str(bot_error)
+                        note_notification_failure(str(bot_error), ambiguous=ambiguous)
+                    delivery_state["bot_status"] = bot_status
+                    _save_delivery_state(event_key, delivery_state)
             else:
                 bot_sent, bot_info, bot_status = False, {}, "none"
+        if delivery_state.get("bot_status") == "pending_retry":
+            # Hesap kopyası (ya da belirsiz kopya) durumu kayıtlı: kuyrukta
+            # yalnızca bot bildirimi yeniden denenecek; kopya ASLA tekrarlanmaz.
+            _notify_retry_enqueue(event_key, rt, event, source_name)
         t_notified = time.perf_counter()
         account_deleted = False
-        if bot_sent and appstate.SINGLE_MESSAGE:
+        if bot_sent and appstate.SINGLE_MESSAGE and account_ids:
             account_deleted = await delete_account_copy(rt, account_ids, source_name)
             delivery_state["account_deleted"] = account_deleted
             _save_delivery_state(event_key, delivery_state)
@@ -689,7 +1070,7 @@ async def deliver(rt: Runtime,
             "account_deleted": account_deleted,
             "account_text": account_text,
             "account_entities": account_entities,
-            "account_status": "sent",
+            "account_status": delivery_state["account_status"],
             "bot_status": bot_status,
         }
         try:
