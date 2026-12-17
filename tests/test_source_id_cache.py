@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -28,7 +27,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import bot  # noqa: E402
 import gitops  # noqa: E402
 import chatresolve  # noqa: E402
 import appstate  # noqa: E402
@@ -177,7 +175,7 @@ class SourceIdCacheTest(unittest.TestCase):
         source_chats = ["@alpha", "@beta", "@gamma"]
         config = {"source_chats": source_chats}
         client = TrackingClient()  # default: her username channel döndürür
-        notes = asyncio.run(chatresolve.resolve_sources(client, config, quiet=True))
+        asyncio.run(chatresolve.resolve_sources(client, config, quiet=True))
 
         self.assertEqual(len(appstate.SOURCES), 3)
         self.assertEqual(len(appstate.SOURCE_FAILURES), 0)
@@ -302,7 +300,8 @@ class SourceIdCacheTest(unittest.TestCase):
         source_chats = ["@good", "@stale"]
         good_id = -1003333333333
         stale_id = -1004444444444
-        new_stale_id = -1005555555555
+        new_channel = _chan("stale", 5_555_555_555)
+        new_stale_id = utils.get_peer_id(new_channel)
         config = {
             "source_chats": source_chats,
             "source_chat_ids": {"@good": good_id, "@stale": stale_id},
@@ -310,7 +309,7 @@ class SourceIdCacheTest(unittest.TestCase):
         mapping = {
             good_id: _chat(good_id),
             stale_id: ValueError("Cannot find any entity corresponding to -1004444444444"),
-            "@stale": _chan("stale", 1005555555555),  # fallback username başarılı
+            "@stale": new_channel,  # fallback username başarılı
         }
         client = TrackingClient(mapping)
         asyncio.run(chatresolve.resolve_sources(client, config, quiet=True))
@@ -318,10 +317,8 @@ class SourceIdCacheTest(unittest.TestCase):
         self.assertEqual(len(appstate.SOURCES), 2)
         # @good eski ID ile kalmalı
         self.assertEqual(config["source_chat_ids"]["@good"], good_id)
-        # @stale yeni ID ile güncellenmiş olmalı, eski silinmiş
-        # peer_id negatif channel id; _chan 1005555555555 -> get_peer_id?
-        # types.Channel peer_id hesaplaması telethon utils ile; biz sadece int kontrol
-        self.assertNotEqual(config["source_chat_ids"]["@stale"], stale_id)
+        # @stale için fallback'in gerçek Telethon peer ID'si saklanmalı.
+        self.assertEqual(config["source_chat_ids"]["@stale"], new_stale_id)
         self.assertIn("@good", config["source_chat_ids"])
         self.assertIn("@stale", config["source_chat_ids"])
         self.assertEqual(len(config["source_chat_ids"]), 2, "başka kayıt silinmemeli")
@@ -434,13 +431,8 @@ class ParkedIdsPreservedTest(unittest.TestCase):
         _reset()
 
     def test_parked_old_id_kept_in_config(self):
-        source_chats = ["@keep", "@parked"]
         keep_id = -1008888888888
         parked_id = -1009999999999
-        config = {
-            "source_chats": source_chats,
-            "source_chat_ids": {"@keep": keep_id, "@parked": parked_id},
-        }
         # @keep int başarılı, @parked için yeni bir kaynak ekleyip FloodWait simüle edelim
         # ama burada @parked zaten cached; onu park etmek için username'li yeni kaynak gibi davran
         # Gerçek senaryo: @parked bilinmeyenken FloodWait — ama burada cached olduğu için int denenir

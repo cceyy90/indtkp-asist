@@ -82,8 +82,6 @@ class LogTimezoneTests(unittest.TestCase):
 
 class StatusTextTimezoneTests(unittest.TestCase):
     def test_status_shows_start_time_and_now_in_tsi(self):
-        import bot
-
         appstate.SOURCES.clear()
         appstate.SOURCE_FAILURES.clear()
         appstate.SOURCE_IDS.clear()

@@ -55,7 +55,6 @@ import appstate  # noqa: E402
 import analysis  # noqa: E402
 import dedupmatch  # noqa: E402
 import keywords  # noqa: E402
-import sanitize  # noqa: E402
 import price_filter  # noqa: E402
 import private_bot as private  # noqa: E402
 import product_tracker  # noqa: E402
