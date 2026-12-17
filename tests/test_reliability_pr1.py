@@ -1241,6 +1241,9 @@ class StatusReportMetricsTests(unittest.IsolatedAsyncioTestCase):
         })
         appstate.DELIVERY_STATE[(-1001, 1)] = {"account_status": "sent", "bot_status": "failed"}
         appstate.DELIVERY_STATE[(-1001, 2)] = {"account_status": "sent", "bot_status": "ambiguous"}
+        # "Tekrar bekleyen" yalnızca bot pending_retry kaydından gelir (failed
+        # sayaç dışı): sabit satır "tekrar bekleyen 1" bu kayıttan sayılmaya devam eder.
+        appstate.DELIVERY_STATE[(-1001, 3)] = {"account_status": "sent", "bot_status": "pending_retry"}
         appstate.PENDING_TASK_TIMESTAMPS[(-1001, 10)] = telegram_retry.time.monotonic() - 3.5
 
         gate = telegram_retry.gate_for(appstate.NOTIFY_BOT_TOKEN)

@@ -86,9 +86,13 @@ def build_status_text(config: dict, *, connected: bool = True) -> str:
     slot_wait_total = float(appstate.DELIVERY_TELEMETRY.get("slot_wait_total_seconds", 0.0) or 0.0)
     slot_wait_avg = (slot_wait_total / slot_wait_count) if slot_wait_count else 0.0
     slot_wait_max = float(appstate.DELIVERY_TELEMETRY.get("slot_wait_max_seconds", 0.0) or 0.0)
+    # "Tekrar bekleyen" yalnızca bot bildirimi hâlâ ``pending_retry`` olan
+    # kayıtlardır: ``failed`` (kesinleşmiş) bu sayaçya girmez; hesap durumu
+    # (sent/ambiguous/none) sayımı değiştirmez — bot bildirimi beklentideyse
+    # kayıt yeniden denenebilirdir. Kesinleşenler "başarısız durum"da.
     retry_waiting = sum(
         1 for st in appstate.DELIVERY_STATE.values()
-        if st.get("account_status") == "sent" and st.get("bot_status") in ("failed", "pending_retry")
+        if st.get("bot_status") == "pending_retry"
     )
     ambiguous_waiting = sum(
         1 for st in appstate.DELIVERY_STATE.values()

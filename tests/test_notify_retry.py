@@ -616,14 +616,57 @@ class AutomaticRetryTests(unittest.IsolatedAsyncioTestCase):
             (-1001, 3), _make_runtime(), _fake_event(-1001, 3), "TestKaynak",
         )
         text = statusreport.build_status_text({"source_chats": []}, connected=True)
-        self.assertIn("tekrar bekleyen 2", text)        # failed + pending (RAM toplamı)
-        self.assertIn("belirsiz durum 1", text)         # belirsiz durum
+        # Tekrar bekleyen = yalnızca bot pending_retry (failed sayaç dışı);
+        # belirsiz durum, gerçek kuyruk ve başarısız durum birbirinden bağımsız.
+        self.assertIn("tekrar bekleyen 1", text)
+        self.assertIn("belirsiz durum 1", text)         # bot ambiguous
         self.assertIn("gerçek kuyruk 1", text)          # gerçekten denenecek iş
-        self.assertIn("başarısız durum 1", text)        # kesinleşmiş başarısız
+        self.assertIn("başarısız durum 1", text)        # kesinleşmiş başarısız (failed)
         # Boş kuyruk ayrıca ölçülebilir:
         appstate.NOTIFY_RETRY_QUEUE.clear()
         text2 = statusreport.build_status_text({"source_chats": []}, connected=True)
         self.assertIn("gerçek kuyruk 0", text2)
+        self.assertIn("tekrar bekleyen 1", text2)       # state sayımı kuyruktan bağımsız
+
+
+    async def test_durum_retry_waiting_counts_only_pending_bot_states(self):
+        """retry_waiting yalnızca bot pending_retry sayar; diğer sayaçlar bağımsız."""
+        # failed kayıt: tekrar bekleyen sayısını ARTIRMAZ (başarısız durumda).
+        appstate.DELIVERY_STATE[(-1001, 1)] = {
+            "account_status": "sent", "bot_status": "failed",
+        }
+        # Hesap belirsiz + bot pending: SAYILMALI (hesap durumu fark etmez).
+        appstate.DELIVERY_STATE[(-1001, 2)] = {
+            "account_status": "ambiguous", "bot_status": "pending_retry",
+        }
+        # Hesap sent + bot ambiguous: tekrar bekleyene girmez (belirsiz durum).
+        appstate.DELIVERY_STATE[(-1001, 3)] = {
+            "account_status": "sent", "bot_status": "ambiguous",
+        }
+        # Hesap none + bot pending (hızlı bildirim yolu): SAYILMALI.
+        appstate.DELIVERY_STATE[(-1001, 4)] = {
+            "account_status": "none", "bot_status": "pending_retry",
+        }
+        # Kuyruk/inflight sayaçları state'ten değil kuyruktan ölçülür:
+        rt = _make_runtime()
+        delivery._notify_retry_enqueue(
+            (-1001, 5), rt, _fake_event(-1001, 5), "TestKaynak",
+        )
+        appstate.NOTIFY_RETRY_INFLIGHT.add((-1001, 6))
+        text = statusreport.build_status_text({"source_chats": []}, connected=True)
+        self.assertIn("tekrar bekleyen 2", text)    # yalnızca bot pending (2 ve 4)
+        self.assertIn("belirsiz durum 1", text)     # yalnızca bot ambiguous (3)
+        self.assertIn("gerçek kuyruk 1", text)      # yalnızca kuyuktaki iş (5)
+        self.assertIn("uçuşta 1", text)             # yalnızca worker denemesi (6)
+        self.assertIn("başarısız durum 1", text)    # yalnızca failed (1)
+        # Bağımsızlık: failed'ı pending'e çevirince tekrar bekleyen artar,
+        # kuyruk/uçuşta değişmez.
+        appstate.DELIVERY_STATE[(-1001, 1)]["bot_status"] = "pending_retry"
+        text2 = statusreport.build_status_text({"source_chats": []}, connected=True)
+        self.assertIn("tekrar bekleyen 3", text2)
+        self.assertIn("başarısız durum 0", text2)
+        self.assertIn("gerçek kuyruk 1", text2)
+        self.assertIn("uçuşta 1", text2)
 
 
 class SchedulerIntegrationTests(unittest.IsolatedAsyncioTestCase):
