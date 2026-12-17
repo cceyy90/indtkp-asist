@@ -6,10 +6,8 @@ eksik/bozuk veri, sınır/eşit fiyat, kimlik eşleşme/uyuşmazlığı, offer_t
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-import bot
 import dedupmatch
 import price_filter as pf
-from telethon.tl import types
 
 TITLE = "Hayat Doğal Mineralli Su 6x1,5 L"
 NOW = 1000000.0

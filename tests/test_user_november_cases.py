@@ -3,7 +3,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 from telethon.tl import types
-import bot
 import composer
 import appstate
 import dedupmatch

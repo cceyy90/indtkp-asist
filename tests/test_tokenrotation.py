@@ -1,7 +1,6 @@
 """Security and state-machine tests for the Telegram PAT rotation flow."""
 from __future__ import annotations
 
-import os
 import sys
 import tempfile
 import time

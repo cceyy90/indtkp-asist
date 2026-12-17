@@ -11,7 +11,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import bot
 import composer
 import appstate
 import analysis

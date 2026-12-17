@@ -22,7 +22,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import bot  # noqa: E402
 import botapi  # noqa: E402
 import appstate  # noqa: E402
 import test_integration as ti  # noqa: E402
@@ -58,7 +57,7 @@ def with_lines(*lines: str, body: str | None = None) -> str:
 
 def amazon(tag: str | None = None, extra: str = "") -> str:
     query = "&".join(part for part in ([f"tag={tag}"] if tag else []) + ([extra] if extra else []))
-    return f"https://www.amazon.com.tr/dp/B0ABC12345" + (f"?{query}" if query else "")
+    return "https://www.amazon.com.tr/dp/B0ABC12345" + (f"?{query}" if query else "")
 
 
 def _markup(urls: list[str] | None):

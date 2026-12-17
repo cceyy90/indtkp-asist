@@ -361,7 +361,7 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
              mock.patch.object(ti.FakeClient, "_mb_entity_cache", SimpleNamespace(get=lambda *a, **k: None), create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
-            client = self._run_main(config)
+            self._run_main(config)
         cid = sorted(appstate.SOURCE_IDS)[0]
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 700, "three empty checks should advance the completed chain")
         self.assertEqual(len(appstate.CURSOR_RAM[cid]["completed"]), 0)
@@ -578,7 +578,7 @@ class PollGapChainBehaviorTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(ti.FakeClient, "_mb_entity_cache", SimpleNamespace(get=lambda *a, **k: None), create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected), \
              self.assertLogs("telegram-filter", level="WARNING") as logs:
-            client = self._run_main(config)
+            self._run_main(config)
         cid = sorted(appstate.SOURCE_IDS)[0]
         # After three explicitly warned empty results, completed 102-103 can advance.
         self.assertEqual(appstate.CURSOR_RAM[cid]["cursor"], 103)
@@ -595,7 +595,7 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
         self.addCleanup(lambda: (appstate.CURSOR_RAM.clear(), ti.reset_state()))
 
     def test_live_before_first_poll_uses_limited_poll_bootstrap(self):
-        """Live olay, önceki tek bir ID'yi cursor varsaymaz; poll sınırlı geçmişi belirler."""
+        """A live ID stays uninitialized until the bounded first-poll bootstrap."""
         async def get_input_entity(client_self, chat_id):
             return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)
 
@@ -605,32 +605,43 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
             return SimpleNamespace(dialogs=[SimpleNamespace(peer=peer, top_message=10)])
 
         fetches = []
+
         async def get_messages(client_self, peer, min_id=0, limit=None, max_id=0, reverse=False):
             fetches.append((min_id, limit, max_id, reverse))
             return []
 
         async def run_until_disconnected(client_self):
             chat_id = sorted(appstate.SOURCE_IDS)[0]
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.5)  # The first poll waits one second.
+            self.assertEqual(fetches, [], "the live event must arrive before history polling")
             handler = None
-            for _, hdl in client_self.handlers:
-                if "on_new_message" in getattr(hdl, "__qualname__", ""):
-                    handler = hdl
+            for _, candidate in client_self.handlers:
+                if "on_new_message" in getattr(candidate, "__qualname__", ""):
+                    handler = candidate
                     break
             if handler is None:
-                for _, hdl in client_self.handlers:
-                    code = getattr(hdl, "__code__", None)
+                for _, candidate in client_self.handlers:
+                    code = getattr(candidate, "__code__", None)
                     if code and "RESTARTING" in code.co_names:
-                        handler = hdl
+                        handler = candidate
                         break
             self.assertIsNotNone(handler, "on_new_message handler bulunmalı")
             seen_before = appstate.STATS["seen"]
-            ev = ti.FakeEvent(chat_id, 1143378073, "çay fırsat", message_id=11)
-            ev.message.date = datetime.datetime.now(datetime.timezone.utc)
-            await handler(ev)
-            self.assertIn(appstate.CURSOR_RAM.get(chat_id, {}).get("cursor"), (0, 10, 11), "ilk poll güvenli cursor'ı belirlemeli")
-            self.assertGreater(appstate.STATS["seen"], seen_before, "on_new_message seen artırmalı")
-            await asyncio.sleep(1.5)
+            event = ti.FakeEvent(chat_id, 1143378073, "çay fırsat", message_id=11)
+            event.message.date = datetime.datetime.now(datetime.timezone.utc)
+            await handler(event)
+
+            cursor = appstate.CURSOR_RAM[chat_id]
+            self.assertFalse(cursor["initialized"], "a live ID alone must not initialize the cursor")
+            self.assertEqual(cursor["cursor"], 0)
+            self.assertGreater(appstate.STATS["seen"], seen_before, "on_new_message should process the live event")
+
+            for _ in range(40):
+                if appstate.CURSOR_RAM[chat_id]["initialized"]:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(appstate.CURSOR_RAM[chat_id]["initialized"],
+                            "the first history poll should complete cursor initialization")
 
         config = self._write_config(fast_poll=True, fast_poll_seconds=1)
         self.addCleanup(os.unlink, config)
@@ -639,13 +650,16 @@ class FirstPollLiveRaceTest(ti.MainHarness, unittest.TestCase):
              mock.patch.object(ti.FakeClient, "get_messages", get_messages, create=True), \
              mock.patch.object(ti.FakeClient, "_mb_entity_cache", SimpleNamespace(get=lambda *a, **k: None), create=True), \
              mock.patch.object(ti.FakeClient, "run_until_disconnected", run_until_disconnected):
-            client = self._run_main(config)
-        # Canlı handler cursor'u id-1=10'a bootstrap etmeli → poll get_messages çağırmamalı
+            self._run_main(config)
+
         chat_id = sorted(appstate.SOURCE_IDS)[0]
-        # On_new_message içindeki bootstrap cursor 10 yapar; poll top<=cur ile skip eder
-        # Not: on_new_message dedup nedeniyle teslim etmeyebilir ama cursor ilerlemeli
-        # En azından hata fırlatmadan geçti (get_messages çağrılmadı)
-        self.assertTrue(True)
+        self.assertTrue(fetches, "first-poll bootstrap must request limited history")
+        self.assertEqual(
+            fetches[0], (0, appstate.FAST_POLL_BACKFILL_LIMIT, 11, False),
+        )
+        cursor = appstate.CURSOR_RAM[chat_id]
+        self.assertEqual(cursor["cursor"], 11, "the completed live ID follows the safe bootstrap baseline")
+        self.assertNotIn(11, cursor["completed"])
 
     def test_pagination_over_30min_gap(self):
         """30 dakikadan uzun kesintide gerçek 30'luk sayfalar 200 mesajı kurtarır."""

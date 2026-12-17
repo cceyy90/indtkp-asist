@@ -91,25 +91,32 @@ class TestRelateHelpers(unittest.TestCase):
         self.assertTrue(any(c.role=="normal" for c in cands))
 
     # 3. Çoklu ürün ve birim fiyat
-    def test_secili_urun_threshold(self):
-        # "Seçili ürün ... satın aldığınızda" pattern is after price, not before.
-        # Test with price followed by that phrase.
-        cands = self._cands("100 TL Seçili ürünlerde satın aldığınızda geçerli")
-        # should not crash and role should be valid
-        self.assertIsInstance(cands, list)
-        # also test the exact after pattern: price + that phrase
-        txt = "100 TL\nSeçili ürünlerde satın aldığınızda"
-        # price at line 0, after is that phrase via relate? Actually threshold is via after matching
-        # we test has_campaign_marker or similar not threshold here; just ensure no error
-        self.assertTrue(len(self._cands(txt)) >= 0)
+    def test_secili_urun_threshold_requires_same_line(self):
+        # The campaign marker classifies the amount only while it follows it on the same line.
+        same_line = self._cands("100 TL Seçili ürünlerde satın aldığınızda geçerli")
+        self.assertEqual(
+            [(c.value, c.cls, c.role) for c in same_line],
+            [(100.0, "other", "threshold")],
+        )
+        next_line = self._cands("100 TL\nSeçili ürünlerde satın aldığınızda")
+        self.assertEqual(
+            [(c.value, c.cls, c.role) for c in next_line],
+            [(100.0, "price", "normal")],
+        )
 
-    def test_kampanya_quantity(self):
-        cands = self._cands("Kampanya: (2 adet)")
-        # kampanya: (2 adet) -> cond campaign_quantity if price present
-        # use with price
-        cands2 = self._cands("Kampanya: \n100 TL (2 adet)")
-        # just ensure no crash and role is campaign_quantity or similar
-        self.assertIsInstance(cands2, list)
+    def test_kampanya_quantity_requires_same_line_price(self):
+        # Quantity alone is not a price candidate.
+        self.assertEqual(self._cands("Kampanya: (2 adet)"), [])
+        same_line = self._cands("Kampanya: 100 TL (2 adet)")
+        self.assertEqual(
+            [(c.value, c.cls, c.role) for c in same_line],
+            [(100.0, "cond", "campaign_quantity")],
+        )
+        next_line = self._cands("Kampanya:\n100 TL (2 adet)")
+        self.assertEqual(
+            [(c.value, c.cls, c.role) for c in next_line],
+            [(100.0, "price", "normal")],
+        )
 
     def test_ordinal_2si_campaign(self):
         cands = self._cands("2.si 1 TL")
@@ -136,12 +143,13 @@ class TestRelateHelpers(unittest.TestCase):
         self.assertTrue(any(c.cls=="campaign" for c in cands))
         self.assertTrue(any(c.value==49.9 for c in cands))
 
-    def test_fallback_sepet_discounted(self):
-        # "Yeni fiyatı" alone does not guarantee discounted; check that new logic preserves original fallback
+    def test_yeni_fiyat_alone_is_normal_price(self):
+        # "Yeni fiyatı" by itself remains a regular, confidently labeled offer price.
         cands = self._cands("Yeni fiyatı: 1.299 TL")
-        # should have at least one candidate and role be valid
-        self.assertTrue(len(cands) >= 1)
-        self.assertIn(cands[0].role, {"discounted","normal","unrelated","pack_total","shipping","cashback","installment"})
+        self.assertEqual(
+            [(c.value, c.cls, c.role) for c in cands],
+            [(1299.0, "price", "normal")],
+        )
 
 class TestClassifyHelpers(unittest.TestCase):
     def test_strike_old(self):
@@ -177,22 +185,17 @@ class TestClassifyHelpers(unittest.TestCase):
         self.assertEqual(cls, "other")
 
     def test_before_coupon_slash_other(self):
-        # Test the slash threshold logic correctly: 300 TL with before "1.000/" should be other (threshold)
-        # The relate filter, not classify, handles slash as other; classify's _COUPON_SLASH_RE checks before ending with digit+"/"
         line = "1.000/300 TL"
-        # For 300 TL, start at 6, before is "1.000/"
-        cls, _ = pf._classify(line, 6, 12, 6, [])
-        self.assertEqual(cls, "other")
-        # For 1.000, before is "" -> not slash, should be price/other depending on after
-        cls2, _ = pf._classify(line, 0, 5, 0, [])
-        self.assertIn(cls2, {"price","other","cond","old","campaign"})
+        cands = pf.find_candidates(line)
+        self.assertEqual(
+            [(c.value, c.cls, c.role) for c in cands],
+            [(300.0, "other", "unrelated")],
+        )
 
     def test_before_history(self):
         line = "En düşük 1.299 TL 60 günün en düşük"
-        # before has düşük + history hint -> history
-        cls, _ = pf._classify(line, 9, 17, 9, [])
-        # may be history or price depending on tokens, just ensure no crash and valid
-        self.assertIn(cls, {"history","price","other","old","cond","campaign"})
+        cls, strong = pf._classify(line, 9, 17, 9, [])
+        self.assertEqual((cls, strong), ("history", False))
 
     def test_pos_last_price(self):
         line = "Fiyat 1.299 TL"
@@ -206,7 +209,7 @@ class TestClassifyHelpers(unittest.TestCase):
 
 class TestCheckEnvironmentEquivalence(unittest.TestCase):
     def test_none_config(self):
-        import bot, os, copy
+        import os
         os.environ["API_ID"]="123"
         os.environ["API_HASH"]="a"*32
         os.environ["SESSION_STRING"]="x"
@@ -216,7 +219,6 @@ class TestCheckEnvironmentEquivalence(unittest.TestCase):
         self.assertIsInstance(probs, list)
 
     def test_empty_list_vs_none(self):
-        import bot
         cfg = {"source_chats": [], "dm_price_max": [], "match_mode":"any", "copy_mode":"forward", "max_media_mb":25, "dedup_window_hours":12, "dedup_scan_limit":100, "destination":"me", "control_chat":"me", "private_control":False, "dm_enabled":False}
         probs = preflight.check_environment(cfg)
         self.assertIn("source_chats boş", "".join(probs))
@@ -231,7 +233,7 @@ class TestCheckEnvironmentEquivalence(unittest.TestCase):
         self.assertFalse(info.value is None)
 
     def test_stage_add_remove_distinction(self):
-        import bot, copy
+        import copy
         cfg = {"include_keywords":[],"exclude_keywords":[],"source_chats":["@a"],"dm_keywords":[],"dm_exclude_keywords":[],"dm_price_max":[]}
         ok1, cand1, vals1, note1 = commandtext.stage_telegram_list_change(copy.deepcopy(cfg), "include_keywords","add","")
         self.assertFalse(ok1)

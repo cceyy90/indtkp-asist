@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import bot
 import composer
 import appstate
 import dedupbadge

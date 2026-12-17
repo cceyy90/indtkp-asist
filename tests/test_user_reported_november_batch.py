@@ -32,7 +32,6 @@ Her örnek AYRI bir kök nedendir; testler tek tek o nedeni kilitler:
 from types import SimpleNamespace
 import unittest
 
-import bot
 import composer
 import appstate
 import dedupbadge

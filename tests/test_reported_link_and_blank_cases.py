@@ -23,7 +23,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import bot  # noqa: E402
 import composer  # noqa: E402
 import botapi  # noqa: E402
 import appstate  # noqa: E402

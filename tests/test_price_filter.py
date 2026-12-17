@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import bot  # noqa: E402
 import delivery  # noqa: E402
 import composer  # noqa: E402
 import appstate  # noqa: E402

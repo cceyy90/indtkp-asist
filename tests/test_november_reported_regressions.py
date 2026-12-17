@@ -3,7 +3,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import bot
 import composer
 import chatresolve
 import appstate

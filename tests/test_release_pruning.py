@@ -109,7 +109,7 @@ class ReleasePruningTests(unittest.TestCase):
                 "set -euo pipefail",
                 f"export PATH={shlex.quote(str(fake_bin))}:$PATH",
                 f"export EVENTS={shlex.quote(str(events))}",
-                f"SERVICE=indtkp.service",
+                "SERVICE=indtkp.service",
                 f"TRANSACTION_FILE={shlex.quote(str(transaction))}",
                 f"RELEASES={shlex.quote(str(temp_path / 'releases'))}",
                 f"CURRENT={shlex.quote(str(temp_path / 'current'))}",

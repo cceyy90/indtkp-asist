@@ -136,7 +136,7 @@ class ProductLinkLineTest(unittest.TestCase):
     """2) ``👉 Ürün Linki 👈`` satırı linkli olsa da alıntıdan çıkar."""
 
     def test_placeholder_line_is_removed_when_the_link_is_carried(self):
-        text = f"Philips Airfryer XXL 6.2L\n\n👉 Ürün Linki 👈\n\n💰 12.299 TL"
+        text = "Philips Airfryer XXL 6.2L\n\n👉 Ürün Linki 👈\n\n💰 12.299 TL"
         start = sanitize.utf16_length(text[:text.index("👉 Ürün Linki 👈")])
         entity = _text_link(start, sanitize.utf16_length("👉 Ürün Linki 👈"),
                             "https://www.amazon.com.tr/dp/B0X")

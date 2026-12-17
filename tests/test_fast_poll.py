@@ -274,7 +274,6 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
 
     def test_source_entity_flood_wait_isolated_and_retried_after_deadline(self):
         from telethon import errors
-        test = self
         channel_ids = (2000, 2001)
         peer_ids = tuple(utils.get_peer_id(types.PeerChannel(cid)) for cid in channel_ids)
         first_source = min(peer_ids)
@@ -490,7 +489,6 @@ class FastPollEndToEndTest(ti.MainHarness, unittest.TestCase):
     def test_backfill_same_product_burst_merges_to_one_delivery(self):
         # Aynı fırsatın birçok kopyası geriye taramayla aynı anda gelse bile
         # dedup rezervasyonu tek bildirim üretir (toplu patlama olmaz).
-        test = self
 
         async def get_input_entity(client_self, chat_id):
             return types.InputPeerChannel(channel_id=abs(chat_id) % 10**10, access_hash=1)

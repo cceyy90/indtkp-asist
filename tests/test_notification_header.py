@@ -31,7 +31,6 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import bot  # noqa: E402
 import composer  # noqa: E402
 import appstate  # noqa: E402
 import botentities  # noqa: E402
@@ -536,7 +535,7 @@ class NotificationHistoryFlowTests(MainHarness, unittest.TestCase):
         self.addCleanup(setattr, FakeClient, "default_history", [])
         cases = {
             "kırpılmış ad": f"{TITLE[:40]}…\n\n🔗 Mesajı Gör: https://t.me/firsatz/3\n\nfirsatz",
-            "salt ❓ üst satırı": f"❓\n\n🔗 Mesajı Gör: https://t.me/firsatz/4\n\nfirsatz",
+            "salt ❓ üst satırı": "❓\n\n🔗 Mesajı Gör: https://t.me/firsatz/4\n\nfirsatz",
             "eski salt uyarı satırı": ("💰 Fiyat tespit edilemedi\n\n🔗 Mesajı Gör: "
                                        "https://t.me/firsatz/5\n\nfirsatz"),
         }

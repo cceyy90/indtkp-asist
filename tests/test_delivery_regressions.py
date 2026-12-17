@@ -412,7 +412,6 @@ class DeliveryRegressionTest(unittest.TestCase):
         client = self._run(fast_notify=False)
         client.fail_modes.update({"forward", "copy"})
         downloads = []
-        real_download = client.download_media
 
         async def per_message_download(message, file=None):
             downloads.append(message.id)

@@ -2,7 +2,6 @@
 import unittest
 from types import SimpleNamespace
 
-import bot
 import composer
 import appstate
 import botentities

@@ -19,7 +19,6 @@ for _p in (str(ROOT_DIR), str(TESTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import bot  # noqa: E402
 import appstate  # noqa: E402
 import dedupmatch  # noqa: E402
 import test_integration as ti  # noqa: E402

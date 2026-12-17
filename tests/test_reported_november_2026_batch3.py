@@ -38,7 +38,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import asyncio  # noqa: E402
 import os  # noqa: E402
-from unittest import mock  # noqa: E402
 
 import appstate  # noqa: E402
 import composer  # noqa: E402

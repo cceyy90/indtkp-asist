@@ -2,7 +2,6 @@
 from types import SimpleNamespace
 import unittest
 
-import bot
 import producttitle
 import price_filter
 

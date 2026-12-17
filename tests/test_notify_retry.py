@@ -746,6 +746,7 @@ class AmbiguitySafetyTests(unittest.IsolatedAsyncioTestCase):
             ok1, _, info1 = await delivery.deliver(rt, ev, "TestKaynak")
             self.assertTrue(ok1)
             self.assertEqual(info1["bot_status"], "ambiguous")
+            self.assertEqual(appstate.DELIVERY_STATE[key]["bot_status"], "ambiguous")
             self.assertEqual(len(appstate.NOTIFY_RETRY_QUEUE), 0)  # kuyruğa girmez
             self.assertEqual(appstate.STATS["notification_ambiguous"], 1)
 
