@@ -11,6 +11,7 @@ from commandtext import (
     COMMAND_DM_FILTER_CLOSE,
     COMMAND_DM_FILTER_OPEN,
     COMMAND_DM_STATUS,
+    COMMAND_GROUP_STATUS,
     COMMAND_HELP,
     COMMAND_ID,
     COMMAND_RESTART,
@@ -87,7 +88,7 @@ PAGES: dict[str, PageSpec] = {
         ButtonSpec("📡 Durum ve kaynaklar", "page:tracking-status"),
     )),
     "tracking-status": PageSpec("Durum ve kaynaklar", "tracking", commands=(
-        COMMAND_STATUS, COMMAND_SOURCES, COMMAND_SOURCE_TEST,
+        COMMAND_STATUS, COMMAND_GROUP_STATUS, COMMAND_SOURCES, COMMAND_SOURCE_TEST,
     )),
     "management": PageSpec("Yönetim", HOME_PAGE, (
         ButtonSpec("⚙️ Servis işlemleri", "page:service"),
@@ -124,6 +125,7 @@ SHORT_DESCRIPTIONS = {
     COMMAND_HELP: "Bu komut menüsünü açar.",
     COMMAND_START: "Özel sohbet kullanım bilgisini gösterir.",
     COMMAND_STATUS: "Dinleme ve filtre durumunu gösterir.",
+    COMMAND_GROUP_STATUS: "Etkin hedefi, kaynak çözümleme/üyelik durumunu ve grup filtrelerini gösterir.",
     COMMAND_SETTINGS_MENU: "Ayarlar için metin tabanlı yönetim merkezini açar.",
     COMMAND_SETTINGS_ADD: "Seçilen listeye kayıt ekleme taslağı başlatır.",
     COMMAND_SETTINGS_REMOVE: "Seçilen listeden kayıt çıkarma taslağı başlatır.",

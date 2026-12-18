@@ -1009,7 +1009,7 @@ class PrivateIntegrationTests(MainHarness, unittest.IsolatedAsyncioTestCase):
             self.assertIn("dmharic: AÇIK · 1 kural", status)
             self.assertIn("DM hariç: telefon", status)
             self.assertIn("dmfiyat: AÇIK · 1 kural · Eşik: 10 TL", status)
-            self.assertIn("Ürün adı < fiyat: AÇIK · 1 kural", status)
+            self.assertIn("Ürün adı < fiyat: AÇIK · 1 etkin kural", status)
             self.assertIn("telefon < 100", status)
             await self.offer("TCL 65C7K TV\n25.000 TL", media=False)
             self.assertEqual(len(self.api.offers), 1)  # the removed TCL rule no longer matches

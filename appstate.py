@@ -45,6 +45,11 @@ SOURCE_IDS: set[int] = set()
 
 SOURCE_FAILURES: list[tuple[Any, Exception]] = []
 
+# Salt okunur durum ekranlarının açılış varsayılanlarını canlı sonuç sanmaması için.
+SOURCE_RESOLUTION_READY = False
+DESTINATION_RESOLUTION_READY = False
+RUNTIME_CONFIG_READY = False
+
 CONTROL_IDS: set[int] = set()
 
 CONTROL_NAMES: list[str] = []

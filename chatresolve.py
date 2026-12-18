@@ -45,6 +45,21 @@ async def resolve_chat(client: TelegramClient, value: int | str) -> tuple[int, s
     return utils.get_peer_id(entity), display_name(entity), entity
 
 
+def _membership_evidence(
+    entity: Any, *, independently_verified: bool = False,
+) -> dict[str, Any]:
+    """Return membership only for an explicit, current membership check.
+
+    ``entity.left`` may come from Telethon's entity cache and is therefore not
+    independent evidence by itself. A successful ``CheckChatInviteRequest``
+    returning ``ChatInviteAlready`` is the existing resolution path that proves
+    current membership; no additional network request is issued here.
+    """
+    if independently_verified:
+        return {"membership_verified": True, "membership_joined": True}
+    return {"membership_verified": False, "membership_joined": None}
+
+
 def _lookup_source_id(source_id_map: dict[str, Any], value: Any) -> Any | None:
     """Kayıtlı kaynak ID haritasında değeri (ve @'siz biçimini) arar."""
     key = str(value).strip()
@@ -154,6 +169,7 @@ async def _prefill_missing_ids_from_dialogs(client: TelegramClient, values: list
 
 async def resolve_sources(client: TelegramClient, config: dict, quiet: bool = False) -> list[str]:
     """Kaynakları tek tek çöz; biri bozuksa diğerleri çalışmaya devam eder."""
+    appstate.SOURCE_RESOLUTION_READY = False
     resolved: list[dict[str, Any]] = []
     failures: list[tuple[Any, Exception]] = []
     stored_ids = config.get("source_chat_ids")
@@ -173,12 +189,14 @@ async def resolve_sources(client: TelegramClient, config: dict, quiet: bool = Fa
         if cached_id is not None:
             try:
                 peer_id, name, entity = await resolve_chat(client, int(cached_id))
+                membership = _membership_evidence(entity)
                 resolved.append({
                     "id": peer_id,
                     "name": name,
                     "requested": value,
                     "username": getattr(entity, "username", None),
                     "joined": not bool(getattr(entity, "left", False)),
+                    **membership,
                 })
                 if str(source_id_map.get(key)) != str(peer_id):
                     source_id_map[key] = peer_id
@@ -218,6 +236,9 @@ async def resolve_sources(client: TelegramClient, config: dict, quiet: bool = Fa
             continue
         try:
             peer_id, name, entity = await resolve_chat(client, value)
+            membership = _membership_evidence(
+                entity, independently_verified=_is_invite_link(value),
+            )
         except errors.FloodWaitError as exc:
             flood_wait_seconds = int(getattr(exc, "seconds", 0) or 0)
             flood_wait_exc = exc
@@ -237,6 +258,7 @@ async def resolve_sources(client: TelegramClient, config: dict, quiet: bool = Fa
             "requested": value,
             "username": getattr(entity, "username", None),
             "joined": not bool(getattr(entity, "left", False)),
+            **membership,
         })
         if source_id_map.get(key) != peer_id:
             source_id_map[key] = peer_id
@@ -260,6 +282,7 @@ async def resolve_sources(client: TelegramClient, config: dict, quiet: bool = Fa
         config["source_chat_ids"] = {str(item["requested"]).strip(): item["id"] for item in resolved}
     appstate.SOURCES, appstate.SOURCE_FAILURES = resolved, failures
     appstate.SOURCE_IDS = {item["id"] for item in resolved}
+    appstate.SOURCE_RESOLUTION_READY = True
     notes: list[str] = []
     for item in resolved:
         flag = "" if item["joined"] else "  <-- ÜYE DEĞİLSİN, mesaj gelmez!"
@@ -298,6 +321,7 @@ async def retry_failed_sources(client: TelegramClient, config: dict) -> int:
     """Retry only sources that failed resolution; retain working sources on every outcome."""
     if not appstate.SOURCE_FAILURES:
         return 0
+    appstate.SOURCE_RESOLUTION_READY = False
 
     source_ids = config.get("source_chat_ids")
     source_ids = source_ids if isinstance(source_ids, dict) else {}
@@ -319,12 +343,16 @@ async def retry_failed_sources(client: TelegramClient, config: dict) -> int:
         for candidate in candidates:
             try:
                 peer_id, name, entity = await resolve_chat(client, candidate)
+                membership = _membership_evidence(
+                    entity, independently_verified=_is_invite_link(candidate),
+                )
                 resolved_entry = {
                     "id": peer_id,
                     "name": name,
                     "requested": requested,
                     "username": getattr(entity, "username", None),
                     "joined": not bool(getattr(entity, "left", False)),
+                    **membership,
                 }
                 break
             except Exception as exc:  # noqa: BLE001 - keep this source parked, continue others
@@ -348,6 +376,7 @@ async def retry_failed_sources(client: TelegramClient, config: dict) -> int:
         log.warning("Kaynak yeniden çözüldü ve dinlemeye eklendi: %r (id=%s).", requested, peer_id)
 
     appstate.SOURCE_FAILURES = remaining
+    appstate.SOURCE_RESOLUTION_READY = True
     if recovered:
         log.info("Kaynak çözümleme toparlandı: %d kaynak dinlemeye eklendi.", recovered)
     return recovered
@@ -387,6 +416,7 @@ async def resolve_destination(client: TelegramClient, config: dict, quiet: bool 
 
     `quiet` ileriye dönük sessiz mod için ayrılmıştır.
     """
+    appstate.DESTINATION_RESOLUTION_READY = False
     value = parse_chat_value(config.get("destination", "me"))
     try:
         peer_id, name, _ = await resolve_chat(client, value)
@@ -396,7 +426,9 @@ async def resolve_destination(client: TelegramClient, config: dict, quiet: bool 
         log.error("destination çözülemedi: %r -> %s. Kayıtlı Mesajlar'a düşülüyor.", value, exc)
         appstate.DESTINATION, appstate.DESTINATION_ID = "me", None
         appstate.DESTINATION_LABEL = "me (Kayıtlı Mesajlar)"
+        appstate.DESTINATION_RESOLUTION_READY = True
         return [f"⚠️ destination çözülemedi ({value}); Kayıtlı Mesajlar'a düşüldü."]
+    appstate.DESTINATION_RESOLUTION_READY = True
     return [f"🎯 Hedef: {appstate.DESTINATION_LABEL}"]
 
 

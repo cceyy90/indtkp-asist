@@ -10,6 +10,7 @@ import appstate
 import dm_filters
 import gitops
 import price_filter
+import statusviews
 from botentities import bot_api_entities, entities_for_text
 from commandtext import (
     _log_dm_decision,
@@ -17,13 +18,10 @@ from commandtext import (
     COMMAND_DM_FILTER_OPEN,
     COMMAND_DM_STATUS,
     dm_decision,
-    dm_price_threshold,
     drop_pending,
-    format_value_preview,
     HELP_TEXT,
     peek_pending,
     pending_key,
-    telegram_list_items,
 )
 from confutil import config_flag
 from controlbase import control_reply
@@ -97,35 +95,11 @@ def enqueue_private_offer(rt: Runtime, event, info):
 
 
 def dm_status(rt: Runtime):
-    """/dm durum metni: kişisel (DM) kelime, fiyat ve ürün fiyat kurallarının açık/kapalı özeti."""
-    words = [str(value) for value in telegram_list_items(rt.store.config, "dm_keywords")]
-    excluded = [str(value) for value in telegram_list_items(rt.store.config, "dm_exclude_keywords")]
-    enabled = config_flag(rt.store.config.get("dm_enabled"), False)
-    threshold = dm_price_threshold(rt.store.config)
-    product_rules = dm_filters.product_price_rules(rt.store.config)
-    dm_sending_enabled = (enabled and bool(words)) or threshold is not None or bool(product_rules)
-    show_values = lambda values: format_value_preview(values, limit=12) if values else "(boş)"
-    rule_status = lambda is_open, count: f"{'AÇIK' if is_open else 'KAPALI'} · {count} kural"
-    return (
-        "📩 KİŞİSEL DM FİLTRELERİ\n"
-        f"🎯 DM gönderimi: {'AÇIK' if dm_sending_enabled else 'KAPALI'}\n"
-        f"🎯 dmdahil: {rule_status(enabled, len(words))}\n"
-        f"DM dahil · Kelimeler: {show_values(words)}\n"
-        f"🔕 dmharic: {rule_status(bool(excluded), len(excluded))} · dmdahil/dmfiyat için ortak engel\n"
-        f"DM hariç: {show_values(excluded)}\n"
-        f"💰 dmfiyat: {rule_status(threshold is not None, 1 if threshold is not None else 0)} · "
-        f"Eşik: {price_filter.format_price(threshold) if threshold is not None else '(kapalı)'}\n"
-        f"🏷️ Ürün adı < fiyat: {rule_status(bool(product_rules), len(product_rules))}\n"
-        f"   Kayıtlar: {show_values([rule.canonical for rule in product_rules])}\n"
-        "Ürün adı/fiyat kuralları diğer DM listelerinden bağımsızdır; başlık ve gerçek ürün fiyatı birlikte eşleşir.\n"
-        "dmharic, yalnız dmdahil ve dmfiyat'ı engeller. Grup gönderimi ve tekrar birleştirmesi değişmez.\n"
-        f"Bu oturum: gönderilen {rt.private_offers.sent}, hata {rt.private_offers.failed}, "
-        f"kuyrukta {rt.private_offers.queue.qsize()}, taşma {rt.private_offers.dropped}\n"
-        "/ekle → dmdahil / dmharic / dmfiyat / ürün adı < fiyat → değer → /kaydet\n"
-        "/cikar → filtre → kayıt numarası veya tam kural → /kaydet\n"
-        "/dmfiltreac - dmdahil grubunu aç\n"
-        "/dmfiltrekapat - dmdahil grubunu kapat"
-    )
+    """/dm özet metni; karar mantığından bağımsız salt okunur görünüm."""
+    snapshot = statusviews.build_dm_snapshot(rt)
+    overview, _ = statusviews.render_page(snapshot, "d", "overview", 0)
+    metrics, _ = statusviews.render_page(snapshot, "d", "metrics", 0)
+    return overview + "\n\n" + metrics
 
 
 async def private_channel_health(rt: Runtime) -> str:
@@ -211,11 +185,24 @@ async def handle_dm_command(rt: Runtime, event, command, rest):
         await control_reply(rt, event, "🎯 Kişisel ayarlar yalnızca hesap sahibinin botla özel sohbetinden yönetilir.")
         return
     if command == COMMAND_DM_STATUS:
-        await control_reply(rt, event, dm_status(rt) + (
-            "\n\nBu komut yalnızca bilgi gösterir. Kural eklemek / çıkarmak için /ekle veya "
-            "/cikar → dmdahil / dmharic / dmfiyat / ürün adı < fiyat seçip /kaydet kullanın."
-            if rest else ""
-        ))
+        chat_id = int(event.chat_id)
+        sender_id = int(event.sender_id)
+        snapshot_id = statusviews.create_snapshot(
+            rt, "d", chat_id=chat_id, sender_id=sender_id,
+        )
+        snapshot = statusviews.get_snapshot(
+            snapshot_id, "d", chat_id=chat_id, sender_id=sender_id,
+        )
+        text, page_count = statusviews.render_page(snapshot, "d", "overview", 0)
+        if rest:
+            text += (
+                "\n\nBu komut yalnızca bilgi gösterir. Kural eklemek / çıkarmak için /ekle veya "
+                "/cikar → dmdahil / dmharic / dmfiyat / ürün adı < fiyat seçip /kaydet kullanın."
+            )
+        await control_reply(
+            rt, event, text,
+            buttons=statusviews.bot_api_markup(snapshot_id, "d", "overview", 0, page_count),
+        )
     elif command == COMMAND_DM_FILTER_OPEN:
         enabled = True
         if enabled and not rt.store.config.get("dm_keywords"):
