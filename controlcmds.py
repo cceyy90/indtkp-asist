@@ -21,6 +21,7 @@ import lifecycle
 import pollcursor
 import runtimecfg
 import statusreport
+import statusviews
 import timefmt
 import updateflow
 import tokenrotation
@@ -62,6 +63,7 @@ from commandtext import (
     COMMAND_SETTINGS_SAVE,
     COMMAND_SOURCES,
     COMMAND_START,
+    COMMAND_GROUP_STATUS,
     COMMAND_STATUS,
     COMMAND_TEST,
     COMMAND_WEB_TRACK,
@@ -635,6 +637,39 @@ async def handle_command_menu_callback(rt: Runtime, event: Any) -> None:
         await event.answer("Bu menüyü kullanmaya yetkin yok.", alert=True)
         return
 
+    status_route = statusviews.parse_status_callback(getattr(event, "data", None))
+    if status_route is not None:
+        if status_route.domain == "d" and not (
+            private_control and sender_id == appstate.SELF_ID and chat_id == appstate.SELF_ID
+        ):
+            await event.answer("DM durum sayfaları yalnız hesap sahibinin özel sohbetinde açılır.", alert=True)
+            return
+        snapshot = statusviews.get_snapshot(
+            status_route.snapshot_id, status_route.domain,
+            chat_id=chat_id, sender_id=sender_id,
+        )
+        if snapshot is None:
+            await event.answer("Durum görünümü süresi doldu veya başka bir sohbet/kullanıcıya ait.", alert=True)
+            return
+        text, page_count = statusviews.render_page(
+            snapshot, status_route.domain, status_route.section, status_route.page,
+        )
+        section, page = status_route.section, status_route.page
+        if section in statusviews.LIST_SECTIONS and page >= page_count:
+            text = "⚠️ Bu liste sayfası bulunamadı. Özet sayfasından yeniden seçin."
+            section, page, page_count = "overview", 0, 1
+        await event.answer()
+        try:
+            await event.edit(
+                text,
+                buttons=statusviews.telethon_buttons(
+                    status_route.snapshot_id, status_route.domain, section, page, page_count,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - stale callbacks must not break bot
+            log.warning("Durum sayfası güncellenemedi (%s).", type(exc).__name__)
+        return
+
     action = commandmenu.parse_callback_data(getattr(event, "data", None))
     if action is None:
         await event.answer("Bu menü geçersiz veya süresi dolmuş.", alert=True)
@@ -654,12 +689,60 @@ async def handle_command_menu_callback(rt: Runtime, event: Any) -> None:
 
 
 async def handle_private_command_menu_callback(rt: Runtime, callback: dict) -> None:
-    """Bot API callback adapter for the authorized admin's direct private chat."""
+    """Bot API callback adapter for authorized private status/menu navigation."""
+    message = callback.get("message") if isinstance(callback, dict) else None
+    sender = callback.get("from") if isinstance(callback, dict) else None
+    if not isinstance(message, dict) or not isinstance(sender, dict):
+        return
+    try:
+        chat_id = int(message.get("chat", {}).get("id"))
+        sender_id = int(sender.get("id"))
+    except (TypeError, ValueError):
+        return
+    if (message.get("chat", {}).get("type") != "private"
+            or chat_id != sender_id
+            or sender_id not in (appstate.ADMIN_IDS | {appstate.SELF_ID})):
+        return
+
+    status_route = statusviews.parse_status_callback(callback.get("data"))
+    if status_route is not None:
+        if status_route.domain == "d" and sender_id != appstate.SELF_ID:
+            return
+        snapshot = statusviews.get_snapshot(
+            status_route.snapshot_id, status_route.domain,
+            chat_id=chat_id, sender_id=sender_id,
+        )
+        if snapshot is None:
+            text = "⚠️ Durum görünümü süresi doldu. /grupdurum veya /dmfiltre ile yeniden açın."
+            markup = commandmenu.bot_api_markup(commandmenu.HOME_PAGE)
+        else:
+            text, page_count = statusviews.render_page(
+                snapshot, status_route.domain, status_route.section, status_route.page,
+            )
+            section, page = status_route.section, status_route.page
+            if section in statusviews.LIST_SECTIONS and page >= page_count:
+                text = "⚠️ Bu liste sayfası bulunamadı. Özet sayfasından yeniden seçin."
+                section, page, page_count = "overview", 0, 1
+            markup = statusviews.bot_api_markup(
+                status_route.snapshot_id, status_route.domain, section, page, page_count,
+            )
+        try:
+            with request_context(CLASS_CONTROL):
+                await rt.private_api.call("editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": message["message_id"],
+                    "text": text,
+                    "reply_markup": markup,
+                })
+        except Exception as exc:  # noqa: BLE001 - repeated taps are harmless
+            if getattr(exc, "code", None) != 400:
+                log.warning("Özel durum sayfası güncellenemedi (%s).", type(exc).__name__)
+        return
+
     action = commandmenu.parse_callback_data(callback.get("data"))
     if action is None:
         return
     kind, value = action
-    message = callback["message"]
     if kind == "page":
         text, _ = commandmenu.render_page(value)
         try:
@@ -774,6 +857,22 @@ async def on_control_message(rt: Runtime, event: events.NewMessage.Event) -> Non
         if isinstance(event, PrivateControlEvent):
             text += "\n\n" + dm_status(rt)
         await control_reply(rt, event, text)
+    elif command == COMMAND_GROUP_STATUS:
+        chat_id = int(event.chat_id)
+        sender_id = int(event.sender_id)
+        snapshot_id = statusviews.create_snapshot(
+            rt, "g", chat_id=chat_id, sender_id=sender_id,
+        )
+        snapshot = statusviews.get_snapshot(
+            snapshot_id, "g", chat_id=chat_id, sender_id=sender_id,
+        )
+        text, page_count = statusviews.render_page(snapshot, "g", "overview", 0)
+        buttons = (
+            statusviews.bot_api_markup(snapshot_id, "g", "overview", 0, page_count)
+            if isinstance(event, PrivateControlEvent)
+            else statusviews.telethon_buttons(snapshot_id, "g", "overview", 0, page_count)
+        )
+        await control_reply(rt, event, text, buttons=buttons)
     elif command == COMMAND_TEST:
         text = (
             f"🧪 Deneme mesajı – {timefmt.local().strftime('%Y-%m-%d %H:%M:%S')} TSİ\n"

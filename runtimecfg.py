@@ -17,6 +17,7 @@ def apply_runtime_config(config: dict) -> list[str]:
     """Global çalışma ayarlarını config'ten yenile (Telegram bağlantısı gerekmez)."""
 
     notes: list[str] = []
+    appstate.RUNTIME_CONFIG_READY = False
     appstate.FILTER_INCLUDE = [normalize(x) for x in config.get("include_keywords") or []]
     appstate.FILTER_EXCLUDE = [normalize(x) for x in config.get("exclude_keywords") or []]
     appstate.FILTER_MODE = match_mode_of(config)
@@ -78,6 +79,7 @@ def apply_runtime_config(config: dict) -> list[str]:
                         else " ve harici engelleme de kapalı: her mesaj iletilir."))
     if not appstate.FILTER_EXCLUDE_ENABLED:
         notes.append("🚫 Harici kelime filtresi kapalı; engelleme yapılmıyor.")
+    appstate.RUNTIME_CONFIG_READY = True
     return notes
 
 

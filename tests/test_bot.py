@@ -343,7 +343,7 @@ class StatusTextTest(unittest.TestCase):
         self.assertEqual(len(commands), len(set(commands)))
         self.assertTrue(all(description.strip() for _, description in commandtext.COMMAND_DESCRIPTIONS))
         self.assertEqual(commands, (
-            "/komutlar", "/start", "/durum", "/ayar",
+            "/komutlar", "/start", "/durum", "/grupdurum", "/ayar",
             "/ekle", "/cikar", "/kaydet", "/iptal",
             "/tgfiltreac", "/tgfiltrekapat",
             "/dmfiltre", "/dmfiltreac", "/dmfiltrekapat",
@@ -356,7 +356,7 @@ class StatusTextTest(unittest.TestCase):
     def test_dispatch_paths_and_help_catalog_share_the_same_commands(self):
         routed = {
             commandtext.COMMAND_HELP, commandtext.COMMAND_START, commandtext.COMMAND_STATUS,
-            commandtext.COMMAND_TEST, commandtext.COMMAND_ID, commandtext.COMMAND_RESTART,
+            commandtext.COMMAND_GROUP_STATUS, commandtext.COMMAND_TEST, commandtext.COMMAND_ID, commandtext.COMMAND_RESTART,
             commandtext.COMMAND_UPDATE, commandtext.COMMAND_TOKEN_RENEW,
             commandtext.COMMAND_SOURCES, commandtext.COMMAND_WEB_TRACK,
         }

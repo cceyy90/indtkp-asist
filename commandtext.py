@@ -27,6 +27,7 @@ log = logging.getLogger("telegram-filter")
 COMMAND_HELP = "/komutlar"
 COMMAND_START = "/start"
 COMMAND_STATUS = "/durum"
+COMMAND_GROUP_STATUS = "/grupdurum"
 COMMAND_DM_STATUS = "/dmfiltre"
 COMMAND_DM_FILTER_OPEN = "/dmfiltreac"
 COMMAND_DM_FILTER_CLOSE = "/dmfiltrekapat"
@@ -62,6 +63,7 @@ COMMAND_DESCRIPTIONS = (
     (COMMAND_HELP, "Komutları kategori menüsünde bulup açar."),
     (COMMAND_START, "Özel sohbet kullanımını açıklar; fırsat hedefini değiştirmez."),
     (COMMAND_STATUS, "Takipçinin dinleme durumunu, hedefini, sayaçlarını ve filtre durumunu gösterir."),
+    (COMMAND_GROUP_STATUS, "Etkin grup hedefini, kaynak çözümleme/üyelik durumunu ve grup filtrelerini gösterir."),
     (COMMAND_SETTINGS_MENU, "Bot yönetim merkezi: liste, TG filtre, DM filtre ve web ürün takibi bölümlerini gösterir."),
     # --- 2) Liste yönetimi ---
     (COMMAND_SETTINGS_ADD, "Liste seçip kayıt ekleme taslağı başlatır (dahil/hariç/grup/DM filtreleri/ürün adı < fiyat/web ürün takibi)."),
@@ -72,7 +74,7 @@ COMMAND_DESCRIPTIONS = (
     (COMMAND_TG_FILTER_OPEN, "Telegram indirim akışında dahili, harici veya iki filtreyi açar."),
     (COMMAND_TG_FILTER_CLOSE, "Telegram indirim akışında dahili, harici veya iki filtreyi kapatır."),
     # --- 4) Kişisel bildirim filtreleri (DM) ---
-    (COMMAND_DM_STATUS, "Dört kişisel DM filtresinin durumunu, listelerini ve fiyat eşiklerini gösterir."),
+    (COMMAND_DM_STATUS, "DM kurallarını ve eşikleri sayfalı gösterir; teknik sayaçlarla Akakçe runtime durumunu ayırır."),
     (COMMAND_DM_FILTER_OPEN, "dmdahil grubunu açar; dmfiyat ve ürün adı/fiyat kuralları bağımsızdır."),
     (COMMAND_DM_FILTER_CLOSE, "dmdahil grubunu kapatır; diğer DM filtre grupları bağımsız çalışır."),
     # --- 5) Web ürün takibi (Akakçe ProductTracker) ---
@@ -96,7 +98,7 @@ COMMAND_DESCRIPTIONS = (
     (COMMAND_TOKEN_RENEW, "Özel sohbette GitHub salt-okunur token'ını doğrulayarak yeniler."),
 )
 _HELP_CATEGORIES = (
-    ("**📋 Temel komutlar**", {COMMAND_HELP, COMMAND_START, COMMAND_STATUS, COMMAND_SETTINGS_MENU}),
+    ("**📋 Temel komutlar**", {COMMAND_HELP, COMMAND_START, COMMAND_STATUS, COMMAND_GROUP_STATUS, COMMAND_SETTINGS_MENU}),
     ("**📝 Liste yönetimi**", {COMMAND_SETTINGS_ADD, COMMAND_SETTINGS_REMOVE, COMMAND_SETTINGS_SAVE, COMMAND_SETTINGS_REVERT}),
     ("**🔎 Telegram indirim filtreleri**", {COMMAND_TG_FILTER_OPEN, COMMAND_TG_FILTER_CLOSE}),
     ("**📩 Kişisel bildirim filtreleri (DM)**", {COMMAND_DM_STATUS, COMMAND_DM_FILTER_OPEN, COMMAND_DM_FILTER_CLOSE}),

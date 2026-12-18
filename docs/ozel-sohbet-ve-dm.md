@@ -67,8 +67,9 @@ Değişiklik **`/kaydet` öncesinde aktif değildir**; `/iptal` taslağı siler.
 `/dmfiltreac` ve `/dmfiltrekapat` yalnız dmdahil grubunu açıp kapatır; `dmfiyat` ve
 ürün adı/fiyat grubu bağımsızdır. `dmharic` listesi boş değilse dmdahil ile dmfiyat
 fırsatlarını ortak biçimde engeller; yeni ürün adı/fiyat kurallarını etkilemez.
-`/dmfiltre` dört grubu ayrı ayrı açık/kapalı durum, kayıt sayısı, kayıtlar ve fiyat
-eşikleriyle gösterir; sayaçlar bu oturum içindir.
+`/dmfiltre` dört DM kural grubunun durumunu özetler; tam kayıtlar düğmeli, sayfalı listelerdedir.
+Teknik gönderim/kuyruk sayaçları ayrı sayfada, Akakçe takip dosyası ve runtime özeti ayrı bölümde
+sunulur. Görünüm salt okunurdur; sayaçlar bu oturum içindir.
 
 - **dmdahil:** `dm_enabled` açıksa, dahil ifadelerinden biri mesajda bitişik blok olarak
   bulununca DM gönderir; fiyat eşiği aranmaz. Mevcut geriye uyumlu davranış gereği eşleşme
@@ -91,7 +92,7 @@ başarısızsa yereldeki ayar geçerlidir ama yeni Actions runner'ına aktarılm
 
 | Komut | Etki |
 |---|---|
-| `/dmfiltre` | Dört grubun açık/kapalı durumu, listeleri/eşikleri ve bu oturumun gönderim/hata/kuyruk sayaçları; salt okunur |
+| `/dmfiltre` | DM kural özeti ve sayfalı listeler; teknik kuyruk sayaçları ile Akakçe runtime özeti ayrı gösterilir; salt okunur |
 | `/ekle` → `dmdahil` / `dmharic` / `dmfiyat` / `ürün adı < fiyat` | Ekleme taslağı; `/kaydet` ile uygulanır |
 | `/cikar` → aynı filtreler | Numara/tam kural ile çıkarma taslağı; `/kaydet` ile uygulanır |
 | `/dmfiltrekapat` | Yalnız dmdahil'i kapatır; bağımsız dmfiyat ve ürün adı/fiyat kuralları sürer |

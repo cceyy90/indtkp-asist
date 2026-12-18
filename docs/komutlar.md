@@ -16,7 +16,7 @@ Kaynak mesajlarını hedef gruba iletir.
 /kaydet, /iptal — taslağı kaydet / iptal et.
 /analiz — Geçmiş başlıklarını tarar; en çok geçen kelimeleri istatistik olarak verir.
 /kaynaktest — Kaynaklardan son mesajı okuyarak erişimi sınar.
-/durum, /kaynaklar, /test, /id, /restart, /guncelle, /tokenyenile, /komutlar — durum ve araçlar.
+/durum, /grupdurum, /kaynaklar, /test, /id, /restart, /guncelle, /tokenyenile, /komutlar — durum ve araçlar.
 ```
 
 `/tgfiltreac` ve `/tgfiltrekapat` anında uygulanır ve kaydedilir; tüm liste düzenlemeleri (DM dahil/hariç
@@ -51,6 +51,7 @@ yenileme aynı bakım kilidiyle çakışmaz. Türkçe `I`/`İ` büyük harf yaz�
 | `/komutlar` | Kategorili, düğmeli komut menüsünü açar; komut adları metin olarak da kullanılabilir. |
 | `/start` | Özel sohbet kullanımını açıklar; fırsat hedefini değiştirmez. |
 | `/durum` | Takipçinin dinleme durumunu, hedefini, sayaçlarını ve filtre durumunu gösterir. |
+| `/grupdurum` | Etkin grup hedefini, kaynak çözümleme/üyelik durumunu ve grup filtrelerini gösterir. |
 | `/ayar` | Bot yönetim merkezi: liste, TG filtre, DM filtre ve web ürün takibi bölümlerini gösterir. |
 | `/ekle` | Liste seçip kayıt ekleme taslağı başlatır (dahil/hariç/grup/DM filtreleri/ürün adı < fiyat/web ürün takibi). |
 | `/cikar` | Liste seçip kayıt çıkarma taslağı başlatır (dahil/hariç/grup/DM filtreleri/ürün adı < fiyat/web ürün takibi). |
@@ -58,7 +59,7 @@ yenileme aynı bakım kilidiyle çakışmaz. Türkçe `I`/`İ` büyük harf yaz�
 | `/iptal` | Bekleyen ekleme veya çıkarma işlemini iptal eder. |
 | `/tgfiltreac` | Telegram indirim akışında dahili, harici veya iki filtreyi açar. |
 | `/tgfiltrekapat` | Telegram indirim akışında dahili, harici veya iki filtreyi kapatır. |
-| `/dmfiltre` | Dört DM grubunun durumunu, kayıtlarını, eşiklerini ve oturum sayaçlarını gösterir. |
+| `/dmfiltre` | DM kurallarını sayfalı listeler; teknik kuyruk sayaçlarını ve Akakçe runtime durumunu ayrı gösterir. |
 | `/dmfiltreac` | dmdahil grubunu açar; diğer gruplar bağımsızdır. |
 | `/dmfiltrekapat` | dmdahil grubunu kapatır; dmfiyat ve ürün adı/fiyat kuralları bağımsız kalır. |
 | `/webtakip` | Akakçe ürün takip menüsünü açar; Akakçe linkini gönderip hedef fiyatı belirlersin. |
@@ -81,7 +82,7 @@ yenileme aynı bakım kilidiyle çakışmaz. Türkçe `I`/`İ` büyük harf yaz�
 grubun komut menüsüne doğrudan yapıştırabilirsin):
 
 ```text
-/komutlar, /start, /durum, /ayar, /ekle, /cikar, /kaydet, /iptal, /tgfiltreac, /tgfiltrekapat, /dmfiltre, /dmfiltreac, /dmfiltrekapat, /webtakip, /webtakipac, /webtakipkapat, /webtakipler, /webtakipsil, /webtakipiptal, /webtakipyardim, /kaynaklar, /kaynaktest, /analiz, /test, /id, /restart, /guncelle, /tokenyenile
+/komutlar, /start, /durum, /grupdurum, /ayar, /ekle, /cikar, /kaydet, /iptal, /tgfiltreac, /tgfiltrekapat, /dmfiltre, /dmfiltreac, /dmfiltrekapat, /webtakip, /webtakipac, /webtakipkapat, /webtakipler, /webtakipsil, /webtakipiptal, /webtakipyardim, /kaynaklar, /kaynaktest, /analiz, /test, /id, /restart, /guncelle, /tokenyenile
 ```
 
 #### Kaynak mesaj erişimini test etme

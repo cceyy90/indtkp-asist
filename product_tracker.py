@@ -136,11 +136,15 @@ class ProductTracker:
         self.next_host = 0.0
         self.started_at = time.time()
         self.disabled_error = False
+        self.state_load_status = 'unknown'
         try:
+            file_present = self.path.exists()
             self.state = load_state(self.path)
+            self.state_load_status = 'loaded' if file_present else 'missing'
         except Exception:
             self.state = {'version': 1, 'enabled': False, 'items': []}
             self.disabled_error = True
+            self.state_load_status = 'unreadable'
             log.error('Ürün takip dosyası okunamadı; yalnız ürün takibi kapalı.')
 
     async def tell(self, chat, text):
@@ -162,6 +166,8 @@ class ProductTracker:
             ok, detail = False, 'Kayıt işlemi tamamlanamadı.'
         if not ok:
             self.state = before
+        else:
+            self.state_load_status = 'loaded'
         return ok, detail
 
     async def handle(self, event, raw, *, existing_pending=False):
